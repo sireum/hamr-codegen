@@ -12,7 +12,7 @@ once it is done; the changelog records it. Add each new entry to the contents be
 - [System tests: warn about incomplete setup, and offer isolated runs](#system-tests-warn-about-incomplete-setup-and-offer-isolated-runs)
   (proposed 2026-10-30)
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
-  (proposed 2026-11-10)
+  (proposed 2026-11-10; blocked on verus-lang/verus#3583)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
   - [Notices on successful runs that look like problems](#notices-on-successful-runs-that-look-like-problems)
   - [System tests: injecting a data port for one consumer of a fan-out](#system-tests-injecting-a-data-port-for-one-consumer-of-a-fan-out)
@@ -151,7 +151,17 @@ System Testing chapter, whose §6 and §12 describe the shared-boot behavior.
 
 ## Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)
 
-**Status:** proposed (2026-11-10).
+**Status:** proposed (2026-11-10); blocked on a Verus fix (2026-11-20).
+
+**Blocker.** In the pinned Verus, and on Verus `main` as of 2026-11-20, a `proof_note` (or
+`custom_err`) on an `ensures` clause hides that clause from callers. The function is still
+checked against it, but callers can no longer use it, so correct code that relies on a noted
+postcondition stops verifying. Notes on `requires`, `assert` and `assume` are fine. Reported
+with a fix and regression tests as
+[verus-lang/verus#3583](https://github.com/verus-lang/verus/issues/3583). Until a Verus release
+with the fix is pinned in `microkit_versions.properties`, codegen cannot put notes on `ensures`
+clauses. Tagging only the `requires` clauses would work in the meantime but would leave most
+GUMBO guarantees untraced.
 
 ### What
 
