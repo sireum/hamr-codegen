@@ -34,6 +34,16 @@ REPOS_TO_CHECK = [
     ("sireum", "kekinian"),                 # https://github.com/sireum/kekinian/actions
 ]
 
+# Runs that cannot be cleared and are not to be reported: (owner, repo, run id) -> why.  Each
+# gets an info line instead.  A run drops out of the check on its own once it was created
+# more than FETCH_DAYS ago, so an entry can go after that.
+IGNORED_RUNS = {
+    # workflow_dispatch run queued since 2026-11-09 with no jobs: cancel and force-cancel
+    # answer 409 "has not been queued yet", delete answers 403 (2026-11-30).  Out of the
+    # window after 2026-12-18.
+    ("santoslab", "gumbox-case-studies", 42648861008): "stuck in queue; GitHub refuses to cancel or delete it",
+}
+
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN")
 
 if not GITHUB_TOKEN:
@@ -219,6 +229,10 @@ def check_runs(owner, repo, workflow, now):
     ran_starts = [attempt_start(r) for r in runs if ran_to_end(r)]
     problems = []
     for run in recent:
+        why = IGNORED_RUNS.get((owner, repo, run.get("id")))
+        if why is not None:
+            print(f"ℹ️ [{owner}/{repo}] Workflow '{name}' run ignored ({why}): {describe(run)}")
+            continue
         if run.get("status") != "completed":
             hours = (now - attempt_start(run)).total_seconds() / 3600
             if hours > STUCK_HOURS:
