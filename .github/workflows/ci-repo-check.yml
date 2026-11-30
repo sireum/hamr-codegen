@@ -1,9 +1,16 @@
 name: Check Disabled Workflows
 
+# Checks every GitHub Actions workflow of the repositories listed in bin/scripts/repocheck.py
+# (this one, kekinian and the model/example repositories): fails if one was disabled for
+# inactivity, or a run of it on the default branch in the past week did not complete --
+# cancelled, timed out or failed to start with no later run completing, or still queued or
+# running long after it should have finished -- so a run cut short by a GitHub Actions
+# problem rather than a test failure is noticed and restarted.
+
 on:
   push:
   schedule:
-    - cron: "0 2 * * 6" # every sunday at 2am
+    - cron: "0 2 * * 6" # every Saturday at 02:00 UTC
   workflow_dispatch:
 
 # a new run of this workflow on the same ref cancels the one in progress, so superseded
@@ -25,7 +32,7 @@ jobs:
         with:
           python-version: '3.x'
 
-      - name: Run workflow checker
+      - name: Check the workflows are enabled and their recent runs completed
         env:
           GITHUB_TOKEN: ${{ secrets.REPO_PAT }}
         run: python3 bin/scripts/repocheck.py
