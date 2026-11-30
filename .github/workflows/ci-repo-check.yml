@@ -1,4 +1,4 @@
-name: Check Disabled Workflows
+name: Check CI Workflows
 
 # Checks every GitHub Actions workflow of the repositories listed in bin/scripts/repocheck.py
 # (this one, kekinian and the model/example repositories): fails if one was disabled for
@@ -10,7 +10,7 @@ name: Check Disabled Workflows
 on:
   push:
   schedule:
-    - cron: "0 2 * * 6" # every Saturday at 02:00 UTC
+    - cron: "0 14 * * *" # daily at 14:00 UTC, after the 02:00 UTC scheduled CIs have had time to finish
   workflow_dispatch:
 
 # a new run of this workflow on the same ref cancels the one in progress, so superseded

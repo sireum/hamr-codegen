@@ -54,7 +54,8 @@ if not GITHUB_TOKEN:
     sys.exit(1)
 
 # How far back runs are checked, by when their latest attempt started.  This workflow runs
-# weekly; the extra day overlaps the previous check, so a run is not missed between two.
+# daily, so a run that did not complete is reported every day for a week (and a day) unless
+# it is re-run or a later run gets through -- and a check missed for a few days loses nothing.
 LOOKBACK_DAYS = 8
 
 # Runs created this far back are fetched: GitHub allows a run to be re-run for 30 days
@@ -247,9 +248,9 @@ def describe(run):
     return (f"run {run.get('id')} ({run.get('event')}, attempt {run.get('run_attempt') or 1} "
             f"started {format_time(attempt_start(run))}): {run.get('html_url')}")
 
-def check_runs(owner, repo, workflow, now):
-    """Reports the workflow's recent runs that did not complete (see the top of this file)."""
-    name = workflow.get("name")
+def check_runs(owner, repo, workflow, triggers, label, now):
+    """Reports the workflow's recent runs that did not complete (see the top of this file).
+    `label` names the workflow and its triggers in every line."""
     branch = default_branch(owner, repo)
     if branch is None:
         return
@@ -262,15 +263,13 @@ def check_runs(owner, repo, workflow, now):
     runs = [r for r in runs if r.get("event") not in PULL_REQUEST_EVENTS]
     recent = [r for r in runs if r.get("status") != "completed" or attempt_start(r) >= since]
     if not recent:
-        triggers = workflow_triggers(owner, repo, workflow, branch)
         if triggers == {"workflow_call"}:
-            print(f"ℹ️ [{owner}/{repo}] Workflow '{name}' is a reusable workflow (on: workflow_call): "
-                  f"its jobs run as part of the runs of the workflows that call it, checked there")
+            print(f"ℹ️ [{owner}/{repo}] {label} is a reusable workflow: its jobs run as part of the "
+                  f"runs of the workflows that call it, checked there")
         else:
             # the triggers say whether a run was due: one without a schedule runs only when
             # pushed to or started by hand
-            on = ", ".join(sorted(triggers)) if triggers else "unknown"
-            print(f"ℹ️ [{owner}/{repo}] Workflow '{name}' has no run on {branch} since {format_time(since)} (triggers: {on})")
+            print(f"ℹ️ [{owner}/{repo}] {label} has no run on {branch} since {format_time(since)}")
         return
 
     ran_starts = [attempt_start(r) for r in runs if ran_to_end(r)]
@@ -278,7 +277,7 @@ def check_runs(owner, repo, workflow, now):
     for run in recent:
         why = IGNORED_RUNS.get((owner, repo, run.get("id")))
         if why is not None:
-            print(f"ℹ️ [{owner}/{repo}] Workflow '{name}' run ignored ({why}): {describe(run)}")
+            print(f"ℹ️ [{owner}/{repo}] {label} run ignored ({why}): {describe(run)}")
             continue
         if run.get("status") != "completed":
             hours = (now - attempt_start(run)).total_seconds() / 3600
@@ -291,11 +290,11 @@ def check_runs(owner, repo, workflow, now):
 
     if problems:
         for p in problems:
-            problem(f"⚠️ [{owner}/{repo}] Workflow '{name}' run {p}")
+            problem(f"⚠️ [{owner}/{repo}] {label} run {p}")
     else:
         latest = max(recent, key=attempt_start)
         state = latest.get("conclusion") if latest.get("status") == "completed" else latest.get("status")
-        print(f"✅ [{owner}/{repo}] Workflow '{name}': {len(recent)} run(s) since {format_time(since)}, "
+        print(f"✅ [{owner}/{repo}] {label}: {len(recent)} run(s) since {format_time(since)}, "
               f"all completed or running; the latest is {state}")
 
 def check_repo(owner, repo, now):
@@ -308,16 +307,20 @@ def check_repo(owner, repo, now):
         problem(f"❌ [{owner}/{repo}] No workflows found")
         return
 
+    branch = default_branch(owner, repo)
     for workflow in workflows:
         name = workflow.get("name")
         state = workflow.get("state") or "unknown"
         try:
+            # every line names the workflow's triggers, read from its file on the default branch
+            triggers = workflow_triggers(owner, repo, workflow, branch) if branch else None
+            label = f"Workflow '{name}' (on: {', '.join(sorted(triggers)) if triggers else 'unknown'})"
             if state == "active":
-                check_runs(owner, repo, workflow, now)
+                check_runs(owner, repo, workflow, triggers, label, now)
             elif state == "disabled_manually":
-                print(f"ℹ️ [{owner}/{repo}] Workflow '{name}' is disabled by hand")
+                print(f"ℹ️ [{owner}/{repo}] {label} is disabled by hand")
             else:
-                problem(f"⚠️ [{owner}/{repo}] Workflow '{name}' is not active (state: {state})")
+                problem(f"⚠️ [{owner}/{repo}] {label} is not active (state: {state})")
         except Exception as e:
             # e.g. a field with an unexpected value: report it and go on with the others
             problem(f"❌ [{owner}/{repo}] Checking workflow '{name}' failed: {e!r}")
