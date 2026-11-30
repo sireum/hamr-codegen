@@ -1,4 +1,6 @@
+import base64
 import os
+import re
 import urllib.parse
 import urllib.request
 import json
@@ -20,8 +22,9 @@ from datetime import datetime, timedelta, timezone
 #    started, whatever came after it.
 # Runs triggered by pull requests are left out.  A run that completed with a test failure
 # is not reported here: the workflow's own notifications cover that.  A re-run keeps its
-# run's id, so re-running a cancelled run clears it.  A workflow with no run of its own (a
-# reusable one, `on: workflow_call`, runs as part of its caller) gets an info line.
+# run's id, so re-running a cancelled run clears it.  A workflow with no recent run gets an
+# info line, saying so if it is a reusable workflow (triggered only by workflow_call): its
+# jobs run as part of its callers' runs, and are checked there.
 REPOS_TO_CHECK = [
     ("santoslab", "isolette-artifacts"),    # https://github.com/santoslab/isolette-artifacts/actions
     ("santoslab", "hamr-examples"),         # https://github.com/santoslab/hamr-examples/actions
@@ -204,6 +207,42 @@ def superseded(owner, repo, run):
             return False
     return True
 
+def workflow_triggers(owner, repo, workflow, branch):
+    """The events in the workflow file's `on:` on `branch`, or None if the file could not be
+    read or its `on:` not made out.  Reads the forms workflows use -- a scalar, a [list], a
+    {mapping}, or a block of keys or `- items` -- without a YAML parser, which the runner's
+    Python lacks."""
+    path = urllib.parse.quote(workflow.get("path") or "")
+    data = get_json(owner, repo, f"/contents/{path}?{urllib.parse.urlencode({'ref': branch})}")
+    if not data or data.get("encoding") != "base64":
+        return None
+    lines = base64.b64decode(data.get("content") or "").decode("utf-8", errors="replace").splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"""^(?:on|'on'|"on")\s*:\s*(.*?)\s*(?:#.*)?$""", line)
+        if not m:
+            continue
+        value = m.group(1)
+        if value.startswith("[") or value.startswith("{"):
+            return set(re.findall(r"[A-Za-z_]+(?=\s*(?:,|\]|:|$))", value.strip("[]{}") + ","))
+        if value:
+            return {value.strip("'\"")}
+        events = set()
+        indent = None
+        for body in lines[i + 1:]:
+            if not body.strip() or body.lstrip().startswith("#"):
+                continue
+            width = len(body) - len(body.lstrip())
+            if width == 0:
+                break
+            if indent is None:
+                indent = width
+            if width == indent:
+                key = re.match(r"""^\s*(?:-\s*)?['"]?([A-Za-z_]+)['"]?\s*:?""", body)
+                if key:
+                    events.add(key.group(1))
+        return events or None
+    return None
+
 def describe(run):
     return (f"run {run.get('id')} ({run.get('event')}, attempt {run.get('run_attempt') or 1} "
             f"started {format_time(attempt_start(run))}): {run.get('html_url')}")
@@ -223,7 +262,15 @@ def check_runs(owner, repo, workflow, now):
     runs = [r for r in runs if r.get("event") not in PULL_REQUEST_EVENTS]
     recent = [r for r in runs if r.get("status") != "completed" or attempt_start(r) >= since]
     if not recent:
-        print(f"ℹ️ [{owner}/{repo}] Workflow '{name}' has no run of its own on {branch} since {format_time(since)}")
+        triggers = workflow_triggers(owner, repo, workflow, branch)
+        if triggers == {"workflow_call"}:
+            print(f"ℹ️ [{owner}/{repo}] Workflow '{name}' is a reusable workflow (on: workflow_call): "
+                  f"its jobs run as part of the runs of the workflows that call it, checked there")
+        else:
+            # the triggers say whether a run was due: one without a schedule runs only when
+            # pushed to or started by hand
+            on = ", ".join(sorted(triggers)) if triggers else "unknown"
+            print(f"ℹ️ [{owner}/{repo}] Workflow '{name}' has no run on {branch} since {format_time(since)} (triggers: {on})")
         return
 
     ran_starts = [attempt_start(r) for r in runs if ran_to_end(r)]
