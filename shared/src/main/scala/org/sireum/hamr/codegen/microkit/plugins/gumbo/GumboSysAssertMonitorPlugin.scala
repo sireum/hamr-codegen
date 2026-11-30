@@ -116,52 +116,61 @@ object GumboSysAssertMonitorPlugin {
         // this composition's index among the model's, for SystemView::frame_ended
         val compIdx: Z = ops.ISZOps(ContractObserverPlugin.getInfo(localStore).get.compositionIds).indexOf(composition.id)
 
-        // Uses its own sys_assert_last_index sentinel (independent of gumbo_monitor's
-        // last_index) so initialization and conformance checking run correctly even
-        // though gumbo_monitor executes first.
+        // The system layer's run.  MonitorSync::begin has already placed the run in the
+        // schedule and read everything its checks read; the GUMBO layer, when there is one,
+        // ran first on the same MonitorRun.
         val sysAssertBody: ST =
-          st"""let state = api.get_sched_state();
+          st"""let idx = run.idx;
+              |let mut view = MonitorView { api: api, focus: None };
+              |let mut sink = RunSink { quiet: run.quiet };
               |
-              |if self.sys_assert_last_index == u32::MAX {
-              |  let schedule = api.get_sched_schedule();
-              |  buildUserChannelTables(
-              |    &schedule, &mut self.prev_user_ch, &mut self.next_user_ch);
-              |  $sysType::validate_schedule(schedule.num_timeslices as usize, &schedule.timeslice_ch,
-              |    &schedule.is_user_partition, thread_of, &mut LogSink);
+              |if run.first {
+              |  // the schedule itself: reported whatever the monitor's timing
+              |  $sysType::validate_schedule(self.sync.n, &self.sync.timeslice_ch,
+              |    &self.sync.is_user_partition, thread_of, &mut LogSink);
               |}
               |
-              |let idx = state.current_timeslice as usize;
-              |
-              |if self.sys_assert_last_index == u32::MAX {
-              |  // First compute phase — initialize ready set and cascade
-              |  let mut view = MonitorView { api: api, focus: None };
-              |  self.sys_assert.on_init(&mut view, &mut LogSink);
-              |  if let Some(next) = thread_of(self.next_user_ch[idx]) {
-              |    note_dispatch(next);
-              |    latch_received(next, &mut view);
-              |  }
-              |  self.sys_assert_last_index = state.current_timeslice;
+              |if !run.coherent {
+              |  // What this run read may not describe its own slot: none of it is used, and the
+              |  // marking no longer follows the hyperperiod
+              |  self.sys_assert_suspended = true;
               |  return;
               |}
               |
-              |// A new hyperperiod: the current timeslice index is not past the last one seen
-              |let wrapped = state.current_timeslice <= self.sys_assert_last_index;
+              |if run.first {
+              |  // First compute phase — initialize ready set and cascade -- suspended at once if the
+              |  // monitor started late, when threads may already have computed
+              |  self.sys_assert.on_init(&mut view, &mut sink);
+              |  if !run.in_step {
+              |    self.sys_assert_suspended = true;
+              |  }
+              |  if let Some(next) = thread_of(self.sync.next_user_ch[idx]) {
+              |    note_dispatch(next);
+              |    latch_received(next, &mut view);
+              |  }
+              |  return;
+              |}
+              |
               |// Whether every thread dispatched before this slot completed: the scheduler
               |// publishes the previous one's channel once it has, 0 while it is still running,
               |// and how many dispatches of any thread are still running
-              |let prev_ch = self.prev_user_ch[idx];
-              |let prev_running = state.last_yielded_ch != prev_ch;
-              |let overran = prev_ch != 0 && (prev_running || state.outstanding != 0);
+              |let prev_ch = self.sync.prev_user_ch[idx];
+              |let prev_running = run.state.last_yielded_ch != prev_ch;
+              |let overran = prev_ch != 0 && (prev_running || run.state.outstanding != 0);
               |
-              |let mut view = MonitorView { api: api, focus: None };
-              |if self.sys_assert_suspended {
-              |  // An overrun's late output reaches its consumers in the frame it ran in, which then
-              |  // mixes two dispatches of the thread; checking resumes with the next hyperperiod,
-              |  // whose frame starts here
-              |  if wrapped && !overran {
+              |if !run.in_step {
+              |  // A slot of this monitor went by unrun: completions went unobserved, so the marking
+              |  // no longer follows the hyperperiod
+              |  self.sys_assert_suspended = true;
+              |} else if self.sys_assert_suspended {
+              |  // Checking resumes at the start of a hyperperiod -- before its first user dispatch,
+              |  // with nothing outstanding -- once the monitor is back in step.  After an overrun:
+              |  // its late output reaches its consumers in the frame it ran in, which then mixes two
+              |  // dispatches of the thread, so the next hyperperiod is the first clean one
+              |  if run.frame_start && !overran && !run.quiet {
               |    self.sys_assert_suspended = false;
               |    $obs::SystemView::frame_ended(&mut view, $compIdx);
-              |    self.sys_assert.restart_frame(&mut view, &mut LogSink);
+              |    self.sys_assert.restart_frame(&mut view, &mut sink);
               |    log::warn!("system assertions of composition ${composition.id} resumed");
               |  }
               |} else if overran {
@@ -175,19 +184,17 @@ object GumboSysAssertMonitorPlugin {
               |} else if let Some(prev) = thread_of(prev_ch) {
               |  // the thread that just yielded: fire its transition and check the assertions
               |  producer_completed(prev);
-              |  self.sys_assert.on_complete(prev, &mut view, &mut LogSink);
+              |  self.sys_assert.on_complete(prev, &mut view, &mut sink);
               |}
               |
               |// the thread that runs next: what it receives on an input a composition aliases is
               |// latched now, once the completion above has ended the frame if it was the last --
               |// so it belongs to the frame the thread runs in (the GUMBO layer read it earlier in
               |// this run; the per-run cache gives the same value)
-              |if let Some(next) = thread_of(self.next_user_ch[idx]) {
+              |if let Some(next) = thread_of(self.sync.next_user_ch[idx]) {
               |  note_dispatch(next);
               |  latch_received(next, &mut view);
-              |}
-              |
-              |self.sys_assert_last_index = state.current_timeslice;"""
+              |}"""
 
         // Update impl: append sys_assert_monitor call to timeTriggered,
         // add the sys-assert field inits to new(), add sys_assert_monitor method
@@ -199,15 +206,10 @@ object GumboSysAssertMonitorPlugin {
                 case Some(mb) => mb.items
                 case _ => ISZ()
               }
-              // The run starts with begin_monitor_run.  The GUMBO layer's body already does
-              // that, and then runs gumbo_monitor; without the layer the body is the
-              // component's default one, which this replaces.
-              val startsRun: B = ops.ISZOps(existingItems).exists((i: RAST.BodyItem) =>
-                ops.StringOps(i.prettyST.render).contains("begin_monitor_run("))
-              val runStart: ISZ[RAST.BodyItem] =
-                if (startsRun) existingItems else ISZ(RAST.BodyItemST(st"${ContractObserverPlugin.beginMonitorRunCall}"))
+              // The scaffolding's body places the run in the schedule (MonitorSync::begin) and,
+              // with the GUMBO layer, runs gumbo_monitor; the system layer runs after it
               updatedImplItems = updatedImplItems :+ fn(
-                body = Some(RAST.MethodBody(runStart :+ RAST.BodyItemST(st"self.sys_assert_monitor(api);"))))
+                body = Some(RAST.MethodBody(existingItems :+ RAST.BodyItemST(st"self.sys_assert_monitor(api, &run);"))))
             case fn: RAST.FnImpl if fn.sig.ident.prettyST.render == "new" =>
               var updatedBodyItems: ISZ[RAST.BodyItem] = ISZ()
               fn.body match {
@@ -216,8 +218,7 @@ object GumboSysAssertMonitorPlugin {
                     bi match {
                       case bis: RAST.BodyItemSelf =>
                         updatedBodyItems = updatedBodyItems :+ bis(items = bis.items :+
-                          st"sys_assert_last_index: u32::MAX," :+ st"sys_assert: $sysType::new()," :+
-                          st"sys_assert_suspended: false,")
+                          st"sys_assert: $sysType::new()," :+ st"sys_assert_suspended: false,")
                       case other =>
                         updatedBodyItems = updatedBodyItems :+ other
                     }
@@ -241,13 +242,10 @@ object GumboSysAssertMonitorPlugin {
           items = monitorContrib.appStructDef.items :+
             RAST.StructField(
               visibility = RAST.Visibility.Private, isGhost = F,
-              ident = RAST.IdentString("sys_assert_last_index"),
-              fieldType = RAST.TyPath(ISZ(ISZ("u32")), None())) :+
-            RAST.StructField(
-              visibility = RAST.Visibility.Private, isGhost = F,
               ident = RAST.IdentString("sys_assert"),
               fieldType = RAST.TyPath(ISZ(ISZ(sysType)), None())) :+
-            // after a thread overran its slot, until the next hyperperiod
+            // after a thread overran its slot, or the monitor fell out of step, until a clean
+            // hyperperiod start
             RAST.StructField(
               visibility = RAST.Visibility.Private, isGhost = F,
               ident = RAST.IdentString("sys_assert_suspended"),

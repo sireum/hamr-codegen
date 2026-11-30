@@ -458,7 +458,7 @@ object UserLandMonitorPlugin {
         val schedTemplateContributions: ISZ[ST] = ISZ(
           st"""#######################################
               |# SCHEDULE STATE
-              |# Broadcast region written by the scheduler before every dispatch.
+              |# Broadcast region written by the scheduler at the start of every slot.
               |# The runtime monitor maps this region read-only to observe which
               |# protection domain last yielded and which will be dispatched next.
               |# Must match SCHED_STATE_VADDR / SCHED_STATE_SIZE in scheduler_config.h.
@@ -600,7 +600,7 @@ object StaticContent {
         |bool scheduler_running;
         |
         |// Pointer to the schedule state shared memory region.
-        |// Monitors that map this region can read current_timeslice.
+        |// Monitors that map this region can read current_timeslice and slot_seq.
         |volatile sb_queue_hamr_SchedState_1_t *sb_queue_sched_state = (volatile sb_queue_hamr_SchedState_1_t *)SCHED_STATE_VADDR;
         |
         |hamr_SchedState sched_state = {0};
@@ -643,14 +643,24 @@ object StaticContent {
         |uint32_t outstanding[64];
         |uint32_t total_outstanding = 0;
         |
+        |// The slots started since the schedule began, padding ones included, published with
+        |// each as sched_state.slot_seq.  The timeslice index alone cannot tell a monitor how many
+        |// slots went by between two of its runs -- it comes round every hyperperiod -- so a
+        |// monitor that ran late, or missed a slot of its own, could not tell it had.
+        |uint32_t slot_seq = 0;
+        |
         |void notify() {
         |    microkit_channel ch = user_schedule.timeslice_ch[current_timeslice];
-        |    if (ch != 0) { // channel 0 is used to pad out a schedule
-        |        sched_state.current_timeslice = current_timeslice;
-        |        sched_state.last_yielded_ch = (last_user_ch != 0 && outstanding[last_user_ch] == 0) ? last_user_ch : 0;
-        |        sched_state.outstanding = total_outstanding;
-        |        put_sched_state();
+        |    // Every slot is published, a padding one too: a monitor whose run is late then sees
+        |    // the slot it actually runs in, not the last one that dispatched something.
+        |    slot_seq++;
+        |    sched_state.slot_seq = slot_seq;
+        |    sched_state.current_timeslice = current_timeslice;
+        |    sched_state.last_yielded_ch = (last_user_ch != 0 && outstanding[last_user_ch] == 0) ? last_user_ch : 0;
+        |    sched_state.outstanding = total_outstanding;
+        |    put_sched_state();
         |
+        |    if (ch != 0) { // channel 0 is used to pad out a schedule
         |        if (user_schedule.is_user_partition[current_timeslice]) {
         |            last_user_ch = ch;
         |            if (outstanding[ch] < 2) {
@@ -791,14 +801,16 @@ object StaticContent {
         |#define SCHED_SCHEDULE_VADDR ${UserLandMonitorPlugin.schedScheduleVaddrHex}UL
         |#define SCHED_SCHEDULE_SIZE  (${UserLandMonitorPlugin.schedRegionSizeKiB}UL * 1024UL)  // 4 KB
         |
-        |// Schedule state broadcast: written by the scheduler before every dispatch.
+        |// Schedule state broadcast: written by the scheduler at the start of every slot.
         |// Monitors that map this region (read-only) can inspect it to determine
-        |// the current timeslice index, and whether the threads dispatched before it completed.
+        |// the current timeslice index, whether the threads dispatched before it completed,
+        |// and how many slots have started.
         |// The layout of hamr_SchedState, which the scheduler publishes (sb_types.h).
         |typedef struct sched_state {
         |    uint32_t last_yielded_ch;   // the previous user slot's channel once its thread completed, else 0
         |    uint32_t outstanding;       // the dispatches, of every thread, not yet completed
         |    uint32_t current_timeslice; // index into the schedule of the current timeslice
+        |    uint32_t slot_seq;          // the slots started since the schedule began, padding included
         |} sched_state_t;
         |
         |typedef struct schedule_config {

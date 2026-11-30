@@ -169,8 +169,10 @@ object UserLandMonitorInjector {
     // Build the synthetic hamr::SchedState record type.  Its Unsigned_32 fields mirror
     // the sched_state_t struct in scheduler_config.h: current_timeslice is the slot being
     // dispatched, last_yielded_ch the channel of the user slot dispatched before it once
-    // that thread has completed (0 while it is still running), and outstanding the number of
-    // dispatches, of every thread, not yet completed.
+    // that thread has completed (0 while it is still running), outstanding the number of
+    // dispatches, of every thread, not yet completed, and slot_seq the number of slots
+    // started since the schedule began, padding ones included -- so a monitor can tell
+    // that slots went by between two of its runs even when the index has come round.
     // The type is added to
     // model.dataComponents so that TypeResolver builds it into the AadlTypes map and the
     // Rust/C type generators produce corresponding struct definitions.
@@ -191,7 +193,8 @@ object UserLandMonitorInjector {
       category = ir.ComponentCategory.Data,
       classifier = Some(ir.Classifier(schedStateClassifier)),
       features = ISZ(),
-      subComponents = ISZ(makeFieldComp("last_yielded_ch"), makeFieldComp("outstanding"), makeFieldComp("current_timeslice")),
+      subComponents = ISZ(makeFieldComp("last_yielded_ch"), makeFieldComp("outstanding"), makeFieldComp("current_timeslice"),
+        makeFieldComp("slot_seq")),
       connections = ISZ(), connectionInstances = ISZ(), properties = ISZ(),
       flows = ISZ(), modes = ISZ(), annexes = ISZ(), uriFrag = "")
 

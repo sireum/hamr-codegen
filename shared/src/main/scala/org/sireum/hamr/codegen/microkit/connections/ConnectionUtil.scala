@@ -8,6 +8,7 @@ import org.sireum.hamr.codegen.microkit.plugins.c.types.CTypeProvider
 import org.sireum.hamr.codegen.microkit.types.{MicrokitLayout, MicrokitTypeUtil, QueueTemplate}
 import org.sireum.hamr.codegen.microkit.util._
 import org.sireum.hamr.codegen.microkit.plugins.gumbo.GumboRustUtil
+import org.sireum.hamr.codegen.microkit.plugins.monitors.UserLandMonitorInjector
 import org.sireum.hamr.codegen.common.symbols.GclAnnexClauseInfo
 import org.sireum.hamr.ir.{ConnectionInstance, Name}
 
@@ -92,6 +93,15 @@ object ConnectionUtil {
 
       cMethodApiSigs = cMethodApiSigs :+ QueueTemplate.getClientNumInvalid_C_MethodSig(dstPort.identifier)
       cMethodApis = cMethodApis :+ QueueTemplate.getClientNumInvalid_C_Method(dstPort.identifier, cTypeName, dstQueueSize)
+
+      // A runtime monitor's schedule-state port also says whether anything was published
+      // since its last read: a read that overlaps a publish returns the state before it but
+      // leaves the queue non-empty, which is how MonitorSync tells that the scheduler moved
+      // on while a run read (GumboMonitorPlugin.monitorSyncItems)
+      if (aadlType.name == UserLandMonitorInjector.schedStateClassifier) {
+        cMethodApiSigs = cMethodApiSigs :+ QueueTemplate.getClientIsEmpty_C_MethodSig(dstPort.identifier)
+        cMethodApis = cMethodApis :+ QueueTemplate.getClientIsEmpty_C_Method(dstPort.identifier, cTypeName, dstQueueSize)
+      }
 
       if (peekApi) {
         cMethodApiSigs = cMethodApiSigs :+

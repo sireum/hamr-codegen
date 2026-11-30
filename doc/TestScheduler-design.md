@@ -1914,6 +1914,47 @@ and a thread that faults while initializing keeps the schedule from starting (se
 verdict").  In the domain-scheduled builds the `_MON` reports a fault the same way, and leaves the
 thread suspended.
 
+**A monitor that fell out of step (D40).**  D35 covers a *thread* that runs late; the monitor
+can run late too.  Its child PD runs below the threads' `_MON`s, so a run that outlasts its slot
+is preempted by the next thread, and a run that starts late may find the scheduler past its
+slot; its pending notifications then merge, and a slot of it goes by unrun.  The timeslice index
+cannot show either -- it comes round every hyperperiod -- and a saved pre-state used to survive
+its completion check, so a monitor that missed the slot before a thread checked that thread's
+next completion against the dispatch before.  (Seen in INSPECTA-models CI on macOS, 2026-11-28:
+`thermostat_mt_ma_ma CEP_Post`, with temp 97 as the pre-state and the output MA gives for 98.)
+So:
+
+- the monitor variants' scheduler publishes, at the start of every slot, padding ones too,
+  `sched_state.slot_seq`: the slots started since the schedule began;
+- a monitor run starts with `MonitorSync::begin`, which reads `sched_state`, then everything the
+  checks read (`begin_monitor_run`: events polled, every data port and state variable sampled),
+  then asks whether anything was published on `sched_state` since (`sched_state_is_empty`, which
+  the schedule-state port alone among data ports gets).  A read that overlaps a publish returns
+  the previous state but leaves the queue non-empty, so a second read could not tell; the
+  queue can.  The run is *coherent* when nothing was published and it runs in a slot of this
+  monitor (its own channel constant), and *in step* when, besides, the slots since its previous
+  coherent run reach exactly its next slot.  Its first run is in step only in its first slot of
+  the first hyperperiod with no user slot before it;
+- both layers take the same `MonitorRun`.  An incoherent run uses nothing it read: the GUMBO
+  layer drops its pre-states, the system layer is suspended.  A run out of step does the same,
+  but keeps capturing the next thread's pre-state and latches.  A late first run skips the
+  initialization checks;
+- after either, the checks keep their bookkeeping but report nothing (`RunSink` with `quiet`)
+  until a hyperperiod start -- a run whose next user slot is the schedule's first -- at least
+  n + 2 slots (n: the schedule's) after the first coherent run since the loss, in step
+  throughout.  A check from there on is of a dispatch whose thread's previous dispatch, at
+  most n slots earlier, was observed from a coherent run, so its event cursors, latches and
+  pre-state were refreshed by a dispatch the monitor saw.  The system layer resumes there,
+  with a new frame, if nothing is outstanding; after a user overrun alone it resumes at the
+  first such hyperperiod start, which `wrapped` (index not past the last one seen) did not
+  ensure;
+- `ComponentContracts::on_complete` consumes the pre-state whatever the outcome, so it serves
+  one completion.
+
+The monitor logs `*** MONITOR OUT OF STEP ... ***` (or `*** MONITOR STARTED LATE ... ***`) once
+per loss and `monitor back in step with the schedule: checks report again` when it resumes;
+neither is a violation.
+
 All variants build in one `build/` directory, so an object compiled with one variant's
 `MON_CFLAGS` must not be linked into the next.  sDDF ties the objects to its own stamp
 (`board/common.mk`, `.board_cflags-*`), but hashes `CFLAGS` before `system.mk` extends it, so it
@@ -2509,6 +2550,7 @@ path and the flush-under-stepped-scheduling problem is the first thing to solve.
 | D36 | A failed CEP_Pre is a contract violation: the sender did not meet the receiver's contract.  The test controller fails the test, as Slang system testing does, and rejects the dispatch -- the scheduler passes the slot without dispatching the thread, and the controller rewinds the cursors its check read; the system layers resume with the next hyperperiod.  A test that does it on purpose declares `Expect::CepPre(thread)`.  The monitors report it but do not reject it, as Slang's runtime monitoring does not (D37) | An input outside a thread's assumptions is the sender's fault, not the thread's; letting it through would test the thread outside its contract.  Treating it as information missed multi-port `compute` assumptions, which `I_Guar => I_Assm` does not cover.  Injected and produced values are treated alike, as in Slang; a robustness test says so explicitly |
 | D37 | The monitors check a dispatch's CEP_Post even when its CEP_Pre failed, as Slang's runtime monitoring does.  There is no excuse flag; `CepPostExcused` is gone | Matching Slang keeps the two platforms' monitor output comparable.  The controller is unaffected: it rejects the dispatch, which then never completes |
 | D38 | An event port a composition declares an alias for must have a single-element queue on any thread, contracts or not, as a contracted thread's ports must (`MicrokitGumboLinter`).  Both are errors when system testing or `--runtime-monitoring` is requested, and warnings otherwise | The run-time checks read one element per dispatch, which matches the thread only when its queue holds one; the compositions-only models (D34) read ports of threads without contracts, which the thread rule did not reach.  A build with neither has no such reader, and a Verus proof of a thread does not read its queue that way, so it is not refused |
+| D40 | A monitor run checks only what it read inside its own slot, with no slot of it gone by unrun since its previous run: the scheduler publishes `sched_state.slot_seq` with every slot, and `MonitorSync::begin` samples everything the checks read, then checks that nothing was published since it read the state.  After a run that is not, the checks report nothing until a hyperperiod start at least n + 2 slots after the first coherent run since, in step throughout; a saved pre-state serves one completion | The monitor runs below the threads' `_MON`s, so a late run is preempted or merges with the next; the timeslice index comes round every hyperperiod and cannot show a missed slot, and a pre-state kept past its completion let a missed dispatch slot pair one dispatch's output with the one before (INSPECTA-models CI, macOS, 2026-11-28).  Reporting nothing for one to two hyperperiods is the price of not guessing which bookkeeping a lost observation spoiled |
 
 ## Plugin structure
 

@@ -152,10 +152,6 @@ object ContractObserverPlugin {
       yield MicrokitUtil.getComponentIdPath(t)
   }
 
-  // How a monitor's timeTriggered starts each run: the schedule and the timeslice it runs
-  // in let the adapter tell when a new frame has started.
-  val beginMonitorRunCall: String = "begin_monitor_run(api);"
-
   // Module-level items for a monitor PD's app module: the channel -> Thread map, the
   // SystemView adapter over the monitor's API, and the sink that logs exactly what the
   // monitors logged before the checks moved into crates/observers.  Kept in the monitor's
@@ -166,8 +162,10 @@ object ContractObserverPlugin {
     val threadArms: ISZ[ST] = for (t <- info.threads) yield
       st"${t}_MON => Some($crateName::Thread::$t),"
     // The monitor's API dequeues on every call, through one cursor per port.
-    //  - Data ports and state variables: the first read of a run is cached for the rest of
-    //    it -- within a run the checks describe one instant.
+    //  - Data ports and state variables: every one is read at the start of each run and
+    //    cached for the rest of it -- within a run the checks describe one instant, and
+    //    MonitorSync::begin can then confirm that instant lies in the monitor's own slot
+    //    before any check reports.
     //  - Event ports: each reader (a thread whose check reads the port, or the system layer)
     //    sees an event once, at its first check after the event arrived -- the semantics the
     //    thread itself has.  One cursor cannot give that: the producer's check would consume
@@ -186,6 +184,7 @@ object ContractObserverPlugin {
     var getterImpls: ISZ[ST] = ISZ()
     var cacheFields: ISZ[ST] = ISZ()
     var cacheInits: ISZ[ST] = ISZ()
+    var samples: ISZ[ST] = ISZ()
     var tracks: ISZ[ST] = ISZ()
     var polls: ISZ[ST] = ISZ()
     var initMarks: ISZ[ST] = ISZ()
@@ -260,6 +259,7 @@ object ContractObserverPlugin {
       } else {
         cacheFields = cacheFields :+ st"$name: Option<$ty>,"
         cacheInits = cacheInits :+ st"$name: None,"
+        samples = samples :+ st"VIEW_CACHE.$name = Some(api.$name());"
         getterImpls = getterImpls :+
           st"""fn $name(&mut self) -> $ty {
               |  unsafe {
@@ -412,7 +412,7 @@ object ContractObserverPlugin {
           |
           |$eventTrackDecls
           |// What this monitor run has read: one value per getter, and per reader for an event
-          |// port.  Cleared by begin_monitor_run at the start of every run.
+          |// port.  Filled afresh by begin_monitor_run at the start of every run.
           |struct ViewCache {
           |  ${(cacheFields, "\n")}
           |}
@@ -421,12 +421,15 @@ object ContractObserverPlugin {
           |  ${(cacheInits, "\n")}
           |};
           |
+          |/// Reads what this run's checks read: polls every event port, and samples every data
+          |/// port and state variable, so that the checks see one instant.
           |pub fn begin_monitor_run<API: ${monitorThreadId}_Full_Api>(api: &mut $appApiType<API>) {
           |  unsafe {
           |    $runStart
           |    VIEW_CACHE = ViewCache {
           |      ${(cacheInits, "\n")}
           |    };
+          |    ${(samples, "\n")}
           |  }
           |}
           |
@@ -739,13 +742,16 @@ object ContractObserverPlugin {
             st"${if (p.kind == GumboXRustUtil.SymbolKind.StateVarPre || p.isInPort) "pre" else "post"}.${p.name}"
           completeArms = completeArms :+
             st"""crate::Thread::$threadId => {
+                |  // the pre-state saved at the dispatch serves its completion alone, whatever the
+                |  // outcome: a later completion with no dispatch observed since finds none
+                |  let saved = self.pre_$threadId.take();
                 |  s.focus(Some(crate::Thread::$threadId));
                 |  let post = PostState_$threadId {
                 |    ${(postFieldInits, "\n")}
                 |  };
                 |  if s.missing() {
                 |    out.report(crate::Event::CheckSkipped { thread: "$threadId", check: "CEP_Post" });
-                |  } else if let Some(pre) = &self.pre_$threadId {
+                |  } else if let Some(pre) = &saved {
                 |    if !crate::gumbox::${threadId}_GUMBOX::${GumboXRustUtil.getCompute_CEP_Post_MethodName}(
                 |      ${(cepPostArgs, ", ")}) {
                 |      out.report(crate::Event::CepPostViolation { thread: "$threadId", pre: pre, post: &post });
@@ -824,7 +830,7 @@ object ContractObserverPlugin {
             |  }
             |
             |  /// `prev` has completed a dispatch: check its CEP_Post against the pre-state
-            |  /// saved when it was dispatched.
+            |  /// saved when it was dispatched, which this consumes.
             |  pub fn on_complete<V: SystemView, S: ViolationSink>(&mut self, prev: crate::Thread, s: &mut V, out: &mut S) {
             |    match prev {
             |      ${(completeArms ++ ContractObserverPlugin.otherThreadsArm(completeArms, threads), "\n")}
