@@ -8,6 +8,10 @@ on:
       - "jvm/src/test/resources/expected/ros2/**"
       - "jvm/src/test/resources/models/**"
       - ".github/workflows/CI-microROS.yml"
+  # weekly as well, like the other CIs: the ROS 2 and micro-ROS packages, the micro-ROS
+  # setup and the kekinian toolchain change under it without any change to the ROS codegen
+  schedule:
+    - cron: "0 2 * * 6" # every Saturday at 02:00 UTC
   workflow_dispatch:
     inputs:
       verbose:
