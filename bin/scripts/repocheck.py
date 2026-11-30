@@ -297,7 +297,14 @@ def check_runs(owner, repo, workflow, triggers, label, now):
         print(f"✅ [{owner}/{repo}] {label}: {len(recent)} run(s) since {format_time(since)}, "
               f"all completed or running; the latest is {state}")
 
+def repo_header(owner, repo):
+    """A banner naming the repository and its Actions page, ahead of its workflows' lines."""
+    url = f"https://github.com/{owner}/{repo}/actions"
+    bar = "*" * (len(url) + 6)
+    return f"\n{bar}\n** {owner}/{repo}\n** {url}\n{bar}"
+
 def check_repo(owner, repo, now):
+    print(repo_header(owner, repo))
     workflows = get_pages(owner, repo, "/actions/workflows", {}, "workflows")
     if workflows is None:
         return
