@@ -8,6 +8,7 @@ import org.sireum.hamr.codegen.common.properties.Hamr_Ros_Properties
 import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlDataPort, AadlEventDataPort, AadlEventPort, AadlPort, AadlProcess, AadlSystem, AadlThread, Dispatch_Protocol}
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types.{AadlType, ArrayType, BaseType, EnumType, RecordType}
+import org.sireum.hamr.codegen.common.util.HamrCli.CodegenNodesCodeLanguage
 import org.sireum.hamr.ir.Direction
 import org.sireum.message.{Position, Reporter}
 import org.sireum.ops.{ISZOps, StringOps}
@@ -21,8 +22,6 @@ object Generator {
   val py_launch_file_name_suffix: String = ".launch.py"
   val xml_launch_file_name_suffix: String = ".launch.xml"
   val py_package_name_suffix: String = "_py_pkg"
-  val py_src_node_name_suffix: String = "_src.py"
-  val py_src_node_entry_point_name: String = "main"
   val cpp_package_name_suffix: String = "_cpp_pkg"
   val cpp_src_node_name_suffix: String = "_src.cpp"
   val cpp_src_node_header_name_suffix: String = "_src.hpp"
@@ -76,11 +75,33 @@ object Generator {
     return packageNameT
   }
 
-  def genPyNodeSourceName(compNameS: String): String = {
-    // create target node name
-    val nodeNameT: String = s"${compNameS}${py_src_node_name_suffix}"
-    return nodeNameT
+  // The package holding a model's generated ROS 2 nodes, which is named for the node language.
+  // The interfaces and bringup packages are not: they keep their C++-derived names whatever the
+  // node language, so a model's message package does not change identity when its nodes do, and
+  // the micro-ROS package, which imports the interfaces package by name, is unaffected
+  // (doc/Ros2PythonNodes-design.md, design decision 1).  Anything that names one of these
+  // packages goes through these three, never through a suffix on another package's name.
+  def genNodePackageName(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type): String = {
+    nodesLanguage match {
+      case CodegenNodesCodeLanguage.Python => return genPyPackageName(modelName)
+      case CodegenNodesCodeLanguage.Cpp => return genCppPackageName(modelName)
+    }
   }
+
+  def genInterfacesPackageName(modelName: String): String = {
+    return s"${genCppPackageName(modelName)}_interfaces"
+  }
+
+  def genBringupPackageName(modelName: String): String = {
+    return s"${genCppPackageName(modelName)}_bringup"
+  }
+
+  // How diagnostics and docs name the client library of the generated ROS 2 nodes
+  @strictpure def clientLibraryName(nodesLanguage: CodegenNodesCodeLanguage.Type): String =
+    nodesLanguage match {
+      case CodegenNodesCodeLanguage.Python => "rclpy"
+      case CodegenNodesCodeLanguage.Cpp => "rclcpp"
+    }
 
   def genCppNodeSourceName(compNameS: String): String = {
     // create node file name
@@ -598,79 +619,6 @@ object Generator {
   }
 
   //================================================
-  //  Setup file for node source package (Python)
-  //    Example: https://github.com/santoslab/ros-examples/blob/main/tempControl_ws/src/tc_py_pkg/setup.py
-  //================================================
-
-  // genPySetupEntryPointDecl - generates entry point declaration
-  //   (console scripts entry) in setup file
-
-  //  Example:
-  //   "ts_exe = tc_py_pkg.ts_src:main"
-  def genPySetupEntryPointDecl(modelName: String,
-                               componentName: String): ST = {
-    val node_source_file_nameT = genPyNodeSourceName(componentName)
-    val py_package_nameT = genPyPackageName(modelName)
-    val node_executable_file_nameT = genExecutableFileName(componentName)
-    val entryPointDecl:ST
-      = st"\"${node_executable_file_nameT} = ${py_package_nameT}.${node_source_file_nameT}:${py_src_node_entry_point_name}\""
-    return entryPointDecl
-  }
-
-  //  Setup file for node source package
-  //    Example: https://github.com/santoslab/ros-examples/blob/main/tempControl_ws/src/tc_py_pkg/setup.py
-  def genPySetupFile(modelName: String, threadComponents: ISZ[AadlThread]): (ISZ[String], ST) = {
-    val top_level_package_nameT: String = genPyPackageName(modelName)
-    val fileName: String = "setup.py"
-
-    // build entry point declarations
-    var entry_point_decls: ISZ[ST] = IS()
-    for (comp <- threadComponents) {
-      val launch_node_decl_nameT = genPyFormatLaunchNodeDeclName(genNodeName(comp))
-      entry_point_decls =
-        entry_point_decls :+ genPySetupEntryPointDecl(modelName, genNodeName(comp))
-    }
-
-    val setupFileBody =
-      st"""# ${fileName}   in  src/${top_level_package_nameT}
-          |
-          |from setuptools import find_packages, setup
-          |
-          |${CommentTemplate.doNotEditComment_hash}
-          |
-          |package_name = '${top_level_package_nameT}'
-          |
-          |setup(
-          |    name=package_name,
-          |    version='0.0.0',
-          |    packages=find_packages(exclude=['test']),
-          |    data_files=[
-          |        ('share/ament_index/resource_index/packages',
-          |            ['resource/' + package_name]),
-          |        ('share/' + package_name, ['package.xml']),
-          |    ],
-          |    install_requires=['setuptools'],
-          |    zip_safe=True,
-          |    maintainer='sireum',
-          |    maintainer_email='sireum@todo.todo',
-          |    description='TODO: Package description',
-          |    license='TODO: License declaration',
-          |    tests_require=['pytest'],
-          |    entry_points={
-          |        'console_scripts': [
-          |            ${(entry_point_decls, ",\n")}
-          |        ],
-          |    },
-          |)
-        """
-
-    val filePath: ISZ[String] = IS("src", top_level_package_nameT, fileName)
-
-    return (filePath, setupFileBody)
-  }
-
-
-  //================================================
   //  Setup files for node source package (C++)
   //    Example: https://github.com/santoslab/ros-examples/blob/main/tempControlcpp_ws/src/tc_cpp_pkg/CMakeLists.txt
   //             https://github.com/santoslab/ros-examples/blob/main/tempControlcpp_ws/src/tc_cpp_pkg/package.xml
@@ -818,12 +766,12 @@ object Generator {
   //================================================
 
   def genLaunchCMakeListsFile(modelName: String): (ISZ[String], ST, B, ISZ[Marker]) = {
-    val top_level_package_nameT: String = genCppPackageName(modelName)
+    val bringupPkgName: String = genBringupPackageName(modelName)
     val fileName: String = "CMakeLists.txt"
 
     val setupFileBody =
       st"""cmake_minimum_required(VERSION 3.8)
-          |project(${top_level_package_nameT}_bringup)
+          |project(${bringupPkgName})
           |
           |${CommentTemplate.doNotEditComment_hash}
           |
@@ -841,22 +789,23 @@ object Generator {
           |ament_package()
         """
 
-    val filePath: ISZ[String] = IS("src", s"${top_level_package_nameT}_bringup", fileName)
+    val filePath: ISZ[String] = IS("src", bringupPkgName, fileName)
 
     return (filePath, setupFileBody, T, IS())
   }
 
-  // execDepends are the ROS packages supplying platform-provided components, so that
-  // `rosdep install` pulls the stock nodes the launch file starts -- the component-level analog
-  // of the interfaces-package dependency for platform-provided types.
-  def genLaunchPackageFile(modelName: String, execDepends: ISZ[String]): (ISZ[String], ST, B, ISZ[Marker]) = {
-    val top_level_package_nameT: String = genCppPackageName(modelName)
+  // ros2PkgName is the package of the generated ROS 2 nodes the launch files start.  execDepends
+  // are the ROS packages supplying platform-provided components, so that `rosdep install` pulls
+  // the stock nodes the launch file starts -- the component-level analog of the
+  // interfaces-package dependency for platform-provided types.
+  def genLaunchPackageFile(modelName: String, ros2PkgName: String, execDepends: ISZ[String]): (ISZ[String], ST, B, ISZ[Marker]) = {
+    val bringupPkgName: String = genBringupPackageName(modelName)
     val fileName: String = "package.xml"
     // One list rendered at the start of a line: interpolating a multi-line ST mid-line
     // would indent its continuation lines to that column rather than to the 4 spaces the
     // first entry sits at.
     val execDependEntries: ISZ[ST] =
-      ISZ(st"<exec_depend>${top_level_package_nameT}</exec_depend>") ++
+      ISZ(st"<exec_depend>${ros2PkgName}</exec_depend>") ++
         (for (d <- execDepends) yield st"<exec_depend>${d}</exec_depend>")
 
     val marker = BlockMarker(
@@ -873,7 +822,7 @@ object Generator {
           |${CommentTemplate.invertedMarkerComment_xml}
           |
           |<package format="3">
-          |    <name>${top_level_package_nameT}_bringup</name>
+          |    <name>${bringupPkgName}</name>
           |    <version>0.0.0</version>
           |    <description>TODO: Package description</description>
           |    <maintainer email="sireum@todo.todo">sireum</maintainer>
@@ -896,7 +845,7 @@ object Generator {
           |</package>
         """
 
-    val filePath: ISZ[String] = IS("src", s"${top_level_package_nameT}_bringup", fileName)
+    val filePath: ISZ[String] = IS("src", bringupPkgName, fileName)
 
     return (filePath, setupFileBody, T, IS(marker))
   }
@@ -1032,17 +981,19 @@ object Generator {
   // Generate system launch code (including a system launch file)
   //   Example:
   //     <include file="$(find-pkg-share gazebo_ros)/launch/gazebo.launch.py"/>
-  def genXmlFormatLaunchSystemDecl(top_level_package_nameT: String,
+  def genXmlFormatLaunchSystemDecl(bringupPkgName: String,
                                    system: AadlSystem): ST = {
     val launchFileName: String = genXmlLaunchFileName(system.identifier)
     val s =
       st"""
-          |<include file="$$(find-pkg-share ${top_level_package_nameT}_bringup)/launch/${launchFileName}"/>
+          |<include file="$$(find-pkg-share ${bringupPkgName})/launch/${launchFileName}"/>
         """
     return s
   }
 
-  def genXmlFormatLaunchDecls(component: AadlComponent, ros2PkgName: String,
+  // ros2PkgName is the package holding the generated ROS 2 nodes; bringupPkgName the package
+  // holding the launch files themselves, which nested-system includes are resolved against.
+  def genXmlFormatLaunchDecls(component: AadlComponent, ros2PkgName: String, bringupPkgName: String,
                              microrosPkgName: String, microRosThreadPaths: Set[ISZ[String]],
                              reporter: Reporter): (ISZ[ST], ISZ[ST], ISZ[Marker], ISZ[Marker]) = {
     var ros2Decls: ISZ[ST] = IS()
@@ -1064,9 +1015,9 @@ object Generator {
           ros2Decls = ros2Decls :+ genXmlFormatLaunchNodeDecl(ros2PkgName, thread)
           ros2Markers = ros2Markers :+ launchNodeConfigMarker(thread)
         case system: AadlSystem =>
-          ros2Decls = ros2Decls :+ genXmlFormatLaunchSystemDecl(ros2PkgName, system)
+          ros2Decls = ros2Decls :+ genXmlFormatLaunchSystemDecl(bringupPkgName, system)
         case process: AadlProcess =>
-          val (subRos2, subMicroRos, subRos2Markers, subMicroRosMarkers) = genXmlFormatLaunchDecls(process, ros2PkgName, microrosPkgName, microRosThreadPaths, reporter)
+          val (subRos2, subMicroRos, subRos2Markers, subMicroRosMarkers) = genXmlFormatLaunchDecls(process, ros2PkgName, bringupPkgName, microrosPkgName, microRosThreadPaths, reporter)
           ros2Decls = ros2Decls ++ subRos2
           microRosDecls = microRosDecls ++ subMicroRos
           ros2Markers = ros2Markers ++ subRos2Markers
@@ -1080,11 +1031,11 @@ object Generator {
 
   // For example, see https://github.com/santoslab/ros-examples/blob/main/tempControl_ws/src/tc_bringup/launch/tc.launch.py
   // Creates a launch file for each system component in the model
-  def genXmlFormatLaunchFiles(modelName: String, threadComponents: ISZ[AadlThread],
+  def genXmlFormatLaunchFiles(modelName: String, ros2PkgName: String, threadComponents: ISZ[AadlThread],
                               systemComponents: ISZ[AadlSystem],
                               microRosThreads: ISZ[AadlThread],
                               reporter: Reporter): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
-    val ros2PkgName: String = genCppPackageName(modelName)
+    val bringupPkgName: String = genBringupPackageName(modelName)
     val microrosPkgName: String = genMicroRosPackageName(modelName)
 
     var microRosThreadPaths: Set[ISZ[String]] = Set.empty
@@ -1096,9 +1047,9 @@ object Generator {
 
     for (system <- systemComponents) {
       val fileName = genXmlLaunchFileName(system.identifier)
-      val launchDir: ISZ[String] = IS("src", s"${ros2PkgName}_bringup", "launch")
+      val launchDir: ISZ[String] = IS("src", bringupPkgName, "launch")
 
-      val (ros2Decls, microRosDecls, ros2NodeMarkers, microRosNodeMarkers) = genXmlFormatLaunchDecls(system, ros2PkgName, microrosPkgName, microRosThreadPaths, reporter)
+      val (ros2Decls, microRosDecls, ros2NodeMarkers, microRosNodeMarkers) = genXmlFormatLaunchDecls(system, ros2PkgName, bringupPkgName, microrosPkgName, microRosThreadPaths, reporter)
 
       // Every launch file now carries preserved blocks -- per node for parameters, and one for
       // launch arguments -- so the header must say the file is regenerated except between
@@ -1170,8 +1121,8 @@ object Generator {
               |<launch>
               |    ${genXmlLaunchArgsBlock()}
               |
-              |    <include file="$$(find-pkg-share ${ros2PkgName}_bringup)/launch/${ros2FileName}"/>
-              |    <include file="$$(find-pkg-share ${ros2PkgName}_bringup)/launch/${microRosFileName}"/>
+              |    <include file="$$(find-pkg-share ${bringupPkgName})/launch/${ros2FileName}"/>
+              |    <include file="$$(find-pkg-share ${bringupPkgName})/launch/${microRosFileName}"/>
               |</launch>
           """
         launchFiles = launchFiles :+ (launchDir :+ fileName, topBody, T, IS(launchArgsMarker))
@@ -1358,17 +1309,18 @@ object Generator {
       case ns => ISZ(st"""namespace="${ns}"""")
     }
 
-  def genPyLaunchInclude(ros2PkgName: String, launchFileName: String): ST = {
+  def genPyLaunchInclude(bringupPkgName: String, launchFileName: String): ST = {
     return (
       st"""ld.add_action(IncludeLaunchDescription(
           |    PythonLaunchDescriptionSource(
           |        os.path.join(
-          |            get_package_share_directory("${ros2PkgName}_bringup"),
+          |            get_package_share_directory("${bringupPkgName}"),
           |            "launch",
           |            "${launchFileName}"))))""")
   }
 
-  def genPyFormatLaunchDecls(component: AadlComponent, ros2PkgName: String,
+  // ros2PkgName and bringupPkgName as for genXmlFormatLaunchDecls
+  def genPyFormatLaunchDecls(component: AadlComponent, ros2PkgName: String, bringupPkgName: String,
                              microrosPkgName: String, microRosThreadPaths: Set[ISZ[String]],
                              reporter: Reporter): (ISZ[ST], ISZ[ST], ISZ[Marker], ISZ[Marker]) = {
     var ros2Decls: ISZ[ST] = IS()
@@ -1388,10 +1340,10 @@ object Generator {
           ros2Decls = ros2Decls :+ genPyFormatLaunchNodeDecl(ros2PkgName, thread)
           ros2Markers = ros2Markers :+ pyLaunchNodeConfigMarker(thread) :+ pyLaunchOverrideMarker(thread)
         case system: AadlSystem =>
-          ros2Decls = ros2Decls :+ genPyLaunchInclude(ros2PkgName, genPyLaunchFileName(system.identifier))
+          ros2Decls = ros2Decls :+ genPyLaunchInclude(bringupPkgName, genPyLaunchFileName(system.identifier))
         case process: AadlProcess =>
           val (subRos2, subMicroRos, subRos2Markers, subMicroRosMarkers) =
-            genPyFormatLaunchDecls(process, ros2PkgName, microrosPkgName, microRosThreadPaths, reporter)
+            genPyFormatLaunchDecls(process, ros2PkgName, bringupPkgName, microrosPkgName, microRosThreadPaths, reporter)
           ros2Decls = ros2Decls ++ subRos2
           microRosDecls = microRosDecls ++ subMicroRos
           ros2Markers = ros2Markers ++ subRos2Markers
@@ -1403,11 +1355,11 @@ object Generator {
     return (ros2Decls, microRosDecls, ros2Markers, microRosMarkers)
   }
 
-  def genPyFormatLaunchFiles(modelName: String, threadComponents: ISZ[AadlThread],
+  def genPyFormatLaunchFiles(modelName: String, ros2PkgName: String, threadComponents: ISZ[AadlThread],
                              systemComponents: ISZ[AadlSystem],
                              microRosThreads: ISZ[AadlThread],
                              reporter: Reporter): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
-    val ros2PkgName: String = genCppPackageName(modelName)
+    val bringupPkgName: String = genBringupPackageName(modelName)
     val microrosPkgName: String = genMicroRosPackageName(modelName)
 
     var microRosThreadPaths: Set[ISZ[String]] = Set.empty
@@ -1419,10 +1371,10 @@ object Generator {
 
     for (system <- systemComponents) {
       val fileName = genPyLaunchFileName(system.identifier)
-      val launchDir: ISZ[String] = IS("src", s"${ros2PkgName}_bringup", "launch")
+      val launchDir: ISZ[String] = IS("src", bringupPkgName, "launch")
 
       val (ros2Decls, microRosDecls, ros2NodeMarkers, microRosNodeMarkers) =
-        genPyFormatLaunchDecls(system, ros2PkgName, microrosPkgName, microRosThreadPaths, reporter)
+        genPyFormatLaunchDecls(system, ros2PkgName, bringupPkgName, microrosPkgName, microRosThreadPaths, reporter)
 
       val header: String = CommentTemplate.invertedMarkerComment_hash
 
@@ -1523,9 +1475,9 @@ object Generator {
               |
               |    ${genPyLaunchArgsBlock()}
               |
-              |    ${genPyLaunchInclude(ros2PkgName, ros2FileName)}
+              |    ${genPyLaunchInclude(bringupPkgName, ros2FileName)}
               |
-              |    ${genPyLaunchInclude(ros2PkgName, microRosFileName)}
+              |    ${genPyLaunchInclude(bringupPkgName, microRosFileName)}
               |
               |    return ld
           """
@@ -3792,34 +3744,23 @@ object Generator {
   //  P a c k a g e   G e n e r a t o r s
   //================================================
 
-  // Unreachable: Ros2Codegen only handles ros2NodesLanguage == Cpp.  Kept for whenever Python
-  // nodes are implemented.  It no longer emits a launch file -- launch files belong to the
-  // bringup package (genLaunchPkg) and are emitted for every model regardless of node language.
-  def genPyNodePkg(modelName: String, threadComponents: ISZ[AadlThread], connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
-                 strictAADLMode: B): ISZ[(ISZ[String], ST)] = {
-    var files: ISZ[(ISZ[String], ST)] = IS()
-
-    files = files :+ genPySetupFile(modelName, threadComponents)
-
-    return files
-  }
-
-  // The bringup package, carrying both launch formats.
+  // The bringup package, carrying both launch formats.  ros2PkgName is the package of the
+  // generated ROS 2 nodes (genNodePackageName), which the node entries name.
   //
   // ros2LaunchLanguage is deliberately not consulted: XML and Python are alternative front ends
   // over the same topology, nothing but `ros2 launch` consumes either, and emitting both costs a
   // few files while letting a project hand-edit whichever it prefers.  The CMakeLists installs
   // the whole launch directory, so both formats ship without further wiring.  The option is
   // expected to be dropped.
-  def genLaunchPkg(modelName: String, threadComponents: ISZ[AadlThread], systemComponents: ISZ[AadlSystem],
+  def genLaunchPkg(modelName: String, ros2PkgName: String, threadComponents: ISZ[AadlThread], systemComponents: ISZ[AadlSystem],
                    microRosThreads: ISZ[AadlThread], reporter: Reporter): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
     var files: ISZ[(ISZ[String], ST, B, ISZ[Marker])] = IS()
 
-    files = files ++ genXmlFormatLaunchFiles(modelName, threadComponents, systemComponents, microRosThreads, reporter)
-    files = files ++ genPyFormatLaunchFiles(modelName, threadComponents, systemComponents, microRosThreads, reporter)
+    files = files ++ genXmlFormatLaunchFiles(modelName, ros2PkgName, threadComponents, systemComponents, microRosThreads, reporter)
+    files = files ++ genPyFormatLaunchFiles(modelName, ros2PkgName, threadComponents, systemComponents, microRosThreads, reporter)
     files = files :+ genLaunchCMakeListsFile(modelName)
     // the bringup package declares its stock-node dependencies regardless of launch format
-    files = files :+ genLaunchPackageFile(modelName, getNativeExecPackages(threadComponents, reporter))
+    files = files :+ genLaunchPackageFile(modelName, ros2PkgName, getNativeExecPackages(threadComponents, reporter))
 
     return files
   }
@@ -5226,7 +5167,8 @@ object Generator {
     return inits
   }
 
-  // --strict-aadl-mode governs the rclcpp backend only.  Micro-ROS nodes generate strict semantics
+  // --strict-aadl-mode governs the generated ROS 2 nodes (rclcpp or rclpy) only.  Micro-ROS nodes
+  // generate strict semantics
   // unconditionally, so a model built without the flag still gets frozen inputs and outputs
   // released at dispatch completion on its micro-ROS half.  That is deliberate rather than an
   // oversight -- lax's distinguishing behaviour is unreachable on rclc, whose executor is
@@ -5234,15 +5176,19 @@ object Generator {
   //
   // Reported rather than left implicit because it is the one place where a mixed system does not
   // do what the command line appears to say.  Info, not a warning: nothing here needs fixing.
+  //
+  // nodesLanguage is the language of the generated ROS 2 nodes, so the message names the client
+  // library the user actually gets.
   def reportMicroRosDispatchSemantics(microRosThreads: ISZ[AadlThread], strictAadlMode: B,
-                                      reporter: Reporter): Unit = {
+                                      nodesLanguage: CodegenNodesCodeLanguage.Type, reporter: Reporter): Unit = {
     if (microRosThreads.isEmpty) {
       return
     }
     val names: ISZ[String] = for (t <- microRosThreads) yield t.identifier
+    val clientLibrary: String = clientLibraryName(nodesLanguage)
     val flagNote: String =
-      if (strictAadlMode) "The flag was given, so the rclcpp nodes match them."
-      else "The flag was not given, so the rclcpp nodes are lax while these are not."
+      if (strictAadlMode) s"The flag was given, so the ${clientLibrary} nodes match them."
+      else s"The flag was not given, so the ${clientLibrary} nodes are lax while these are not."
     reporter.info(None(), RosUtil.toolName,
       st"""micro-ROS nodes always generate AADL strict semantics, whatever --strict-aadl-mode says:
           |inputs are frozen for the dispatch and outputs are released together at its completion.
@@ -6370,17 +6316,20 @@ object Generator {
   //  R E A D M E
   //================================================
 
-  def genReadme(modelName: String, ros2Threads: ISZ[AadlThread],
+  // nodesLanguage is the language of the generated ROS 2 nodes, whose package (genNodePackageName)
+  // the run instructions name.
+  def genReadme(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, ros2Threads: ISZ[AadlThread],
                 microRosThreads: ISZ[AadlThread],
                 systemComponents: ISZ[AadlSystem]): (ISZ[String], ST, B, ISZ[Marker]) = {
-    val ros2PkgName: String = genCppPackageName(modelName)
+    val ros2PkgName: String = genNodePackageName(modelName, nodesLanguage)
+    val interfacesPkgName: String = genInterfacesPackageName(modelName)
     val microrosPkgName: String = genMicroRosPackageName(modelName)
     val launchStem: String = defaultLaunchStem(systemComponents)
     val dollar: String = "$"
 
     val nodeTableRows: ISZ[ST] =
       (for (t <- ros2Threads) yield
-        st"| `${genExecutableFileName(genNodeName(t))}` | `${ros2PkgName}` | ROS2 (rclcpp) | ${if (isSporadic(t)) "Sporadic" else "Periodic"} |") ++
+        st"| `${genExecutableFileName(genNodeName(t))}` | `${ros2PkgName}` | ROS2 (${clientLibraryName(nodesLanguage)}) | ${if (isSporadic(t)) "Sporadic" else "Periodic"} |") ++
       (for (t <- microRosThreads) yield
         st"| `${genExecutableFileName(genNodeName(t))}` | `${microrosPkgName}` | microROS (rclc + rmw_microxrcedds) | ${if (isSporadic(t)) "Sporadic" else "Periodic"} |")
 
@@ -6566,9 +6515,9 @@ object Generator {
             |source /opt/ros/${dollar}ROS_DISTRO/setup.bash && source ${dollar}MICROROS_WS/install/setup.bash
             |
             |# Copy the interfaces and microROS app into the firmware workspace and build them
-            |cp -r src/${ros2PkgName}_interfaces ${dollar}MICROROS_WS/src/
+            |cp -r src/${interfacesPkgName} ${dollar}MICROROS_WS/src/
             |cp -r microros_apps/${microrosPkgName} ${dollar}MICROROS_WS/src/
-            |cd ${dollar}MICROROS_WS && colcon build --packages-select ${ros2PkgName}_interfaces ${microrosPkgName}
+            |cd ${dollar}MICROROS_WS && colcon build --packages-select ${interfacesPkgName} ${microrosPkgName}
             |
             |# Build the ROS2 packages from this workspace
             |cd - && colcon build
@@ -6680,7 +6629,15 @@ object Generator {
   // the one to reach for, and picks Python.  Both take LAUNCH_ARGS so parameters and remappings can
   // be set without editing the launch file, and LAUNCH_FILE so the ROS2-only half (or another
   // system) can be started instead of the whole thing.
-  def genMakefileLaunchTargets(launchStem: String, sourceLine: String, tab: String): ST = {
+  //
+  // BRINGUP_PKG is written as $(ROS2_PKG)_bringup when that is what it is (C++ nodes), and as the
+  // bringup package's own name otherwise: the bringup name does not follow the node package's
+  // (genNodePackageName), so for Python nodes the suffix form would name a package that does not
+  // exist.
+  def genMakefileLaunchTargets(launchStem: String, ros2PkgName: String, bringupPkgName: String,
+                               sourceLine: String, tab: String): ST = {
+    val bringupPkgRef: String =
+      if (bringupPkgName == s"${ros2PkgName}_bringup") "$(ROS2_PKG)_bringup" else bringupPkgName
     if (launchStem == "") {
       return st""
     }
@@ -6703,7 +6660,7 @@ object Generator {
           |# hardware and the agent is reachable elsewhere.
           |LAUNCH_FILE ?= ${launchStem}
           |
-          |BRINGUP_PKG := $$(ROS2_PKG)_bringup
+          |BRINGUP_PKG := ${bringupPkgRef}
           |
           |# Both formats are generated from the same model and launch the same system; pick
           |# whichever you prefer to hand-edit.
@@ -6717,10 +6674,12 @@ object Generator {
           |""")
   }
 
-  def genMakefile(modelName: String, ros2Threads: ISZ[AadlThread],
+  // nodesLanguage as for genReadme
+  def genMakefile(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, ros2Threads: ISZ[AadlThread],
                   microRosThreads: ISZ[AadlThread],
                   systemComponents: ISZ[AadlSystem]): (ISZ[String], ST, B, ISZ[Marker]) = {
-    val ros2PkgName: String = genCppPackageName(modelName)
+    val ros2PkgName: String = genNodePackageName(modelName, nodesLanguage)
+    val bringupPkgName: String = genBringupPackageName(modelName)
     val microrosPkgName: String = genMicroRosPackageName(modelName)
     val safeToEdit: String = CommentTemplate.safeToEditComment_hash
     val launchStem: String = defaultLaunchStem(systemComponents)
@@ -6750,7 +6709,7 @@ object Generator {
             |
             |MICROROS_WS ?= $$(error MICROROS_WS is not set. Export it to the path of your micro-ROS firmware workspace.)
             |ROS2_PKG       := ${ros2PkgName}
-            |INTERFACES_PKG := ${ros2PkgName}_interfaces
+            |INTERFACES_PKG := ${genInterfacesPackageName(modelName)}
             |MICROROS_PKG   := ${microrosPkgName}
             |
             |# Extra rcl arguments appended to every `ros2 run` below, e.g.
@@ -6827,7 +6786,7 @@ object Generator {
             |run: build
             |${(runLines, "\n")}
             |	@echo "Nodes launched. Run 'make stop' to kill them."
-            |${genMakefileLaunchTargets(launchStem, "$(SOURCE_BASE); $(SOURCE_LOCAL)", tab)}
+            |${genMakefileLaunchTargets(launchStem, ros2PkgName, bringupPkgName, "$(SOURCE_BASE); $(SOURCE_LOCAL)", tab)}
             |stop:
             |${(stopLines, "\n")}
             |
@@ -6869,7 +6828,7 @@ object Generator {
             |run: build
             |${(runLines, "\n")}
             |	@echo "Nodes launched. Run 'make stop' to kill them."
-            |${genMakefileLaunchTargets(launchStem, "$(SOURCE_ROS); $(SOURCE_LOCAL)", tab)}
+            |${genMakefileLaunchTargets(launchStem, ros2PkgName, bringupPkgName, "$(SOURCE_ROS); $(SOURCE_LOCAL)", tab)}
             |stop:
             |${(stopLines, "\n")}
             |

@@ -9,7 +9,7 @@ import org.sireum.hamr.codegen.common.containers.{Marker, Resource}
 import org.sireum.hamr.codegen.common.plugin.Plugin
 import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlSystem, AadlThread, SymbolTable}
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArrayType, BaseType, EnumType, RecordType}
-import org.sireum.hamr.codegen.common.util.HamrCli.CodegenOption
+import org.sireum.hamr.codegen.common.util.HamrCli.{CodegenNodesCodeLanguage, CodegenOption}
 import org.sireum.hamr.codegen.common.util.ResourceUtil
 import org.sireum.hamr.ir
 import org.sireum.hamr.ir.{Aadl, Component, ConnectionInstance}
@@ -74,41 +74,39 @@ object Ros2Codegen {
 
     // --strict-aadl-mode does not reach the micro-ROS nodes; say so rather than let a mixed
     // system quietly disagree with the command line
-    Generator.reportMicroRosDispatchSemantics(microRosThreads, options.strictAadlMode, reporter)
+    Generator.reportMicroRosDispatchSemantics(microRosThreads, options.strictAadlMode, options.ros2NodesLanguage, reporter)
 
     var files: ISZ[(ISZ[String], ST, B, ISZ[Marker])] = IS()
 
-    options.ros2NodesLanguage.name match {
-      case "Cpp" =>
-        if (ros2Threads.nonEmpty) {
+    // --ros2-nodes-language selects the language of the generated ROS 2 nodes only.  micro-ROS
+    // nodes are C whatever it says, and platform-provided components are stock executables, so
+    // neither depends on it (doc/Ros2PythonNodes-design.md, design decision 2).
+    if (ros2Threads.nonEmpty) {
+      options.ros2NodesLanguage match {
+        case CodegenNodesCodeLanguage.Cpp =>
           files = Generator.genCppNodePkg(modelName, ros2Threads, connectionMap, datatypeMap, options.strictAadlMode,
                                           options.invertTopicBinding, reporter)
-        }
-        if (microRosThreads.nonEmpty) {
-          files = files ++ Generator.genMicroRosNodePkg(modelName, microRosThreads, connectionMap, datatypeMap,
-                                                        options.invertTopicBinding, reporter)
-        }
-      // Python node generation is not implemented.  Two partial implementations exist --
-      // Generator.genPyNodePkg and the whole of GeneratorPy -- but neither is reachable and
-      // neither has been brought up to the current contract: they return (path, body) pairs
-      // rather than the (path, body, overwrite, markers) the resource writer takes, and they
-      // predate micro-ROS threads, platform-provided components, Ros_Namespace and
-      // Ros_Topic_Name.  Wiring one up is real work, not a one-line change.
-      case "Python" =>
-        reporter.error(None(), toolName,
-          "ROS2 Python node generation is not yet supported; use --ros2-nodes-language Cpp")
-      case x => reporter.error(None(), toolName, s"Unknown code type: ${x}")
+        case CodegenNodesCodeLanguage.Python =>
+          files = GeneratorPy.genPyNodePkg(modelName, ros2Threads, connectionMap, datatypeMap, options.strictAadlMode,
+                                           options.invertTopicBinding, reporter)
+      }
     }
+    if (microRosThreads.nonEmpty) {
+      files = files ++ Generator.genMicroRosNodePkg(modelName, microRosThreads, connectionMap, datatypeMap,
+                                                    options.invertTopicBinding, reporter)
+    }
+
+    val ros2PkgName: String = Generator.genNodePackageName(modelName, options.ros2NodesLanguage)
 
     // ros2LaunchLanguage is ignored: both launch formats are emitted for every model.  See
     // Generator.genLaunchPkg.  All threads are passed so platform-provided components get their
     // launch entries and exec_depends.
-    files = files ++ Generator.genLaunchPkg(modelName, threadComponents, systemComponents, microRosThreads, reporter)
+    files = files ++ Generator.genLaunchPkg(modelName, ros2PkgName, threadComponents, systemComponents, microRosThreads, reporter)
 
     files = files ++ Generator.genInterfacesPkg(modelName, datatypeMap)
 
-    files = files :+ Generator.genReadme(modelName, ros2Threads, microRosThreads, systemComponents)
-    files = files :+ Generator.genMakefile(modelName, ros2Threads, microRosThreads, systemComponents)
+    files = files :+ Generator.genReadme(modelName, options.ros2NodesLanguage, ros2Threads, microRosThreads, systemComponents)
+    files = files :+ Generator.genMakefile(modelName, options.ros2NodesLanguage, ros2Threads, microRosThreads, systemComponents)
 
     for (file <- files) {
       var filePath: String = ""
