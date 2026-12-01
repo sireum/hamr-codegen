@@ -11,6 +11,8 @@ once it is done; the changelog records it. Add each new entry to the contents be
   (proposed 2026-10-30)
 - [System tests: warn about incomplete setup, and offer isolated runs](SystemTestIsolation-design.md)
   (proposed 2026-10-30; moved to its own design document 2026-11-20, milestone 1 ready)
+- [ROS 2 Python nodes: incorporating Cat's pull requests](Ros2PythonNodes-design.md)
+  (design accepted 2026-12-01; milestone 1 next)
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
   (proposed 2026-11-10; blocked on verus-lang/verus#3583)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
@@ -53,6 +55,13 @@ To investigate first:
 
 Moved to [SystemTestIsolation-design.md](SystemTestIsolation-design.md) (reviewed 2026-11-20).
 Its milestone 1, exact test matching and `run-tests.cmd --isolate`, is ready to implement.
+
+## ROS 2 Python nodes: incorporating Cat's pull requests
+
+Designed in [Ros2PythonNodes-design.md](Ros2PythonNodes-design.md) (accepted 2026-12-01): port
+the Python node generator from sireum/hamr-codegen#5 and sireum/hamr-codegen-test#2 onto master,
+fixing its runtime and generation defects, so `--ros2-nodes-language Python` works. Its milestone
+1, generating compatibly with master, is next.
 
 ## Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)
 
