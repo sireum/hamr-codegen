@@ -47,6 +47,8 @@ object Ros2Codegen {
     // the reserved `rosout` port name must agree with the platform built-in it denotes
     RosUtil.validateRosoutPorts(threadComponents, reporter)
     RosUtil.validateRosNamespaces(threadComponents, reporter)
+    // the interfaces package is built for every node language, so its messages are checked for all
+    RosUtil.validateGeneratedMessages(datatypeMap, reporter)
 
     // topic names are resolved per edge, so this must happen before any node code is generated
     Generator.topicBindings =

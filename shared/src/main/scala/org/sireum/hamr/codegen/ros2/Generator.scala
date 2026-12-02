@@ -3320,7 +3320,11 @@ object Generator {
           """
     }
 
-    if (subscriberMethods.size > 0 || publisherMethods.size > 0 || (strictAADLMode && subscribers.size > 0)) {
+    // eventPortHandlers too: a lax sporadic node binds each event port's subscription to
+    // event_handle_<port>, so those handlers must be emitted even when the node has nothing else for
+    // this section -- no data inputs and no outputs, e.g. one that only receives events or event data
+    if (subscriberMethods.size > 0 || publisherMethods.size > 0 || (strictAADLMode && subscribers.size > 0) ||
+        eventPortHandlers.size > 0) {
       fileBody =
         st"""${fileBody}
             |//=================================================

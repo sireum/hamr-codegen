@@ -63,6 +63,130 @@ object GeneratorPy {
     return Generator.getPortNames(portNames)
   }
 
+  // Python's hard keywords, which cannot be identifiers
+  val pyKeywords: ISZ[String] = RosUtil.pythonKeywords
+
+  // The message types' Python names for the model being generated (pyMsgType), which a local must not
+  // shadow: a port named like its own message type would turn `X = X()` into an UnboundLocalError.
+  // Set by genPyNodePkg, after pyGeneratedNames.
+  var pyMessageNames: ISZ[String] = ISZ()
+
+  // The Python local variable generated example code uses for a port's value: the port's name, with
+  // underscores appended while it is a keyword (a port named class), self or msg (the methods'
+  // parameters), or any module-level name the generated files bind.  Method names built from a port
+  // name (get_class) are valid as they are.
+  def pyLocalName(portIdentifier: String): String = {
+    val taken: ISZ[String] = pyKeywords ++ pyReservedNames ++ pyGeneratedNames ++ pyMessageNames ++ ISZ("self", "msg")
+    var name: String = portIdentifier
+    while (ISZOps(taken).contains(name)) {
+      name = s"${name}_"
+    }
+    return name
+  }
+
+  // The public API of rclpy's Node on Jazzy.  A generated node is a Node subclass, so a method generated
+  // for a port must not take one of these names: a data port named logger would generate get_logger(),
+  // replacing the Node's own logger accessor that the generated code itself calls.
+  val pyNodeApiNames: ISZ[String] = ISZ("add_on_set_parameters_callback", "add_post_set_parameters_callback",
+    "add_pre_set_parameters_callback", "add_waitable", "clients", "context", "count_clients", "count_publishers",
+    "count_services", "count_subscribers", "create_client", "create_guard_condition", "create_publisher",
+    "create_rate", "create_service", "create_subscription", "create_timer", "declare_parameter",
+    "declare_parameters", "default_callback_group", "describe_parameter", "describe_parameters",
+    "destroy_client", "destroy_guard_condition", "destroy_node", "destroy_publisher", "destroy_rate",
+    "destroy_service", "destroy_subscription", "destroy_timer", "executor",
+    "get_client_names_and_types_by_node", "get_clock", "get_fully_qualified_name",
+    "get_fully_qualified_node_names", "get_logger", "get_name", "get_namespace", "get_node_names",
+    "get_node_names_and_namespaces", "get_node_names_and_namespaces_with_enclaves", "get_parameter",
+    "get_parameter_or", "get_parameter_type", "get_parameter_types", "get_parameters",
+    "get_parameters_by_prefix", "get_publisher_names_and_types_by_node", "get_publishers_info_by_topic",
+    "get_service_names_and_types", "get_service_names_and_types_by_node",
+    "get_subscriber_names_and_types_by_node", "get_subscriptions_info_by_topic", "get_topic_names_and_types",
+    "guards", "handle", "has_parameter", "list_parameters", "publishers", "remove_on_set_parameters_callback",
+    "remove_post_set_parameters_callback", "remove_pre_set_parameters_callback", "remove_waitable",
+    "resolve_service_name", "resolve_topic_name", "services", "set_descriptor", "set_parameters",
+    "set_parameters_atomically", "subscriptions", "timers", "undeclare_parameter", "wait_for_node",
+    "waitables")
+
+  // The publisher or subscription attributes a port gets: one, or one per topic for a fan-out/fan-in
+  def pyEndpointAttributes(portName: String, kind: String, topicCount: Z): ISZ[String] = {
+    return if (topicCount == 1) ISZ(s"${portName}_${kind}_")
+    else for (i <- 1 to topicCount) yield s"${portName}_${kind}_${i}"
+  }
+
+  // Every instance member -- method or attribute -- the generated base class, user subclass and
+  // runner give a node, each with what defines it.  This mirrors the decisions genPyBaseNodePyFile
+  // and genPyUserNodePyFile make (port kind and direction, dispatch protocol, mode, and the topics
+  // Generator resolves), so keep the three in step.  In Python a later binding of a name silently
+  // replaces an earlier one, so two members sharing a name, or a member overriding rclpy's Node API,
+  // gives a node that misbehaves rather than one that fails to build; genPyNodePkg rejects such a
+  // model instead.  A user override of a base method (handle_<port>) is one member, not two.
+  def pyNodeMembers(component: AadlThread, connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
+                    strictAADLMode: B, invertTopicBinding: B): ISZ[(String, String)] = {
+    val periodic: B = !isSporadic(component)
+    var members: ISZ[(String, String)] = ISZ(("cb_group_", "the callback group"),
+      ("timeTriggered", "the compute entry point"), ("initialize", "the initialize entry point"),
+      ("message_to_string", "the message printer"))
+    if (periodic) {
+      members = members :+ (("periodTimer_", "the dispatch timer"))
+    }
+    if (strictAADLMode) {
+      members = members ++ ISZ(("lock_", "the dispatch lock"), ("inDataPortTupleVector", "the input vector"),
+        ("outPortTupleVector", "the output vector"), ("receiveInputs", "receiveInputs"), ("enqueue", "enqueue"),
+        ("sendOutputs", "sendOutputs"))
+      if (periodic) {
+        members = members ++ ISZ(("inEventPortTupleVector", "the event input vector"),
+          ("timeTriggeredCaller", "the dispatch caller"))
+      }
+    }
+    for (p <- Generator.generatedPorts(component)) {
+      val id: String = p.identifier
+      val of: String = s"port ${id}"
+      val isData: B = p.isInstanceOf[AadlDataPort]
+      val isEvent: B = !isData && !p.isInstanceOf[AadlEventDataPort]
+      val connected: B = connectionMap.get(p.path).nonEmpty
+      val ownTopic: ISZ[String] = getPortNames(IS(p.path.toISZ))
+      if (p.direction == Direction.In) {
+        val derived: ISZ[String] =
+          if (invertTopicBinding && connected) getPortNames(connectionMap.get(p.path).get) else ownTopic
+        val topics: Z = Generator.subscriptionTopicNames(p, derived).size
+        members = members ++ (for (a <- pyEndpointAttributes(genPortName(p), "subscription", topics)) yield (a, of))
+        if (strictAADLMode) {
+          members = members ++ ISZ((s"accept_${id}", of), (s"infrastructureIn_${id}", of), (s"applicationIn_${id}", of))
+          if (isData) {
+            members = members :+ ((s"init_${id}", of))
+          }
+          if (periodic || isData) {
+            members = members :+ ((s"get_${id}", of))
+          } else {
+            members = members ++ ISZ((s"${id}_thread", of), (s"handle_${id}", of), (s"handle_${id}_base", of))
+          }
+        } else {
+          if (isData) {
+            members = members :+ ((s"init_${id}", of))
+          }
+          if (isEvent) {
+            members = members :+ ((s"event_handle_${id}", of))
+          }
+          if (periodic || isData) {
+            members = members ++ ISZ((s"handle_${id}", of), (s"get_${id}", of), (s"${id}_msg_holder", of))
+          } else {
+            members = members :+ ((s"handle_${id}", of))
+          }
+        }
+      } else {
+        val derived: ISZ[String] =
+          if (!invertTopicBinding && connected) getPortNames(connectionMap.get(p.path).get) else ownTopic
+        val topics: Z = Generator.publisherTopicNames(p, derived).size
+        members = members ++ (for (a <- pyEndpointAttributes(genPortName(p), "publisher", topics)) yield (a, of))
+        members = members :+ ((s"put_${id}", of))
+        if (strictAADLMode) {
+          members = members ++ ISZ((s"sendOut_${id}", of), (s"infrastructureOut_${id}", of), (s"applicationOut_${id}", of))
+        }
+      }
+    }
+    return members
+  }
+
   // The arguments to the rclpy Node constructor: the node name, plus the namespace when the model
   // assigns one (Generator.genCppNodeCtorArgs is the C++ counterpart).
   def genPyNodeCtorArgs(component: AadlThread): ST = {
@@ -525,8 +649,8 @@ object GeneratorPy {
           |@pytest.mark.linter
           |def test_flake8():
           |    rc, errors = main_with_errors(argv=[])
-          |    assert rc == 0, \\
-          |        'Found %d code style errors / warnings:\n' % len(errors) + \\
+          |    assert rc == 0, \
+          |        'Found %d code style errors / warnings:\n' % len(errors) + \
           |        '\n'.join(errors)
         """
 
@@ -931,8 +1055,8 @@ object GeneratorPy {
       for (inDataPort <- inDataPorts) {
         exampleUsage =
           st"""${exampleUsage}
-              |${inDataPort.identifier} = get_${inDataPort.identifier}()
-              |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${inDataPort.identifier})}")
+              |${pyLocalName(inDataPort.identifier)} = self.get_${inDataPort.identifier}()
+              |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${pyLocalName(inDataPort.identifier)})}")
             """
       }
     }
@@ -1385,11 +1509,9 @@ object GeneratorPy {
             |import threading"""
     }
 
-    if (!strictAADLMode && subscribers.size > 0) {
-      stdIncludes =
-        st"""${stdIncludes}
-            |from ${packageName}.user_code.${genNodeName(component)}_src import *"""
-    }
+    // The base never imports its user module: the handlers it dispatches to are methods the user
+    // subclass overrides, reached through self, and importing the subclass's module from the base
+    // would make the two modules import each other.
 
     var fileBody =
       st"""#!/usr/bin/env python3
@@ -1480,7 +1602,11 @@ object GeneratorPy {
       st"""${fileBody}
           |    ${genPyTimeTriggeredBaseMethod()}"""
 
-    if (subscriberMethods.size > 0 || publisherMethods.size > 0 || (strictAADLMode && subscribers.size > 0)) {
+    // eventPortHandlers too: a lax sporadic node binds each event port's subscription to
+    // event_handle_<port>, so those handlers must be emitted even when the node has nothing else for
+    // this section -- no data inputs and no outputs, e.g. one that only receives events or event data
+    if (subscriberMethods.size > 0 || publisherMethods.size > 0 || (strictAADLMode && subscribers.size > 0) ||
+        eventPortHandlers.size > 0) {
       fileBody =
         st"""${fileBody}
             |    #=================================================
@@ -1605,8 +1731,8 @@ object GeneratorPy {
       for (inDataPort <- inDataPorts) {
         exampleUsage =
           st"""${exampleUsage}
-              |${inDataPort.identifier} = self.get_${inDataPort.identifier}()
-              |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${inDataPort.identifier})}")
+              |${pyLocalName(inDataPort.identifier)} = self.get_${inDataPort.identifier}()
+              |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${pyLocalName(inDataPort.identifier)})}")
             """
       }
     }
@@ -1648,8 +1774,8 @@ object GeneratorPy {
         st"self.put_${handlerName}()"
     } else {
       publisherCode =
-        st"""${handlerName} = ${dataPortType}()
-            |self.put_${handlerName}(${handlerName})
+        st"""${pyLocalName(handlerName)} = ${dataPortType}()
+            |self.put_${handlerName}(${pyLocalName(handlerName)})
           """
     }
 
@@ -1666,15 +1792,15 @@ object GeneratorPy {
         if (strictAADLMode) {
           exampleUsage =
             st"""${exampleUsage}
-                |${inDataPort.identifier} = self.get_${inDataPort.identifier}()
-                |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${inDataPort.identifier})}")
+                |${pyLocalName(inDataPort.identifier)} = self.get_${inDataPort.identifier}()
+                |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${pyLocalName(inDataPort.identifier)})}")
               """
         }
         else {
           exampleUsage =
             st"""${exampleUsage}
-                |${inDataPort.identifier} = self.get_${inDataPort.identifier}()
-                |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${inDataPort.identifier})}")
+                |${pyLocalName(inDataPort.identifier)} = self.get_${inDataPort.identifier}()
+                |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${pyLocalName(inDataPort.identifier)})}")
               """
         }
       }
@@ -1699,6 +1825,13 @@ object GeneratorPy {
             |    ${(examplePublishers, "\n")}"""
     }
 
+    // a comment alone is not a Python function body
+    if (inDataPorts.isEmpty && examplePublishers.isEmpty) {
+      timeTriggered =
+        st"""${timeTriggered}
+            |    pass"""
+    }
+
     return timeTriggered
   }
 
@@ -1711,8 +1844,8 @@ object GeneratorPy {
       val portName = p.identifier
 
       initializers = initializers :+
-        st"""${portName} = ${portDatatype}()
-            |self.init_${portName}(${portName})
+        st"""${pyLocalName(portName)} = ${portDatatype}()
+            |self.init_${portName}(${pyLocalName(portName)})
           """
     }
 
@@ -1898,55 +2031,43 @@ object GeneratorPy {
     return py_files
   }
 
+  // The Python counterpart of the C++ enumToString overloads (Generator.genCppEnumConverters): one
+  // function for every enum, dispatching on the message's class as the C++ overloads dispatch on its
+  // type.  An enum message (Generator.genInterfacesPkg) holds its value in a field named for the enum
+  // and declares a constant per value, <FIELD>_<VALUE>; the label is "<Enum> <value>" as in C++.
+  //
   // enumTypes: (enum field name, enum type, its Python message type from pyMsgType).  The converter
   // refers to each enum message by its Python name, so its imports -- which reach user code through
   // `from ...enum_converter import *` -- agree with every other file's.
-  def genPyEnumConverters(enumTypes: ISZ[(String, AadlType, PyMsgType)], strictAADLMode: B): ISZ[ST] = {
-    var converters: ISZ[ST] = IS()
+  def genPyEnumConverter(enumTypes: ISZ[(String, AadlType, PyMsgType)]): ST = {
+    var branches: ISZ[ST] = IS()
 
     for (enum <- enumTypes) {
       val enumName: String = ops.StringOps(enum._2.classifier.apply(enum._2.classifier.size - 1)).replaceAllLiterally("_", "")
       val pyName: String = enum._3.name
+      val field: String = enum._1
       val enumValues: ISZ[String] = enum._2.asInstanceOf[EnumType].values
 
-      var cases: ISZ[ST] = IS()
-
-      for (value <- enumValues) {
-        cases = cases :+
-          st"""case ${pyName}.${StringOps(enum._1).toUpper}_${StringOps(value).toUpper}:
+      val cases: ISZ[ST] =
+        for (value <- enumValues) yield
+          st"""case ${pyName}.${StringOps(field).toUpper}_${StringOps(value).toUpper}:
               |    return "${enumName} ${value}""""
-      }
 
-      //Only difference was a pointer?
-      if (strictAADLMode) {
-        converters = converters :+
-          st"""def enumToString(value):
-              |    typedValue = ${pyName}()
-              |    typedValue.data = value
-              |    match (typedValue.${enum._1}):
-              |        ${(cases, "\n")}
-              |        case default:
-              |            return "Unknown value for ${enumName}"
-            """
-      }
-      else {
-        converters = converters :+
-          st"""def enumToString(value):
-              |    typedValue = ${pyName}()
-              |    typedValue.data = value
-              |    match (typedValue.${enum._1}):
-              |        ${(cases, "\n")}
-              |        case default:
-              |            return "Unknown value for ${enumName}"
-            """
-      }
+      branches = branches :+
+        st"""if isinstance(value, ${pyName}):
+            |    match value.${field}:
+            |        ${(cases, "\n")}
+            |        case _:
+            |            return "Unknown value for ${enumName}""""
     }
 
-    return converters
+    return (
+      st"""def enumToString(value):
+          |    ${(branches, "\n")}
+          |    raise TypeError(f"enumToString: {type(value).__name__} is not an enum message")""")
   }
 
-  def genPyEnumConverterFile(packageName: String, enumTypes: ISZ[(String, AadlType, PyMsgType)],
-                              strictAADLMode: B): (ISZ[String], ST, B, ISZ[Marker]) = {
+  def genPyEnumConverterFile(packageName: String, enumTypes: ISZ[(String, AadlType, PyMsgType)]): (ISZ[String], ST, B, ISZ[Marker]) = {
     val includes: ISZ[String] = for (enum <- enumTypes) yield enum._3.importDecl
 
     val fileBody =
@@ -1955,16 +2076,16 @@ object GeneratorPy {
           |
           |${CommentTemplate.doNotEditComment_hash}
           |
-          |${(genPyEnumConverters(enumTypes, strictAADLMode), "\n")}
-        """
+          |
+          |${genPyEnumConverter(enumTypes)}
+          |"""
 
     val filePath: ISZ[String] = IS("src", packageName, packageName, "base_code", "enum_converter.py")
 
     return (filePath, fileBody, T, IS())
   }
 
-  def genPyEnumConverterFiles(modelName: String, datatypeMap: Map[AadlType, Ros2Datatype],
-                               strictAADLMode: B): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
+  def genPyEnumConverterFiles(modelName: String, datatypeMap: Map[AadlType, Ros2Datatype]): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
     var enumTypes: ISZ[(String, AadlType, PyMsgType)] = IS()
     val interfacesPackageName: String = Generator.genInterfacesPackageName(modelName)
 
@@ -1987,7 +2108,7 @@ object GeneratorPy {
     var files: ISZ[(ISZ[String], ST, B, ISZ[Marker])] = IS()
     val packageName: String = genPyPackageName(modelName)
 
-    files = files :+ genPyEnumConverterFile(packageName, enumTypes, strictAADLMode)
+    files = files :+ genPyEnumConverterFile(packageName, enumTypes)
 
     return files
   }
@@ -2015,14 +2136,40 @@ object GeneratorPy {
         s"Thread ${t.pathAsString(".")} would generate the Python class ${className}, a name the generated Python already uses; rename the thread or a component enclosing it")
       nameClash = T
     }
+    // Likewise a node whose generated members would collide (pyNodeMembers): get_logger is the port
+    // logger's getter as much as the Node's, so neither name can simply be changed.
+    for (t <- threadComponents) {
+      var seen: Map[String, String] = Map.empty
+      for (m <- pyNodeMembers(t, connectionMap, strictAADLMode, invertTopicBinding)) {
+        val (name, origin) = m
+        if (ISZOps(pyNodeApiNames).contains(name)) {
+          reporter.error(t.component.identifier.pos, toolName,
+            s"Thread ${t.pathAsString(".")}: ${origin} would generate the Python member ${name}, which would override rclpy's Node.${name}; rename the port")
+          nameClash = T
+        }
+        seen.get(name) match {
+          case Some(other) if other != origin =>
+            reporter.error(t.component.identifier.pos, toolName,
+              s"Thread ${t.pathAsString(".")}: ${other} and ${origin} would both generate the Python member ${name}; rename one of them")
+            nameClash = T
+          case Some(_) =>
+          case _ => seen = seen + name ~> origin
+        }
+      }
+    }
+    // Message and field names that a Python message class cannot carry are rejected for every node
+    // language by RosUtil.validateGeneratedMessages, before any package is generated.
     if (nameClash) {
       return files
     }
 
     // before any file is generated, since every message type's Python name depends on it
     pyGeneratedNames = pyDefinedNames(threadComponents)
+    val interfacesPackageName: String = Generator.genInterfacesPackageName(modelName)
+    pyMessageNames = (for (dt <- datatypeMap.values) yield pyMsgType(dt, interfacesPackageName, datatypeMap).name) :+
+      emptyMsgTypeName
 
-    val converterFiles: ISZ[(ISZ[String], ST, B, ISZ[Marker])] = genPyEnumConverterFiles(modelName, datatypeMap, strictAADLMode)
+    val converterFiles: ISZ[(ISZ[String], ST, B, ISZ[Marker])] = genPyEnumConverterFiles(modelName, datatypeMap)
     val hasConverterFiles: B = (converterFiles.size > 0)
     val top_level_package_nameT: String = genPyPackageName(modelName)
 

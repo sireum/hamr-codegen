@@ -214,6 +214,17 @@ open; each is settled in the milestone that needs it, not before milestone 1:
 | Whether printed output must match the C++ printers | milestone 3 |
 | Whether and where the Python build runs in CI | milestone 6 |
 
+**Known limitation: message names.** Milestone 2 added a check, run for every node language, on the
+names of the messages the model generates (`RosUtil.validateGeneratedMessages`): rosidl's naming
+patterns, Python, C and C++17 keywords, the field names rosidl's Python class defines itself, and two
+messages whose names are equal ignoring case, the event ports' `Empty` included (their `.msg` files clash on
+case-insensitive file systems; every clash of rosidl's generated file names is among these). It
+catches the name problems found so far but is not a guarantee that the interfaces package builds and
+imports: it does not reject names that standard C headers define as macros -- `NULL`, `EOF` or `BUFSIZ` as a message name,
+`errno` or `stdin` as a field -- which also break the interfaces package's native build. That set is
+large and open-ended, the problem predates the Python nodes (the C++ path has it too), and it needs a
+general answer, such as mangling generated names, rather than another list.
+
 ## Approaches
 
 | Approach | Work | Risk |

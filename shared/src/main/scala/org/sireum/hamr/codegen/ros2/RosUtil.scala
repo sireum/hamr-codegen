@@ -35,6 +35,152 @@ import org.sireum.message.{Position, Reporter}
 
 object RosUtil {
 
+  // Python's hard keywords (3.12).  Soft keywords (match, case, type, _) can be identifiers.
+  val pythonKeywords: ISZ[String] = ISZ("False", "None", "True", "and", "as", "assert", "async", "await",
+    "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from",
+    "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+    "try", "while", "with", "yield")
+
+  // C and C++17 keywords and alternative tokens that a rosidl name could spell.  Jazzy compiles its
+  // generated C as C11 and its C++ as C++17 (C17 adds no keywords to C11), so C++20-only keywords
+  // (concept, requires, co_await, ...) are valid names there and are not listed.  rosidl's C and C++ generators emit message and field
+  // names unmangled, so one of these as a name breaks the interfaces package's C/C++ build -- which every
+  // model's interfaces package runs, whatever the node language.  Names starting with an underscore or an
+  // upper-case letter (_Bool, ...) are left out: rosidl's own naming rules already exclude them as fields.
+  //
+  // Not covered: names that standard C headers define as macros (NULL, EOF, BUFSIZ as message names;
+  // errno, stdin as fields) also break the native build.  That set is large and open-ended, and the
+  // problem predates the Python nodes, so it is left to a general fix (doc/Ros2PythonNodes-design.md).
+  val cAndCppKeywords: ISZ[String] = ISZ("alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand",
+    "bitor", "bool", "break", "case", "catch", "char", "char16_t", "char32_t", "class", "compl",
+    "const", "constexpr", "const_cast", "continue", "decltype", "default", "delete", "do", "double",
+    "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto",
+    "if", "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr",
+    "operator", "or", "or_eq", "private", "protected", "public", "register", "reinterpret_cast", "restrict",
+    "return", "short", "signed", "sizeof", "static", "static_assert", "static_cast", "struct", "switch",
+    "template", "this", "thread_local", "throw", "true", "try", "typedef", "typeid", "typename", "union",
+    "unsigned", "using", "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq")
+
+  // Field names that collide with what rosidl's Python message class defines itself (Jazzy's
+  // _msg.py.em): every field gets a slot _<field> and a property <field>, so a field named
+  // fields_and_field_types clashes with the class attribute _fields_and_field_types, and one named
+  // get_fields_and_field_types replaces the class method.
+  val rosidlReservedFieldNames: ISZ[String] = ISZ("fields_and_field_types", "get_fields_and_field_types")
+
+  // The field-less message every interfaces package holds for event ports (Generator.genInterfacesPkg)
+  val syntheticEmptyMessageName: String = "Empty"
+
+  @strictpure def isLower(c: C): B = 'a' <= c && c <= 'z'
+  @strictpure def isUpper(c: C): B = 'A' <= c && c <= 'Z'
+  @strictpure def isDigit(c: C): B = '0' <= c && c <= '9'
+
+  // rosidl's VALID_FIELD_NAME_PATTERN: ^(?!.*__)(?!.*_$)[a-z][a-z0-9_]*$
+  def isValidRosFieldName(name: String): B = {
+    val cs = conversions.String.toCis(name)
+    if (cs.isEmpty || !isLower(cs(0)) || cs(cs.size - 1) == '_') {
+      return F
+    }
+    for (i <- 1 until cs.size) {
+      val c = cs(i)
+      if (!(isLower(c) || isDigit(c) || c == '_') || (c == '_' && cs(i - 1) == '_')) {
+        return F
+      }
+    }
+    return T
+  }
+
+  // rosidl's VALID_MESSAGE_NAME_PATTERN: ^[A-Z][A-Za-z0-9]*$
+  def isValidRosMessageName(name: String): B = {
+    val cs = conversions.String.toCis(name)
+    if (cs.isEmpty || !isUpper(cs(0))) {
+      return F
+    }
+    for (c <- cs if !(isUpper(c) || isLower(c) || isDigit(c))) {
+      return F
+    }
+    return T
+  }
+
+  // rosidl's VALID_CONSTANT_NAME_PATTERN: ^[A-Z]([A-Z0-9_]?[A-Z0-9]+)*$ -- upper case, digits and
+  // single underscores, not ending in one
+  def isValidRosConstantName(name: String): B = {
+    val cs = conversions.String.toCis(name)
+    if (cs.isEmpty || !isUpper(cs(0)) || cs(cs.size - 1) == '_') {
+      return F
+    }
+    for (i <- 1 until cs.size) {
+      val c = cs(i)
+      if (!(isUpper(c) || isDigit(c) || c == '_') || (c == '_' && cs(i - 1) == '_')) {
+        return F
+      }
+    }
+    return T
+  }
+
+  // Every message type the model's interfaces package generates must fit rosidl's naming patterns,
+  // must not be a keyword in Python, C or C++, and must not collide with what rosidl generates itself
+  // or with another message.  Checked here, for every node language, because the interfaces package is
+  // built for all of them; a violation is otherwise a failure in colcon build or at import time.  This
+  // is not a complete guarantee: names that C headers define as macros are not caught (see
+  // cAndCppKeywords).  Platform-provided types are not generated.
+  def validateGeneratedMessages(datatypeMap: Map[AadlType, Ros2Datatype], reporter: Reporter): Unit = {
+    val keywords: ISZ[String] = pythonKeywords ++ cAndCppKeywords
+
+    // Two messages whose names are equal ignoring case cannot both exist: codegen writes each to
+    // msg/<name>.msg, and on a case-insensitive file system (the default on macOS and Windows) the second
+    // silently replaces the first.  The rule also covers rosidl's own clashes: it names the generated
+    // files after the name in snake case (AB and Ab both become _ab.py), and for these names -- rosidl's
+    // pattern allows no underscores -- equal snake-case names imply names equal ignoring case (not the
+    // converse: FooBar and Foobar give foo_bar and foobar).  The interfaces package always also holds the
+    // field-less Empty message used for event ports, so a model message with that name in any case,
+    // Empty itself included, is rejected.  The same name from several model types (aliases) is one
+    // message, not a clash; each clashing name is reported once.
+    var names: ISZ[String] = ISZ()
+    for (dtype <- datatypeMap.values if !dtype.isPlatformProvided && !ops.ISZOps(names).contains(dtype.name)) {
+      names = names :+ dtype.name
+    }
+    var byLowerName: Map[String, String] = Map.empty
+    for (name <- names) {
+      val lower: String = ops.StringOps(name).toLower
+      if (lower == ops.StringOps(syntheticEmptyMessageName).toLower) {
+        reporter.error(None(), toolName,
+          s"The ROS 2 message ${name} would clash with the ${syntheticEmptyMessageName} message HAMR generates for event ports; rename the type")
+      } else {
+        byLowerName.get(lower) match {
+          case Some(other) =>
+            reporter.error(None(), toolName,
+              s"The ROS 2 messages ${other} and ${name} differ only in case, so their files would clash; rename one of the types")
+          case _ => byLowerName = byLowerName + lower ~> name
+        }
+      }
+    }
+    for (key <- datatypeMap.keys if !datatypeMap.get(key).get.isPlatformProvided) {
+      val dtype: Ros2Datatype = datatypeMap.get(key).get
+      if (!isValidRosMessageName(dtype.name) || ops.ISZOps(keywords).contains(dtype.name)) {
+        reporter.error(None(), toolName,
+          s"Type ${key.name} would generate the ROS 2 message ${dtype.name}, which is not a valid message name for every ROS 2 client library (a keyword, or not of the form [A-Z][A-Za-z0-9]*); rename the type")
+      }
+      // A definition holds one "<type> <field>" or "<type> <CONSTANT>=<value>" per line; an element of
+      // content can hold several lines (a multidimensional array's whole definition).
+      for (element <- dtype.content;
+           rawLine <- ops.StringOps(element).split(c => c == '\n')) {
+        val line: String = ops.StringOps(rawLine).trim
+        val space: Z = ops.StringOps(line).indexOf(' ')
+        if (line.size > 0 && !ops.StringOps(line).startsWith("#") && space > 0) {
+          val decl: String = ops.StringOps(ops.StringOps(line).substring(space + 1, line.size)).trim
+          val eq: Z = ops.StringOps(decl).indexOf('=')
+          val isConstant: B = eq >= 0
+          val member: String = if (isConstant) ops.StringOps(ops.StringOps(decl).substring(0, eq)).trim else decl
+          val valid: B = if (isConstant) isValidRosConstantName(member) else isValidRosFieldName(member)
+          if (!valid || ops.ISZOps(keywords).contains(member) || ops.ISZOps(rosidlReservedFieldNames).contains(member)) {
+            reporter.error(None(), toolName,
+              s"Type ${key.name} would generate the ROS 2 message ${dtype.name} with the ${if (isConstant) "constant" else "field"} ${member}, which rosidl or a ROS 2 client library cannot use (a keyword, a name rosidl generates itself, or not of rosidl's form); rename it")
+          }
+        }
+      }
+    }
+  }
+
   /** The Period of periodic thread t in ns, for the ROS 2 timers (doc/ExactTime-design.md, D7).
     * Every timer site converts through here, so a period that has to be rounded is reported once. */
   def periodNs(t: AadlThread, reporter: Reporter): Z = {
