@@ -12,7 +12,7 @@ once it is done; the changelog records it. Add each new entry to the contents be
 - [System tests: warn about incomplete setup, and offer isolated runs](SystemTestIsolation-design.md)
   (proposed 2026-10-30; moved to its own design document 2026-11-20, milestone 1 ready)
 - [ROS 2 Python nodes: incorporating Cat's pull requests](Ros2PythonNodes-design.md)
-  (design accepted 2026-12-01; milestone 1 next)
+  (design accepted 2026-12-01; milestones 1-2 committed, milestone 3 in progress)
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
   (proposed 2026-11-10; blocked on verus-lang/verus#3583)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
@@ -60,8 +60,15 @@ Its milestone 1, exact test matching and `run-tests.cmd --isolate`, is ready to 
 
 Designed in [Ros2PythonNodes-design.md](Ros2PythonNodes-design.md) (accepted 2026-12-01): port
 the Python node generator from sireum/hamr-codegen#5 and sireum/hamr-codegen-test#2 onto master,
-fixing its runtime and generation defects, so `--ros2-nodes-language Python` works. Its milestone
-1, generating compatibly with master, is next.
+fixing its runtime and generation defects, so `--ros2-nodes-language Python` works. Milestones 1
+and 2 are committed (branch `ros2-python`); milestone 3, dispatch semantics, is in progress.
+
+**Follow-up from milestone 3: event absence in C++ periodic nodes.** A Python periodic node consumes
+an event or event-data input in the dispatch that sees it, so `get_<port>` returns `None` when
+nothing arrived since the last dispatch (decided 2026-12-01). The C++ periodic nodes, lax and
+strict, still show the last value at every dispatch, so absence cannot be detected, and a strict
+`get_<port>` before the first arrival reads the front of an empty queue. The C++ needs the same
+semantics, with an empty getter expressed as `std::optional` or a separate has-event check.
 
 ## Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)
 

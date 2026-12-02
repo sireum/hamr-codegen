@@ -1677,13 +1677,18 @@ object Generator {
   //    "temp_control_currentTemp",
   //     1,
   //     std::bind(&TempControl::handle_currentTemp, this, std::placeholders::_1));
-  def genCppTopicSubscription(inPort: AadlPort, nodeName: String, portType: String, derivedTopicNames: ISZ[String]): ST = {
+  // sporadic: the receiving node's dispatch protocol.  A sporadic node's event port is bound to
+  // event_handle_<port>, which calls the user's no-argument handle_<port>; a periodic node's event
+  // port is stored like any other input (genCppSubscriptionHandlerPeriodic), the only handle_<port>
+  // its header declares.
+  def genCppTopicSubscription(inPort: AadlPort, nodeName: String, portType: String, derivedTopicNames: ISZ[String],
+                              sporadic: B): ST = {
     val portName = genPortName(inPort)
     val handlerName = inPort.identifier
     val outPortNames = subscriptionTopicNames(inPort, derivedTopicNames)
 
     var handler: ST = st""
-    if (isEventPort(portType)) {
+    if (isEventPort(portType) && sporadic) {
       handler = st"&${nodeName}::event_handle_${handlerName}"
     }
     else {
@@ -2297,6 +2302,13 @@ object Generator {
     return subscriptionHandlerHeader
   }
 
+  // The base header's handler for an input the node stores rather than dispatches on (every input of a
+  // periodic node, a sporadic node's data inputs): it takes the message, event ports included, to match
+  // genCppSubscriptionHandlerPeriodic, which defines it
+  def genCppStoringHandlerHeader(inPort: AadlPort, portType: String): ST = {
+    return st"void handle_${inPort.identifier}(const ${portType}::SharedPtr msg);"
+  }
+
   def genCppSubscriptionHandlerHeaderStrict(inPort: AadlPort, portType: String): ST = {
     val handlerName = inPort.identifier
 
@@ -2864,7 +2876,7 @@ object Generator {
           }
           else {
             subscriptionHandlerHeaders = subscriptionHandlerHeaders :+
-              genCppSubscriptionHandlerHeader(p, portDatatype)
+              genCppStoringHandlerHeader(p, portDatatype)
             inMsgVars = inMsgVars :+ genCppSubscriptionMessageVar(p, portDatatype)
             subscriptionMessageGetterHeaders = subscriptionMessageGetterHeaders :+ genCppGetSubscriptionMessageHeader(p, portDatatype)
           }
@@ -3203,20 +3215,21 @@ object Generator {
             if (connectionMap.get(p.path).nonEmpty) {
               val outputPorts = connectionMap.get(p.path).get
               val outputPortNames = getPortNames(outputPorts)
-              subscribers = subscribers :+ genCppTopicSubscription(p, nodeName, portDatatype, outputPortNames)
+              subscribers = subscribers :+ genCppTopicSubscription(p, nodeName, portDatatype, outputPortNames, isSporadic(component))
             }
             else {
               // In ports with no connections should still subscribe to a topic
               subscribers = subscribers :+
-                genCppTopicSubscription(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)))
+                genCppTopicSubscription(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)), isSporadic(component))
             }
           }
           else {
             subscribers = subscribers :+
-              genCppTopicSubscription(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)))
+              genCppTopicSubscription(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)), isSporadic(component))
           }
-          // Specifically for event ports, not eventdata ports (no data to be handled)
-          if (isEventPort(portDatatype)) {
+          // Specifically for a sporadic node's event ports, not eventdata ports (no data to be handled);
+          // a periodic node stores an event like any other input
+          if (isEventPort(portDatatype) && isSporadic(component)) {
             eventPortHandlers = eventPortHandlers :+ genCppEventPortHandler(p, nodeName, portDatatype)
           }
           if (!isSporadic(component) || p.isInstanceOf[AadlDataPort]) {

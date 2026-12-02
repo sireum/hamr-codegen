@@ -209,9 +209,9 @@ open; each is settled in the milestone that needs it, not before milestone 1:
 
 | Open choice | Settled in |
 |---|---|
-| What a periodic component sees for an event input with no arrival | milestone 3 |
-| Strict dispatch on the executor or on one worker per node | milestone 3 |
-| Whether printed output must match the C++ printers | milestone 3 |
+| What a periodic component sees for an event input with no arrival | milestone 3: nothing. An event or event-data input is consumed by the dispatch that sees it; in a Python periodic node `get_<port>` returns `None` when nothing arrived since the last dispatch (and a data getter returns `None` before the first arrival), in strict and lax mode. C++ keeps its behavior (the last value stays visible) for now, a recorded follow-up |
+| Strict dispatch on the executor or on one worker per node | milestone 3: one dispatch worker thread per node. Acceptors enqueue under the state lock and wake it; periodic ticks go through it too; it catches and logs handler exceptions. Shutdown is bounded: the dispatch and any publish in progress get 5 s together; then publishing is closed, so an entry point still running never publishes through the destroyed node. A publish already inside a publisher holds its handle, and rclpy defers destroying it; one that has not reached its publisher yet meets the destroyed handle, and its `InvalidHandle` is dropped. Limitation: the bound covers Python code only. rclpy (Jazzy) keeps the GIL while the middleware publishes, so a publish blocked there stops every thread of the process for as long as the middleware lets it block |
+| Whether printed output must match the C++ printers | milestone 3: no. Python example code prints YAML (`message_to_yaml`, what `ros2 topic echo` shows), enum values as numbers; `enumToString` stays available to user code. The difference is documented |
 | Whether and where the Python build runs in CI | milestone 6 |
 
 **Known limitation: message names.** Milestone 2 added a check, run for every node language, on the
@@ -247,7 +247,8 @@ general answer, such as mangling generated names, rather than another list.
    - Depth-one application queues, as master realizes them, with `RosLinter`'s rejection of
      larger `Queue_Size` still applying.
    - Strict mode: a dispatch lock serializes dispatches, periodic ones included; a state lock
-     guards every queue operation, acceptors included, and is not held while user code runs.
+     guards every queue operation, acceptors included, and is held for queue operations only:
+     not while user code runs, and not while a value is deep-copied (milestone 3).
    - In strict mode, values are copied on `put_`, on `get_`, and when inputs are frozen for a
      dispatch, deeply (nested messages and sequences included), matching the C++ value
      semantics. Lax mode keeps master's behavior: the C++ lax `get_` returns the stored

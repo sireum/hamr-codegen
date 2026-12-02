@@ -32,8 +32,8 @@ object RosLinter {
     return !reporter.hasError
   }
 
-  // Queue_Size reaches AIR intact and is then realized by neither backend: the rclcpp path
-  // hardcodes a QoS depth of 1 and strict's enqueue is likewise depth 1, and the micro-ROS path
+  // Queue_Size reaches AIR intact and is then realized by no backend: the rclcpp and rclpy paths
+  // hardcode a QoS depth of 1 and strict's enqueue is likewise depth 1, and the micro-ROS path
   // records a single pending arrival per port.  Only the AADL default of 1 is realized.
   //
   // This is an ERROR rather than a warning, and it lives in the linter rather than beside the
@@ -57,7 +57,7 @@ object RosLinter {
       if (declared > 1) {
         reporter.error(p.posOpt, Ros2Codegen.toolName,
           st"""${thread.identifier}.${p.identifier} declares Queue_Size ${declared}, but the ROS 2 backend
-              |realizes only the AADL default of 1, on rclcpp and micro-ROS nodes alike.  Generating
+              |realizes only the AADL default of 1, on rclcpp, rclpy and micro-ROS nodes alike.  Generating
               |from this model would produce a port that holds the most recent arrival and drops the
               |rest -- a system quietly weaker than the model it came from.  Drop the declaration, or
               |give the receiving thread a Sporadic dispatch protocol so each arrival is handled as

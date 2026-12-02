@@ -130,13 +130,24 @@ object GeneratorPy {
       members = members :+ (("periodTimer_", "the dispatch timer"))
     }
     if (strictAADLMode) {
-      members = members ++ ISZ(("lock_", "the dispatch lock"), ("inDataPortTupleVector", "the input vector"),
-        ("outPortTupleVector", "the output vector"), ("receiveInputs", "receiveInputs"), ("enqueue", "enqueue"),
+      members = members ++ ISZ(("state_lock_", "the state lock"), ("dispatch_ready_", "the dispatch condition"),
+        ("pending_dispatches_", "the pending dispatches"), ("dispatch_worker_", "the dispatch worker"),
+        ("dispatch_stopping_", "the dispatch stop flag"), ("start_dispatching", "start_dispatching"),
+        ("stop_dispatching", "stop_dispatching"), ("request_dispatch_", "request_dispatch_"),
+        ("dispatch_loop_", "the dispatch loop"), ("discard_outputs_", "discard_outputs_"),
+        ("publish_lock_", "the publish lock"), ("publishes_done_", "the publishes-done condition"),
+        ("publishing_closed_", "the publishing-closed flag"), ("publishes_in_progress_", "the publish count"),
+        ("inDataPortTupleVector", "the input vector"),
+        ("outPortTupleVector", "the output vector"), ("receiveInputs", "receiveInputs"),
+        ("freezeInputs", "freezeInputs"), ("enqueue", "enqueue"),
         ("sendOutputs", "sendOutputs"))
       if (periodic) {
         members = members ++ ISZ(("inEventPortTupleVector", "the event input vector"),
-          ("timeTriggeredCaller", "the dispatch caller"))
+          ("timeTriggeredCaller", "the dispatch caller"), ("request_time_triggered_", "the timer callback"))
       }
+    } else if (pyLaxEventInputs(component).nonEmpty) {
+      members = members ++ ISZ(("event_lock_", "the event input lock"), ("dispatch_lock_", "the dispatch lock"),
+        ("timeTriggeredCaller", "the dispatch caller"))
     }
     for (p <- Generator.generatedPorts(component)) {
       val id: String = p.identifier
@@ -158,14 +169,17 @@ object GeneratorPy {
           if (periodic || isData) {
             members = members :+ ((s"get_${id}", of))
           } else {
-            members = members ++ ISZ((s"${id}_thread", of), (s"handle_${id}", of), (s"handle_${id}_base", of))
+            members = members ++ ISZ((s"${id}_dispatch", of), (s"handle_${id}", of), (s"handle_${id}_base", of))
           }
         } else {
           if (isData) {
             members = members :+ ((s"init_${id}", of))
           }
-          if (isEvent) {
+          if (isEvent && !periodic) {
             members = members :+ ((s"event_handle_${id}", of))
+          }
+          if (periodic && !isData) {
+            members = members :+ ((s"${id}_dispatched_", of))
           }
           if (periodic || isData) {
             members = members ++ ISZ((s"handle_${id}", of), (s"get_${id}", of), (s"${id}_msg_holder", of))
@@ -185,6 +199,16 @@ object GeneratorPy {
       }
     }
     return members
+  }
+
+  // A lax periodic node's event and event-data inputs: each is consumed by the dispatch that sees it
+  // (genPyTimeTriggeredCallerLax).  Empty for a sporadic node, whose event inputs each dispatch.
+  def pyLaxEventInputs(component: AadlThread): ISZ[AadlPort] = {
+    if (isSporadic(component)) {
+      return IS()
+    }
+    return for (p <- Generator.generatedPorts(component)
+                if p.direction == Direction.In && !p.isInstanceOf[AadlDataPort]) yield p
   }
 
   // The arguments to the rclpy Node constructor: the node name, plus the namespace when the model
@@ -209,8 +233,9 @@ object GeneratorPy {
   // The module-level names the generated Python imports, which a message type must not shadow: a
   // native rosgraph_msgs/Clock imported as Clock would replace rclpy's Clock in the timer, and a
   // generated record named Node would replace the nodes' base class.
-  val pyReservedNames: ISZ[String] = ISZ("rclpy", "Node", "deque", "Union", "threading",
-    callback_group_type, "Clock", "ClockType", "MultiThreadedExecutor", "message_to_yaml")
+  val pyReservedNames: ISZ[String] = ISZ("rclpy", "Node", "deque", "Union", "threading", "copy", "time",
+    "traceback", callback_group_type, "Clock", "ClockType", "MultiThreadedExecutor", "ExternalShutdownException",
+    "InvalidHandle", "message_to_yaml")
 
   // The module-level names the generated Python defines for the model being generated: each node's
   // class and base class, the runners' main, and the enum converter's enumToString.  A message type
@@ -706,7 +731,13 @@ object GeneratorPy {
 
     val initializer: ST =
       st"""def init_${portName}(self, val):
-          |    self.enqueue(self.infrastructureIn_${portName}, val)
+          |    # Reachable from the initialize entry point, before the executor spins, so there is no
+          |    # contention -- the lock is taken anyway to keep one rule: anything user code can call
+          |    # takes state_lock_.  A copy is stored, as put_<port> stores one; it is made before the
+          |    # lock is taken, which guards queue operations only.
+          |    stored = copy.deepcopy(val)
+          |    with self.state_lock_:
+          |        self.enqueue(self.infrastructureIn_${portName}, stored)
         """
     return initializer
   }
@@ -762,37 +793,47 @@ object GeneratorPy {
     return fanPortCode
   }
 
-  def genPyThread(inPort: AadlPort, portType: String): ST = {
+  // The dispatch of a sporadic node's event or event-data input, run on the dispatch worker
+  // (genPyDispatchMachinery).  As in the C++, the handler runs outside state_lock_.
+  def genPyDispatchStrict(inPort: AadlPort, portType: String): ST = {
     val handlerName = inPort.identifier
 
-    val thread: ST =
-      st"""def ${handlerName}_thread(self):
-        |    with self.lock_:
-        |        self.receiveInputs(self.infrastructureIn_${handlerName}, self.applicationIn_${handlerName})
-        |        if len(self.applicationIn_${handlerName}) == 0: return
-        |        self.handle_${handlerName}_base(self.applicationIn_${handlerName}[0])
-        |        self.applicationIn_${handlerName}.pop()
-        |        self.sendOutputs()
+    val dispatch: ST =
+      st"""def ${handlerName}_dispatch(self):
+        |    with self.state_lock_:
+        |        taken = self.receiveInputs(self.infrastructureIn_${handlerName}, self.applicationIn_${handlerName})
+        |        if len(self.applicationIn_${handlerName}) == 0:
+        |            return
+        |        arrival = self.applicationIn_${handlerName}.popleft()
+        |    # The copies are made outside state_lock_ (freezeInputs).  The arrival is consumed by this
+        |    # dispatch; the handler gets a copy, as every value user code receives is one, so it cannot
+        |    # change the object the middleware delivered.
+        |    self.freezeInputs(taken)
+        |    dispatched = copy.deepcopy(arrival)
+        |    # Deliberately outside state_lock_: the handler is user code and calls put_<port>/get_<port>,
+        |    # which take that lock themselves.
+        |    self.handle_${handlerName}_base(dispatched)
+        |    self.sendOutputs()
       """
 
-    return thread
+    return dispatch
   }
 
-  def genPyMessageAcceptor(inPort: AadlPort, isSporadic: B, portType: String): ST = {
+  // A subscription callback.  It only records the arrival under state_lock_ and, for a sporadic
+  // node's event or event-data input, asks the dispatch worker for a dispatch; it never runs user code.
+  def genPyMessageAcceptor(inPort: AadlPort, dispatchesOnArrival: B): ST = {
     val handlerName = inPort.identifier
 
     val handler: ST =
-      if (!isSporadic || inPort.isInstanceOf[AadlDataPort]) st"self.enqueue(self.infrastructureIn_${handlerName}, msg)"
+      if (!dispatchesOnArrival) st"self.enqueue(self.infrastructureIn_${handlerName}, msg)"
       else
         st"""self.enqueue(self.infrastructureIn_${handlerName}, msg)
-            |thread = threading.Thread(target=self.${handlerName}_thread)
-            |thread.daemon = True
-            |thread.start()
-         """
+            |self.request_dispatch_(self.${handlerName}_dispatch)"""
 
     val method: ST =
       st"""def accept_${handlerName}(self, msg):
-          |    ${handler}
+          |    with self.state_lock_:
+          |        ${handler}
         """
     return method
   }
@@ -813,13 +854,24 @@ object GeneratorPy {
     return inMsgQueue
   }
 
-  def genPyGetApplicationInValue(inPort: AadlPort, portType: String): ST = {
+  // isEventInput: a periodic node's event or event-data input, which holds only what arrived since
+  // the last dispatch
+  def genPyGetApplicationInValue(inPort: AadlPort, isEventInput: B): ST = {
     val portName = inPort.identifier
+    val absent: String =
+      if (isEventInput) "None when nothing arrived since the last dispatch"
+      else "None before the first value"
 
     val subscriptionMessageHeader: ST =
       st"""def get_${portName}(self):
-         |    msg = self.applicationIn_${portName}[0]
-         |    return msg
+         |    # Called from the compute entry point, which runs without state_lock_ held.  Returns a copy,
+         |    # so the caller cannot change the dispatch's input; ${absent}.  The copy is made after
+         |    # the lock is released: a stored value is only ever replaced, never changed in place.
+         |    with self.state_lock_:
+         |        if len(self.applicationIn_${portName}) == 0:
+         |            return None
+         |        stored = self.applicationIn_${portName}[0]
+         |    return copy.deepcopy(stored)
        """
     return subscriptionMessageHeader
   }
@@ -859,7 +911,7 @@ object GeneratorPy {
           |    if type(msg) is ${portType}:
           |        self.handle_${handlerName}(msg)
           |    else:
-          |        self.get_logger.error("Receiving wrong type of variable on port ${handlerName}.\nThis shouldn't be possible.  If you are seeing this message, please notify this tool's current maintainer.")
+          |        self.get_logger().error("Receiving wrong type of variable on port ${handlerName}.\nThis shouldn't be possible.  If you are seeing this message, please notify this tool's current maintainer.")
         """
     }
     return handlerCode
@@ -946,13 +998,20 @@ object GeneratorPy {
     if (isEventPort(portType)) {
       putMsgCode =
         st"""def put_${handlerName}(self):
-          |    self.enqueue(self.applicationOut_${handlerName}, ${portType}())
+          |    # Called from the compute entry point, which runs without state_lock_ held.
+          |    with self.state_lock_:
+          |        self.enqueue(self.applicationOut_${handlerName}, ${portType}())
         """
     }
     else {
       putMsgCode =
         st"""def put_${handlerName}(self, msg):
-          |    self.enqueue(self.applicationOut_${handlerName}, msg)
+          |    # Called from the compute entry point, which runs without state_lock_ held.  A copy is
+          |    # stored, so changing msg afterwards does not change what is sent; it is made before the
+          |    # lock is taken, which guards queue operations only.
+          |    stored = copy.deepcopy(msg)
+          |    with self.state_lock_:
+          |        self.enqueue(self.applicationOut_${handlerName}, stored)
         """
     }
     return putMsgCode
@@ -974,14 +1033,17 @@ object GeneratorPy {
   //            self.handle_fanCmd,
   //            10)
   // derivedTopicNames as for genPyTopicSubscriptionStrict
-  def genPyTopicSubscription(inPort: AadlPort, portType: String, derivedTopicNames: ISZ[String]): ST = {
+  // sporadic: the receiving node's dispatch protocol.  A sporadic node's event port is bound to
+  // event_handle_<port>, which calls the user's no-argument handle_<port>; a periodic node's event
+  // port is stored like any other input (genPySubscriptionHandlerPeriodicEvent).
+  def genPyTopicSubscription(inPort: AadlPort, portType: String, derivedTopicNames: ISZ[String], sporadic: B): ST = {
     val portName = genPortName(inPort)
     val handlerName = inPort.identifier
     val outPortNames: ISZ[String] = Generator.subscriptionTopicNames(inPort, derivedTopicNames)
 
     var handler: ST = st""
 
-    if(isEventPort(portType)) {
+    if(isEventPort(portType) && sporadic) {
       handler = st"self.event_handle_${handlerName}"
     }
     else {
@@ -1096,6 +1158,58 @@ object GeneratorPy {
     return subscriptionHandlerHeader
   }
 
+  // A lax periodic node's event or event-data input: the arrival is held until the next dispatch
+  // takes it (genPyTimeTriggeredCallerLax).  event_lock_ makes the hand-over atomic, so an arrival
+  // during the hand-over is neither lost nor seen twice.
+  def genPySubscriptionHandlerPeriodicEvent(inPort: AadlPort): ST = {
+    val handlerName = inPort.identifier
+
+    val handler: ST =
+      st"""def handle_${handlerName}(self, msg):
+         |    with self.event_lock_:
+         |        self.${handlerName}_msg_holder = msg
+       """
+    return handler
+  }
+
+  def genPyGetDispatchedEvent(inPort: AadlPort): ST = {
+    val portName = inPort.identifier
+
+    val getter: ST =
+      st"""def get_${portName}(self):
+         |    # What arrived since the last dispatch, or None
+         |    return self.${portName}_dispatched_
+       """
+    return getter
+  }
+
+  // The lax periodic timer callback when the node has event or event-data inputs: each is consumed by
+  // the dispatch that sees it, so get_<port> returns what arrived since the last dispatch, or None.
+  def genPyTimeTriggeredCallerLax(eventInputs: ISZ[AadlPort]): ST = {
+    val takes: ISZ[ST] =
+      for (p <- eventInputs) yield
+        st"""self.${p.identifier}_dispatched_ = self.${p.identifier}_msg_holder
+            |self.${p.identifier}_msg_holder = None"""
+
+    val caller: ST =
+      st"""def timeTriggeredCaller(self):
+         |    # The callback group is reentrant, so a tick can come while the previous dispatch still runs.
+         |    # It is skipped: the dispatched events must stay as they are until that dispatch returns, and
+         |    # what arrives meanwhile is held for the next tick, so nothing is lost or seen twice.
+         |    if not self.dispatch_lock_.acquire(blocking=False):
+         |        return
+         |    try:
+         |        # An event or event-data input is consumed by the dispatch that sees it: get_<port>
+         |        # returns what arrived since the last dispatch, or None.
+         |        with self.event_lock_:
+         |            ${(takes, "\n")}
+         |        self.timeTriggered()
+         |    finally:
+         |        self.dispatch_lock_.release()
+       """
+    return caller
+  }
+
   def genPyGetSubscriptionMessage(inPort: AadlPort, nodeName: String): ST = {
     val portName = inPort.identifier
 
@@ -1202,11 +1316,13 @@ object GeneratorPy {
   }
 
   def genPyTimeTriggeredStrict(component: AadlThread, reporter: Reporter): ST = {
-    return genPyTimer(component, "timeTriggeredCaller", reporter)
+    return genPyTimer(component, "request_time_triggered_", reporter)
   }
 
+  // A lax periodic node with event or event-data inputs hands them over first (genPyTimeTriggeredCallerLax)
   def genPyTimeTriggeredTimer(component: AadlThread, reporter: Reporter): ST = {
-    return genPyTimer(component, "timeTriggered", reporter)
+    val callback: String = if (pyLaxEventInputs(component).nonEmpty) "timeTriggeredCaller" else "timeTriggered"
+    return genPyTimer(component, callback, reporter)
   }
 
   def genPyInDataPortTupleVector(portNames: ISZ[String]): ST = {
@@ -1254,11 +1370,126 @@ object GeneratorPy {
     return vector
   }
 
+  // The strict node's synchronization state, set up first in __init__
+  def genPyStrictStateFields(): ST = {
+    val fields: ST =
+      st"""# Every queue below is guarded by state_lock_.  It is held for queue operations only, never
+        |# while user code runs (the handlers and timeTriggered call put_<port>/get_<port>, which take it
+        |# themselves) nor while a value is deep-copied, so no thread waits long for it.
+        |self.state_lock_ = threading.Lock()
+        |# Dispatches run one at a time on a single worker thread per node (start_dispatching).
+        |# Subscription and timer callbacks only record what arrived and wake it, so no callback waits
+        |# for user code and no thread is started per arrival.
+        |self.dispatch_ready_ = threading.Condition(self.state_lock_)
+        |self.pending_dispatches_ = deque()
+        |self.dispatch_worker_ = None
+        |self.dispatch_stopping_ = False
+        |# sendOutputs publishes outside every lock; publish_lock_ guards only the closed flag and the
+        |# count of publishes in progress.  stop_dispatching closes publishing and waits, bounded, for
+        |# that count to reach zero, so no publish starts once the runner may destroy the node.  Never
+        |# taken together with state_lock_.
+        |self.publish_lock_ = threading.Lock()
+        |self.publishes_done_ = threading.Condition(self.publish_lock_)
+        |self.publishing_closed_ = False
+        |self.publishes_in_progress_ = 0
+      """
+    return fields
+  }
+
+  def genPyDispatchMachinery(nodeName: String): ST = {
+    val machinery: ST =
+      st"""#=================================================
+        |#  D i s p a t c h
+        |#=================================================
+        |def start_dispatching(self):
+        |    # Starts the dispatch worker; the runner calls this before spinning.  A node is dispatched by
+        |    # one worker for its lifetime, so this does nothing once dispatching has started or stopped.
+        |    with self.state_lock_:
+        |        if self.dispatch_worker_ is not None or self.dispatch_stopping_:
+        |            return
+        |        self.dispatch_worker_ = threading.Thread(
+        |            target=self.dispatch_loop_, name="${nodeName}_dispatch", daemon=True)
+        |        self.dispatch_worker_.start()
+        |
+        |def stop_dispatching(self):
+        |    # Lets the dispatch in progress finish and drops those still pending, then closes publishing.
+        |    # Shutdown is bounded: the dispatch and any publish in progress get 5 seconds together.  An
+        |    # entry point still running then is left on the daemon worker, and what it puts later is
+        |    # never published.  A publish still in progress may then meet a destroyed node: one inside a
+        |    # publisher holds its handle, and rclpy defers destroying a handle in use; one that has not
+        |    # reached its publisher yet gets InvalidHandle, which sendOutputs drops (nothing is sent).
+        |    # The bound covers Python code only: rclpy keeps the GIL while the middleware publishes, so
+        |    # a publish blocked there stops every thread of the process, this one included, for as long
+        |    # as the middleware lets it block.
+        |    deadline = time.monotonic() + 5.0
+        |    with self.state_lock_:
+        |        worker = self.dispatch_worker_
+        |        self.dispatch_stopping_ = True
+        |        self.pending_dispatches_.clear()
+        |        self.dispatch_ready_.notify_all()
+        |    if worker is not None and worker is not threading.current_thread():
+        |        worker.join(timeout=max(0.0, deadline - time.monotonic()))
+        |        if worker.is_alive():
+        |            self.get_logger().warning("An entry point was still running when dispatching stopped")
+        |    with self.publish_lock_:
+        |        self.publishing_closed_ = True
+        |        if not self.publishes_done_.wait_for(lambda: self.publishes_in_progress_ == 0,
+        |                                             timeout=max(0.0, deadline - time.monotonic())):
+        |            self.get_logger().warning("A publish was still in progress when dispatching stopped")
+        |
+        |def request_dispatch_(self, entry):
+        |    # Called with state_lock_ held.  An entry already pending is not queued again: that dispatch
+        |    # has not started, so it will see the newest input anyway (the queues hold one value).
+        |    if not self.dispatch_stopping_ and entry not in self.pending_dispatches_:
+        |        self.pending_dispatches_.append(entry)
+        |        self.dispatch_ready_.notify()
+        |
+        |def dispatch_loop_(self):
+        |    while True:
+        |        with self.state_lock_:
+        |            while len(self.pending_dispatches_) == 0 and not self.dispatch_stopping_:
+        |                self.dispatch_ready_.wait()
+        |            if self.dispatch_stopping_:
+        |                return
+        |            entry = self.pending_dispatches_.popleft()
+        |        try:
+        |            entry()
+        |        except Exception:
+        |            # A failing entry point is reported and the node goes on to the next dispatch.  What it
+        |            # put before failing is not sent.
+        |            self.discard_outputs_()
+        |            self.get_logger().error(f"An entry point raised an exception:\n{traceback.format_exc()}")
+        |
+        |def discard_outputs_(self):
+        |    with self.state_lock_:
+        |        for port in self.outPortTupleVector:
+        |            port[0].clear()
+      """
+    return machinery
+  }
+
   def genPyTimeTriggeredCaller(): ST = {
     val timeTriggered: ST =
-      st"""def timeTriggeredCaller(self):
-        |    self.receiveInputs()
-        |    self.timeTriggered()
+      st"""def request_time_triggered_(self):
+        |    # The timer callback.  A tick while the previous one is still pending is merged into it: the
+        |    # dispatch has not started, so it will see the newest inputs anyway.
+        |    with self.state_lock_:
+        |        self.request_dispatch_(self.timeTriggeredCaller)
+        |
+        |def timeTriggeredCaller(self):
+        |    with self.state_lock_:
+        |        taken = self.receiveInputs()
+        |    self.freezeInputs(taken)
+        |    # Deliberately outside state_lock_: timeTriggered is user code and calls put_<port>/get_<port>,
+        |    # which take that lock themselves.
+        |    try:
+        |        self.timeTriggered()
+        |    finally:
+        |        # An event or event-data input is consumed by the dispatch that saw it: the next
+        |        # dispatch's get_<port> returns None unless something new arrived.
+        |        with self.state_lock_:
+        |            for port in self.inEventPortTupleVector:
+        |                port[1].clear()
         |    self.sendOutputs()
       """
     return timeTriggered
@@ -1267,16 +1498,14 @@ object GeneratorPy {
   def genPyReceiveInputsSporadic(): ST = {
     val method: ST =
       st"""def receiveInputs(self, infrastructureQueue, applicationQueue):
-        |    if not(len(infrastructureQueue) == 0):
-        |        eventMsg = infrastructureQueue[0]
-        |        infrastructureQueue.pop()
-        |        self.enqueue(applicationQueue, eventMsg)
+        |    # Called with state_lock_ held.  The dispatching input moves to the application side.
+        |    # Returns what freezeInputs copies there once the lock is released: each data input's newest
+        |    # value, which stays for later dispatches.
+        |    if len(infrastructureQueue) != 0:
+        |        self.enqueue(applicationQueue, infrastructureQueue.popleft())
+        |    return [(port[1], port[0][0]) for port in self.inDataPortTupleVector if len(port[0]) != 0]
         |
-        |    for port in self.inDataPortTupleVector:
-        |        infrastructureQueue = port[0]
-        |        if not(len(infrastructureQueue) == 0):
-        |            msg = infrastructureQueue[0]
-        |            self.enqueue(port[1], msg)
+        |${genPyFreezeInputs()}
       """
     return method
   }
@@ -1284,27 +1513,42 @@ object GeneratorPy {
   def genPyReceiveInputsPeriodic(): ST = {
     val method: ST =
       st"""def receiveInputs(self):
-        |    for port in self.inDataPortTupleVector:
-        |        infrastructureQueue = port[0]
-        |        if not(len(infrastructureQueue) == 0):
-        |            msg = infrastructureQueue[0]
-        |            self.enqueue(port[1], msg)
-        |
+        |    # Called with state_lock_ held.  Returns what freezeInputs copies to the application side
+        |    # once the lock is released: each data input's newest value, which stays for later
+        |    # dispatches, and each event input's arrival, which is consumed.  Copies, so the frozen
+        |    # inputs do not share the objects the middleware delivered.
+        |    taken = [(port[1], port[0][0]) for port in self.inDataPortTupleVector if len(port[0]) != 0]
         |    for port in self.inEventPortTupleVector:
-        |        infrastructureQueue = port[0]
-        |        if not(len(infrastructureQueue) == 0):
-        |            msg = infrastructureQueue[0]
-        |            infrastructureQueue.pop()
-        |            self.enqueue(port[1], msg)
+        |        if len(port[0]) != 0:
+        |            taken.append((port[1], port[0].popleft()))
+        |    return taken
+        |
+        |${genPyFreezeInputs()}
       """
+    return method
+  }
+
+  // Shared by both receiveInputs variants
+  def genPyFreezeInputs(): ST = {
+    val method: ST =
+      st"""def freezeInputs(self, taken):
+        |    # Called on the dispatch worker without state_lock_ held: deep copies take unbounded time, so
+        |    # they are made outside the lock, which then guards queue operations only, and nothing that
+        |    # takes it (an acceptor, the timer, stop_dispatching) waits for a copy.  A stored value is
+        |    # only ever replaced, never changed in place, so copying what receiveInputs took is safe.
+        |    frozen = [(queue, copy.deepcopy(value)) for (queue, value) in taken]
+        |    with self.state_lock_:
+        |        for (queue, value) in frozen:
+        |            self.enqueue(queue, value)"""
     return method
   }
 
   def genPyEnqueue(): ST = {
     val method: ST =
       st"""def enqueue(self, queue, val):
-          |    if len(queue) >= 1:
-          |        queue.pop()
+          |    # Called with state_lock_ held.  Queues hold one value, the newest (RosLinter rejects a
+          |    # larger Queue_Size).
+          |    queue.clear()
           |    queue.append(val)
         """
     return method
@@ -1313,19 +1557,40 @@ object GeneratorPy {
   def genPySendOutputs(): ST = {
     val method: ST =
       st"""def sendOutputs(self):
-          |    for port in self.outPortTupleVector:
-          |        applicationQueue = port[0]
-          |        if len(applicationQueue) != 0:
-          |            msg = applicationQueue[0]
-          |            applicationQueue.pop()
-          |            self.enqueue(port[1], msg)
-          |
-          |    for port in self.outPortTupleVector:
-          |        infrastructureQueue = port[1]
-          |        if len(infrastructureQueue) != 0:
-          |            msg = infrastructureQueue[0]
-          |            infrastructureQueue.pop()
-          |            (port[2])(msg)
+          |    # The queue work happens under state_lock_; the publishing does not.  accept_<port> runs from
+          |    # a subscription callback, so the middleware already holds locks of its own when it takes
+          |    # state_lock_; publishing while holding state_lock_ would establish the reverse order.
+          |    # Collect first, release, then publish.  Publishing can block, so no lock is held across a
+          |    # publish either: each one is only counted (stop_dispatching).
+          |    pending = []
+          |    with self.state_lock_:
+          |        for port in self.outPortTupleVector:
+          |            if len(port[0]) != 0:
+          |                self.enqueue(port[1], port[0].popleft())
+          |        for port in self.outPortTupleVector:
+          |            if len(port[1]) != 0:
+          |                pending.append((port[2], port[1].popleft()))
+          |    for (send, msg) in pending:
+          |        with self.publish_lock_:
+          |            if self.publishing_closed_:
+          |                return
+          |            self.publishes_in_progress_ += 1
+          |        try:
+          |            send(msg)
+          |        except InvalidHandle:
+          |            # A publisher was destroyed under this publish: stop_dispatching stopped waiting for
+          |            # it and the runner destroyed the node.  What it would have sent is dropped, as is
+          |            # everything put after dispatching stopped.  Before that, the error is a real one.
+          |            with self.publish_lock_:
+          |                closed = self.publishing_closed_
+          |            if not closed:
+          |                raise
+          |            return
+          |        finally:
+          |            with self.publish_lock_:
+          |                self.publishes_in_progress_ -= 1
+          |                if self.publishes_in_progress_ == 0:
+          |                    self.publishes_done_.notify_all()
         """
     return method
   }
@@ -1349,6 +1614,10 @@ object GeneratorPy {
 
     var outPortNames: ISZ[String] = IS()
     var inPortNames: ISZ[String] = IS()
+    // a strict periodic node's event and event-data inputs (receiveInputs, timeTriggeredCaller)
+    var inEventPortNames: ISZ[String] = IS()
+    // a lax periodic node's event and event-data inputs (genPyTimeTriggeredCallerLax)
+    val laxEventInputs: ISZ[AadlPort] = if (strictAADLMode) IS() else pyLaxEventInputs(component)
     var strictPutMsgMethods: ISZ[ST] = IS()
     var strictSubscriptionMessageAcceptorMethods: ISZ[ST] = IS()
     var subscriptionHandlerMethods: ISZ[ST] = IS()
@@ -1382,18 +1651,25 @@ object GeneratorPy {
             subscribers = subscribers :+ genPyTopicSubscriptionStrict(p, portDatatype, getPortNames(IS(p.path.toISZ)))
           }
 
-          if (isSporadic(component) && !p.isInstanceOf[AadlDataPort]) {
-            strictSubscriptionMessageAcceptorMethods = strictSubscriptionMessageAcceptorMethods :+ genPyThread(p, portDatatype)
+          // a sporadic node's event and event-data inputs each dispatch; every other input is read
+          val dispatchesOnArrival: B = isSporadic(component) && !p.isInstanceOf[AadlDataPort]
+          if (dispatchesOnArrival) {
+            strictSubscriptionMessageAcceptorMethods = strictSubscriptionMessageAcceptorMethods :+ genPyDispatchStrict(p, portDatatype)
           }
 
-          strictSubscriptionMessageAcceptorMethods = strictSubscriptionMessageAcceptorMethods :+ genPyMessageAcceptor(p, isSporadic(component), portDatatype)
+          strictSubscriptionMessageAcceptorMethods = strictSubscriptionMessageAcceptorMethods :+ genPyMessageAcceptor(p, dispatchesOnArrival)
 
           inMsgVars = inMsgVars :+ genPyInfrastructureInQueue(p)
           inMsgVars = inMsgVars :+ genPyApplicationInQueue(p)
 
-          if (!isSporadic(component) || p.isInstanceOf[AadlDataPort]) {
-            inPortNames = inPortNames :+ p.identifier
-            subscriptionMessageGetters = subscriptionMessageGetters :+ genPyGetApplicationInValue(p, portDatatype)
+          if (!dispatchesOnArrival) {
+            val isEventInput: B = !p.isInstanceOf[AadlDataPort]
+            if (isEventInput) {
+              inEventPortNames = inEventPortNames :+ p.identifier
+            } else {
+              inPortNames = inPortNames :+ p.identifier
+            }
+            subscriptionMessageGetters = subscriptionMessageGetters :+ genPyGetApplicationInValue(p, isEventInput)
           }
           else {
             subscriptionHandlerMethods = subscriptionHandlerMethods :+
@@ -1440,23 +1716,28 @@ object GeneratorPy {
             if (connectionMap.get(p.path).nonEmpty) {
               val outputPorts = connectionMap.get(p.path).get
               val outputPortNames = getPortNames(outputPorts)
-              subscribers = subscribers :+ genPyTopicSubscription(p, portDatatype, outputPortNames)
+              subscribers = subscribers :+ genPyTopicSubscription(p, portDatatype, outputPortNames, isSporadic(component))
             }
             else {
               // In ports with no connections should still subscribe to a topic
               subscribers = subscribers :+
-                genPyTopicSubscription(p, portDatatype, getPortNames(IS(p.path.toISZ)))
+                genPyTopicSubscription(p, portDatatype, getPortNames(IS(p.path.toISZ)), isSporadic(component))
             }
           }
           else {
             subscribers = subscribers :+
-              genPyTopicSubscription(p, portDatatype, getPortNames(IS(p.path.toISZ)))
+              genPyTopicSubscription(p, portDatatype, getPortNames(IS(p.path.toISZ)), isSporadic(component))
           }
-          // Specifically for event ports, not eventdata ports (no data to be handled)
-          if (isEventPort(portDatatype)) {
+          // Specifically for a sporadic node's event ports, not eventdata ports (no data to be handled);
+          // a periodic node stores an event like any other input
+          if (isEventPort(portDatatype) && isSporadic(component)) {
             eventPortHandlers = eventPortHandlers :+ genPyEventPortHandler(p, portDatatype)
           }
-          if (!isSporadic(component) || p.isInstanceOf[AadlDataPort]) {
+          if (!isSporadic(component) && !p.isInstanceOf[AadlDataPort]) {
+            subscriberMethods = subscriberMethods :+ genPySubscriptionHandlerPeriodicEvent(p)
+            subscriptionMessageGetters = subscriptionMessageGetters :+ genPyGetDispatchedEvent(p)
+            inMsgVars = inMsgVars :+ genPySubscriptionMessageVar(p) :+ st"self.${p.identifier}_dispatched_ = None"
+          } else if (!isSporadic(component) || p.isInstanceOf[AadlDataPort]) {
             subscriberMethods = subscriberMethods :+
               genPySubscriptionHandlerPeriodic(p, portDatatype)
             subscriptionMessageGetters = subscriptionMessageGetters :+ genPyGetSubscriptionMessage(p, nodeName)
@@ -1506,6 +1787,14 @@ object GeneratorPy {
       stdIncludes =
         st"""${stdIncludes}
             |from typing import Union
+            |import copy
+            |import threading
+            |import time
+            |import traceback
+            |from rclpy.exceptions import InvalidHandle"""
+    } else if (laxEventInputs.nonEmpty) {
+      stdIncludes =
+        st"""${stdIncludes}
             |import threading"""
     }
 
@@ -1533,7 +1822,14 @@ object GeneratorPy {
     if (strictAADLMode) {
       fileBody =
         st"""${fileBody}
-            |        self.lock_ = threading.Lock()
+            |        ${genPyStrictStateFields()}"""
+    } else if (laxEventInputs.nonEmpty) {
+      fileBody =
+        st"""${fileBody}
+            |        # Guards the hand-over of event inputs to a dispatch (timeTriggeredCaller)
+            |        self.event_lock_ = threading.Lock()
+            |        # Held for the whole of a dispatch, so that dispatches do not overlap (timeTriggeredCaller)
+            |        self.dispatch_lock_ = threading.Lock()
           """
     }
 
@@ -1582,7 +1878,7 @@ object GeneratorPy {
         fileBody =
           st"""${fileBody}
               |        # Used by receiveInputs
-              |        ${genPyInEventPortTupleVector(inPortNames)}"""
+              |        ${genPyInEventPortTupleVector(inEventPortNames)}"""
       }
 
       fileBody =
@@ -1657,6 +1953,10 @@ object GeneratorPy {
     }
 
     if (strictAADLMode) {
+      fileBody =
+        st"""${fileBody}
+            |    ${genPyDispatchMachinery(genNodeName(component))}"""
+
       if (!isSporadic(component)) {
         fileBody =
           st"""${fileBody}
@@ -1671,6 +1971,10 @@ object GeneratorPy {
             |    ${receiveInputs}
             |    ${genPyEnqueue()}
             |    ${genPySendOutputs()}"""
+    } else if (laxEventInputs.nonEmpty) {
+      fileBody =
+        st"""${fileBody}
+            |    ${genPyTimeTriggeredCallerLax(laxEventInputs)}"""
     }
 
     val filePath: ISZ[String] = IS("src", packageName, packageName, "base_code", fileName)
@@ -1782,8 +2086,10 @@ object GeneratorPy {
     return publisherCode
   }
 
-  def genPyTimeTriggeredMethod(inDataPorts: ISZ[AadlPort], examplePublishers: ISZ[ST],
-                               strictAADLMode: B): ST = {
+  // inEventPorts: the periodic node's event and event-data inputs, each with whether it is an event
+  // port (no payload)
+  def genPyTimeTriggeredMethod(inDataPorts: ISZ[AadlPort], inEventPorts: ISZ[(AadlPort, B)],
+                               examplePublishers: ISZ[ST], strictAADLMode: B): ST = {
     var exampleUsage: ST = st""
     if (inDataPorts.size > 0) {
       exampleUsage = st"# Example receiving messages on data ports"
@@ -1818,6 +2124,23 @@ object GeneratorPy {
           """
     }
 
+    if (inEventPorts.nonEmpty) {
+      val eventExamples: ISZ[ST] =
+        for (pe <- inEventPorts) yield
+          if (pe._2)
+            st"""if self.get_${pe._1.identifier}() is not None:
+                |    self.get_logger().info("Received ${pe._1.identifier}")"""
+          else
+            st"""${pyLocalName(pe._1.identifier)} = self.get_${pe._1.identifier}()
+                |if ${pyLocalName(pe._1.identifier)} is not None:
+                |    ${genPyReceivedLog(pe._1, pyLocalName(pe._1.identifier))}"""
+      timeTriggered =
+        st"""${timeTriggered}
+            |    # Example receiving events: get_<port> returns what arrived since the last dispatch, or None
+            |    ${(eventExamples, "\n")}
+          """
+    }
+
     if (examplePublishers.nonEmpty) {
       timeTriggered =
         st"""${timeTriggered}
@@ -1826,7 +2149,7 @@ object GeneratorPy {
     }
 
     // a comment alone is not a Python function body
-    if (inDataPorts.isEmpty && examplePublishers.isEmpty) {
+    if (inDataPorts.isEmpty && inEventPorts.isEmpty && examplePublishers.isEmpty) {
       timeTriggered =
         st"""${timeTriggered}
             |    pass"""
@@ -1861,6 +2184,7 @@ object GeneratorPy {
     val fileName = genPyNodeSourceName(nodeName)
     var examplePublishers: ISZ[ST] = IS()
     var inDataPorts: ISZ[AadlPort] = IS()
+    var inEventPorts: ISZ[(AadlPort, B)] = IS()
 
     val ports: ISZ[AadlPort] = Generator.generatedPorts(component)
 
@@ -1870,6 +2194,9 @@ object GeneratorPy {
       }
       else if (p.direction == Direction.In && p.isInstanceOf[AadlDataPort]) {
         inDataPorts = inDataPorts :+ p
+      }
+      else if (p.direction == Direction.In && !isSporadic(component)) {
+        inEventPorts = inEventPorts :+ ((p, isEventPort(genPortDatatype(p, interfacesPackageName, datatypeMap, reporter))))
       }
     }
 
@@ -1904,7 +2231,7 @@ object GeneratorPy {
       }
     }
     else {
-      subscriptionHandlers = subscriptionHandlers :+ genPyTimeTriggeredMethod(inDataPorts, examplePublishers, strictAADLMode)
+      subscriptionHandlers = subscriptionHandlers :+ genPyTimeTriggeredMethod(inDataPorts, inEventPorts, examplePublishers, strictAADLMode)
     }
 
     val inDataPortInitializers: ISZ[ST] = genPyUserDataPortInitializers(inDataPorts, interfacesPackageName, datatypeMap, reporter)
@@ -1982,26 +2309,36 @@ object GeneratorPy {
     return nodeNameT
   }
 
-  def genPyNodeRunnerFile(packageName: String, component: AadlThread): (ISZ[String], ST, B, ISZ[Marker]) = {
+  // A strict node's dispatch worker starts before the executor spins and is stopped after it
+  // returns, before the node is destroyed, so no dispatch publishes through a destroyed node.
+  def genPyNodeRunnerFile(packageName: String, component: AadlThread, strictAADLMode: B): (ISZ[String], ST, B, ISZ[Marker]) = {
     val nodeName = genNodeName(component)
     val fileName = genPyNodeRunnerName(nodeName)
+
+    val setUp: ISZ[ST] =
+      ISZ(st"rclpy.init(args=args)", st"node = ${nodeName}()", st"executor = MultiThreadedExecutor()",
+        st"executor.add_node(node)") ++ (if (strictAADLMode) ISZ(st"node.start_dispatching()") else ISZ[ST]())
+    val tearDown: ISZ[ST] =
+      ISZ(st"executor.shutdown()") ++ (if (strictAADLMode) ISZ(st"node.stop_dispatching()") else ISZ[ST]()) ++
+        ISZ(st"node.destroy_node()", st"rclpy.try_shutdown()")
 
     val fileBody =
       st"""#!/usr/bin/env python3
           |import rclpy
           |from rclpy.node import Node
-          |from rclpy.executors import MultiThreadedExecutor
+          |from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
           |from ${packageName}.user_code.${nodeName}_src import ${nodeName}
           |
           |${CommentTemplate.doNotEditComment_hash}
           |
           |def main(args=None):
-          |    rclpy.init(args=args)
-          |    node = ${nodeName}()
-          |    executor = MultiThreadedExecutor()
-          |    executor.add_node(node)
-          |    executor.spin()
-          |    rclpy.shutdown()
+          |    ${(setUp, "\n")}
+          |    try:
+          |        executor.spin()
+          |    except (KeyboardInterrupt, ExternalShutdownException):
+          |        pass
+          |    finally:
+          |        ${(tearDown, "\n")}
           |
           |if __name__ == "__main__":
           |    main()
@@ -2026,7 +2363,7 @@ object GeneratorPy {
         py_files :+ genPyUserNodePyFile(top_level_package_nameT, interfacesPackageName, comp, datatypeMap, hasConverterFiles,
                                         strictAADLMode, reporter)
       py_files =
-        py_files :+ genPyNodeRunnerFile(top_level_package_nameT, comp)
+        py_files :+ genPyNodeRunnerFile(top_level_package_nameT, comp, strictAADLMode)
     }
     return py_files
   }
