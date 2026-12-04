@@ -415,42 +415,48 @@ object GeneratorPy {
   //    Example: https://github.com/santoslab/ros-examples/blob/main/tempControl_ws/src/tc_py_pkg/setup.py
   //================================================
 
-  // genPySetupEntryPointDecl - generates entry point declaration
-  //   (console scripts entry) in setup file
-
-  //  Example:
-  //   "ts_exe = tc_py_pkg.ts_src:main"
-  def genPySetupEntryPointDecl(modelName: String,
-                               componentName: String): ST = {
-    val node_source_file_nameT = st"${componentName}_runner"
-    val py_package_nameT = genPyPackageName(modelName)
-    val node_executable_file_nameT = genExecutableFileName(componentName)
-    val entryPointDecl: ST
-    = st"\"${node_executable_file_nameT} = ${py_package_nameT}.base_code.${node_source_file_nameT}:${py_src_node_entry_point_name}\""
-    return entryPointDecl
-  }
-
-  //  Setup file for node source package
-  //    Example: https://github.com/santoslab/ros-examples/blob/main/tempControl_ws/src/tc_py_pkg/setup.py
+  // Regenerated on every run, like the C++ package's CMakeLists.txt (Generator.genCppCMakeListsFile),
+  // and like it with a preserved block for the user's own additions: extra data files (configuration,
+  // launch assets), console scripts and install requirements, as lists the generated setup() call
+  // appends to its own.
   def genPySetupFile(modelName: String, threadComponents: ISZ[AadlThread]): (ISZ[String], ST, B, ISZ[Marker]) = {
     val top_level_package_nameT: String = genPyPackageName(modelName)
     val fileName: String = "setup.py"
 
-    // build entry point declarations
-    var entry_point_decls: ISZ[ST] = IS()
-    for (comp <- threadComponents) {
-      entry_point_decls =
-        entry_point_decls :+ genPySetupEntryPointDecl(modelName, genNodeName(comp))
-    }
+    // The console scripts, <node>_exe -> <package>.base_code.<node>_runner:main, are built from the
+    // node names rather than written out, so no line outgrows ament_flake8's limit however long
+    // the package and node names are
+    val nodeNames: ISZ[ST] = for (comp <- threadComponents) yield st"'${genNodeName(comp)}'"
+
+    val marker = BlockMarker(
+      id = "Additions within these tags will be preserved when re-running Codegen",
+      beginPrefix = "#",
+      optBeginSuffix = None(),
+      endPrefix = "#",
+      optEndSuffix = None())
 
     val setupFileBody =
       st"""# ${fileName}   in  src/${top_level_package_nameT}
           |
-          |${CommentTemplate.doNotEditComment_hash}
+          |${CommentTemplate.invertedMarkerComment_hash}
           |
           |from setuptools import find_packages, setup
           |
           |package_name = '${top_level_package_nameT}'
+          |
+          |node_names = [
+          |    ${(nodeNames, ",\n")},
+          |]
+          |
+          |${marker.beginMarker}
+          |# Entries the package adds to the generated ones below, e.g.
+          |#     extra_data_files = [('share/' + package_name + '/config', ['config/params.yaml'])]
+          |#     extra_console_scripts = ['my_tool = ' + package_name + '.user_code.my_tool:main']
+          |# (keep the three names defined)
+          |extra_data_files = []
+          |extra_install_requires = []
+          |extra_console_scripts = []
+          |${marker.endMarker}
           |
           |setup(
           |    name=package_name,
@@ -460,8 +466,8 @@ object GeneratorPy {
           |        ('share/ament_index/resource_index/packages',
           |            ['resource/' + package_name]),
           |        ('share/' + package_name, ['package.xml']),
-          |    ],
-          |    install_requires=['setuptools'],
+          |    ] + extra_data_files,
+          |    install_requires=['setuptools'] + extra_install_requires,
           |    zip_safe=True,
           |    maintainer='sireum',
           |    maintainer_email='sireum@todo.todo',
@@ -470,15 +476,16 @@ object GeneratorPy {
           |    tests_require=['pytest'],
           |    entry_points={
           |        'console_scripts': [
-          |            ${(entry_point_decls, ",\n")}
-          |        ],
+          |            f'{n}${Generator.node_executable_filename_suffix} = {package_name}.base_code.{n}_runner:${py_src_node_entry_point_name}'
+          |            for n in node_names
+          |        ] + extra_console_scripts,
           |    },
           |)
         """
 
     val filePath: ISZ[String] = IS("src", top_level_package_nameT, fileName)
 
-    return (filePath, setupFileBody, true, IS())
+    return (filePath, setupFileBody, T, IS(marker))
   }
 
   def genPackageFilePkgDependencies(packages: ISZ[String]): ISZ[ST] = {

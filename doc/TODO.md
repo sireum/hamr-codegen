@@ -12,7 +12,7 @@ once it is done; the changelog records it. Add each new entry to the contents be
 - [System tests: warn about incomplete setup, and offer isolated runs](SystemTestIsolation-design.md)
   (proposed 2026-10-30; moved to its own design document 2026-11-20, milestone 1 ready)
 - [ROS 2 Python nodes: incorporating Cat's pull requests](Ros2PythonNodes-design.md)
-  (design accepted 2026-12-01; milestones 1-4 committed, milestone 5 next)
+  (design accepted 2026-12-01; milestones 1-5 committed, milestone 6 next)
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
   (proposed 2026-11-10; blocked on verus-lang/verus#3583)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
@@ -61,7 +61,7 @@ Its milestone 1, exact test matching and `run-tests.cmd --isolate`, is ready to 
 Designed in [Ros2PythonNodes-design.md](Ros2PythonNodes-design.md) (accepted 2026-12-01): port
 the Python node generator from sireum/hamr-codegen#5 and sireum/hamr-codegen-test#2 onto master,
 fixing its runtime and generation defects, so `--ros2-nodes-language Python` works. Milestones 1
-to 4 are committed (branch `ros2-python`); milestone 5, regeneration, is next.
+to 5 are committed (branch `ros2-python`); milestone 6, build, lint and run, is next.
 
 **Follow-up from milestone 3: event absence in C++ periodic nodes.** A Python periodic node consumes
 an event or event-data input in the dispatch that sees it, so `get_<port>` returns `None` when

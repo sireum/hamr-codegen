@@ -5,7 +5,7 @@ reviews and transcripts kept outside the repository). The five design decisions 
 settled; a few runtime choices are deliberately left to the milestones that need them (listed at
 the end of "Semantics to define"). Records what the open pull requests contain, how master has
 moved since they were written, the defects found in the generated Python, and the way to bring
-the work in. Milestones 1 to 4 are implemented (branch `ros2-python`); milestone 5 is next.
+the work in. Milestones 1 to 5 are implemented (branch `ros2-python`); milestone 6 is next.
 
 ## Goal
 
@@ -276,7 +276,12 @@ general answer, such as mangling generated names, rather than another list.
      state lock), the Python generator carries the same comment.
 4. **User code ownership.** `user_code/` files are preserved on regeneration (`overwrite = F`)
    as the C++ `user_code/` is. `package.xml`'s additions region uses master's inverted-marker
-   contract. `base_code/` and the runners are overwritten.
+   contract, and so does a region in `setup.py` (milestone 5), the counterpart of the C++
+   `CMakeLists.txt` region: lists of extra data files, install requirements and console scripts
+   that the generated `setup()` call appends to its own. `base_code/` and the runners are
+   overwritten. A `setup.py` generated before milestone 5 has no region: regenerating over it
+   reports the missing markers and writes the new file beside it as `setup.py_fixme`, from which
+   the region is copied in once (codegen's usual handling of a file without its markers).
 5. **Option cleanup.** `ros2LaunchLanguage` stays ignored, as master documents; the Python tests
    stop setting it.
 
@@ -359,6 +364,18 @@ Executable correctness comes before any expected tree is accepted:
   both languages: the integer period, the steady clock, and the rate of running nodes with
   simulated time paused. The checks run the nodes on Cyclone DDS (see "Known limitation:
   lax nodes on Fast DDS").
+- **Regeneration.** `Ros2TestUtil.testRosRegeneration` (milestone 5) generates a case, edits it
+  as a user would, regenerates it with the topic orientation inverted (which changes node and
+  launch code but not the user stubs) and compares the result with a fresh generation of that
+  configuration. What each file does on regeneration comes from the resources codegen reports:
+  every user file gets a line appended, every preserved region a line after its begin marker, and
+  every other generated file a stale line that regeneration must drop; the regenerated tree must
+  be the fresh one with exactly the user's edits. It also pins the contract itself: user code is
+  the user's, a node package's `package.xml`, `setup.py` or `CMakeLists.txt` and every launch file
+  have preserved regions, and the Python base code is regenerated whole. `Ros2Tests` runs it for
+  both node languages on fan-in/fan-out (lax and strict), isolette (per-process launch files) and
+  the mixed micro-ROS temperature control. It replaces the C++ marker test, which had been ignored
+  and whose expected tree had gone stale.
 - **Build.** `Ros2TestUtil`'s container build is conditional and is disabled in CI without a
   local ROS installation. Decide whether the Python build runs in CI, and where.
 
