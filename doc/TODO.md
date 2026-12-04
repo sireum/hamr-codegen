@@ -12,7 +12,7 @@ once it is done; the changelog records it. Add each new entry to the contents be
 - [System tests: warn about incomplete setup, and offer isolated runs](SystemTestIsolation-design.md)
   (proposed 2026-10-30; moved to its own design document 2026-11-20, milestone 1 ready)
 - [ROS 2 Python nodes: incorporating Cat's pull requests](Ros2PythonNodes-design.md)
-  (design accepted 2026-12-01; milestones 1-2 committed, milestone 3 in progress)
+  (design accepted 2026-12-01; milestones 1-4 committed, milestone 5 next)
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
   (proposed 2026-11-10; blocked on verus-lang/verus#3583)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
@@ -61,7 +61,7 @@ Its milestone 1, exact test matching and `run-tests.cmd --isolate`, is ready to 
 Designed in [Ros2PythonNodes-design.md](Ros2PythonNodes-design.md) (accepted 2026-12-01): port
 the Python node generator from sireum/hamr-codegen#5 and sireum/hamr-codegen-test#2 onto master,
 fixing its runtime and generation defects, so `--ros2-nodes-language Python` works. Milestones 1
-and 2 are committed (branch `ros2-python`); milestone 3, dispatch semantics, is in progress.
+to 4 are committed (branch `ros2-python`); milestone 5, regeneration, is next.
 
 **Follow-up from milestone 3: event absence in C++ periodic nodes.** A Python periodic node consumes
 an event or event-data input in the dispatch that sees it, so `get_<port>` returns `None` when
@@ -69,6 +69,28 @@ nothing arrived since the last dispatch (decided 2026-12-01). The C++ periodic n
 strict, still show the last value at every dispatch, so absence cannot be detected, and a strict
 `get_<port>` before the first arrival reads the front of an empty queue. The C++ needs the same
 semantics, with an empty getter expressed as `std::optional` or a separate has-event check.
+
+**Follow-up from milestone 4: arrival order in lax Python nodes.** Lax handlers run on the
+multi-threaded executor in one reentrant callback group, in both languages, so neither promises
+that a port's arrivals are handled in order. In the milestone 4 running graphs
+(`ros2-tools/topic_parity_test.py`, two publishers interleaving increasing values) the lax Python
+nodes did handle one publisher's values out of order, on sporadic and fan-in consumers, while the
+lax C++ nodes kept them in order; strict nodes of both keep it. If lax users are to rely on
+per-port order, a mutually exclusive callback group per subscription would give it in Python
+(and make the C++ guarantee explicit) without serializing different ports.
+
+**Follow-up from milestone 4: lax Python nodes on Fast DDS.** On Jazzy's default middleware,
+Fast DDS (`rmw_fastrtps` 8.4.5), rclpy's `MultiThreadedExecutor` busy-loops while a subscription
+has an untaken sample: a subscription's QoS-event waitables share the DataReader's status
+condition, so `rmw_wait` keeps returning (ros2/rmw_fastrtps#929, fixed upstream; the Jazzy
+backport, ros2/rmw_fastrtps#972, is pending). A lax Python node, which runs on that executor,
+then pins a core and drops most of its depth-one inputs: the datatype-examples consumer handled
+22-103 of 300 messages in 15 s, against 300 on Cyclone DDS or on a `SingleThreadedExecutor`
+(2026-12-03; archive `m4-lax-executor-*.log`). The generated runtime is kept, as it mirrors the
+C++ lax nodes and is sound on a working middleware; the build checks run the nodes on Cyclone DDS
+(`Ros2TestUtil.checkRmw`). Once the backport is released: run the checks on Fast DDS again, and
+drop the note in the design doc. Until then a lax Python user on Fast DDS needs
+`RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`.
 
 ## Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)
 

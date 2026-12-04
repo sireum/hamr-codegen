@@ -2949,9 +2949,12 @@ object Generator {
           |protected:"""
 
     if (strictAADLMode) {
+      // A thread with no ports has no message types, and std::variant needs at least one
+      // alternative; std::monostate stands in, so the (empty) port machinery still compiles
+      val variantTypes: ISZ[String] = if (msgTypes.isEmpty) ISZ("std::monostate") else msgTypes
       fileBody =
         st"""${fileBody}
-            |    using MsgType = std::variant<${(msgTypes, ", ")}>;
+            |    using MsgType = std::variant<${(variantTypes, ", ")}>;
           """
     }
 

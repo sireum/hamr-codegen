@@ -5,7 +5,7 @@ reviews and transcripts kept outside the repository). The five design decisions 
 settled; a few runtime choices are deliberately left to the milestones that need them (listed at
 the end of "Semantics to define"). Records what the open pull requests contain, how master has
 moved since they were written, the defects found in the generated Python, and the way to bring
-the work in. Nothing is implemented; milestone 1 is next.
+the work in. Milestones 1 to 4 are implemented (branch `ros2-python`); milestone 5 is next.
 
 ## Goal
 
@@ -173,6 +173,14 @@ The races that actually occur within one node are: periodic timer versus subscri
 overlapping periodic callbacks, and sporadic acceptor versus dispatch worker. A sporadic node has
 no periodic timer.
 
+**Known limitation: lax nodes on Fast DDS.** On Jazzy's default Fast DDS (`rmw_fastrtps` 8.4.5)
+the multi-threaded executor that lax nodes run on busy-loops while a sample is untaken
+(ros2/rmw_fastrtps#929; Jazzy backport ros2/rmw_fastrtps#972 pending), and a busy lax node drops
+most of its depth-one inputs. The generated runtime is sound on a working middleware -- the same
+node handles every message on Cyclone DDS -- so it is kept; until the backport ships, lax Python
+nodes need `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`, and the build checks run on Cyclone DDS
+(doc/TODO.md).
+
 ## Defects in the generated Python
 
 Found in the PR's generator and confirmed in its expected trees:
@@ -322,7 +330,35 @@ Executable correctness comes before any expected tree is accepted:
   parameters, remappings and node overrides, which can change the effective topology. Compare
   the generated endpoints (topic, type, direction per port) of each Python case with its C++
   twin for freshly generated output; a running-graph comparison must account for any launch
-  customizations.
+  customizations. Milestone 4 does this in a running graph (`ros2-tools/topic_parity_test.py`):
+  each system is launched from its generated bringup package in a ROS domain of its own, and must
+  reach the launch file's node count and keep it. The per-node endpoints (topic, and each
+  endpoint's type and QoS) must be equal. The test publishes on every subscribed topic no system
+  node publishes, standing in for micro-ROS nodes and off-model peers. The topics the system's
+  nodes then publish on must be equal and not empty, every publisher of a topic with several must
+  be heard (messages are attributed to publishers by gid, which a small rclcpp program reports),
+  and every arrival-driven input (a sporadic node's event or event-data input) whose topic carries
+  messages must log handling them. On every single-integer topic two publishers interleave
+  increasing values: an arrival-driven input must handle enough of them to compare the publishers,
+  and values from both, in order in strict mode (lax handlers run concurrently, and their order is
+  reported, not required); one short of either gets more rounds, injected at twice the rate of any
+  generated node publishing to its topic. A sampled input must keep each publisher's values in
+  order in strict mode, and, held at a sentinel value published far faster than the system's own
+  while its node dispatches, must log it. Every Python input the generated example code logs must
+  log when its topic carries messages. A node that subscribes to /rosout must receive the injected records
+  without logging them back (in the Python system a probe counts the calls of its callback and of
+  its user handler, which must run). Launch files are read with Python's parser, so a customized
+  one's nodes -- also inside wrapping actions such as a `TimerAction` -- names, namespaces and
+  remappings (resolved as ROS does, private and relative names included) are followed; forms the
+  test cannot resolve, such as a non-literal executable, wildcard or deprecated-form remappings or
+  a pushed namespace, are refused, and every binding the test derives must be a subscription in the
+  running graph. The
+  micro-ROS nodes themselves are not run (they need an agent and their hardware), so
+  the micro-ROS side of a mixed system is covered by its generated endpoints and the stand-in
+  traffic, not by execution. `ros2-tools/timing_test.py` checks the Ros2/periods model's timers in
+  both languages: the integer period, the steady clock, and the rate of running nodes with
+  simulated time paused. The checks run the nodes on Cyclone DDS (see "Known limitation:
+  lax nodes on Fast DDS").
 - **Build.** `Ros2TestUtil`'s container build is conditional and is disabled in CI without a
   local ROS installation. Decide whether the Python build runs in CI, and where.
 
