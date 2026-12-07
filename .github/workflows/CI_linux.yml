@@ -36,7 +36,11 @@ jobs:
           - "CodeGenTest_Base"
           - "CodegenTest_CASE"
           - "BaseBehaviorTestDynamic,GumboTest,HamrTranspileTests,SysVCTest,SysVCVerusGenTest"
-          - "BaseBehaviorTestStatic,MicrokitTests,MicrokitBehaviorTests,SharedMemorySafetyTests,CoverageReportTests,GumboExpRenderingTests,SystemTestingTests,GumboLibraryTests,R2U2MonitorTests,R2U2MonitorBehaviorTests,SymlinkAuxCodeTest,CParserTest,TimeUtilTests,ExactTimeTests,ExactTimeResolveTests,SlangExp2RustTests,Ros2Tests,AirOutputTest"
+          - "BaseBehaviorTestStatic,MicrokitTests,MicrokitBehaviorTests,SharedMemorySafetyTests,CoverageReportTests,GumboExpRenderingTests,SystemTestingTests,GumboLibraryTests,R2U2MonitorTests,R2U2MonitorBehaviorTests,SymlinkAuxCodeTest,CParserTest,TimeUtilTests,ExactTimeTests,ExactTimeResolveTests,SlangExp2RustTests,AirOutputTest"
+          # Ros2Tests on its own: its Python cases build each workspace and its C++ twin and run
+          # their checks in running graphs (doc/Ros2PythonNodes-design.md, milestones 2-6), which
+          # takes about as long as the longest row
+          - "Ros2Tests"
     name: '${{ matrix.testSuffix }}'
     steps:
       - name: Install Required Tools
@@ -96,7 +100,12 @@ jobs:
           curl -fL -o /tmp/ros2-apt-source.deb "https://github.com/ros-infrastructure/ros-apt-source/releases/download/${ROS_APT_SOURCE_VERSION}/ros2-apt-source_${ROS_APT_SOURCE_VERSION}.$(. /etc/os-release && echo ${UBUNTU_CODENAME:-${VERSION_CODENAME}})_all.deb"
           dpkg -i /tmp/ros2-apt-source.deb
           apt-get update -y
-          apt-get install ros-dev-tools ros-jazzy-ros-base -y
+          # Cyclone DDS: the Ros2Tests checks run the nodes on it (Ros2TestUtil.checkRmw; on Jazzy's
+          # Fast DDS lax Python nodes busy-loop, ros2/rmw_fastrtps#929).  turtlesim: the native-names
+          # and turtle-control models use its message types.  The ament linters and pytest: the
+          # generated Python packages' colcon tests.
+          apt-get install ros-dev-tools ros-jazzy-ros-base ros-jazzy-rmw-cyclonedds-cpp ros-jazzy-turtlesim \
+            ros-jazzy-ament-flake8 ros-jazzy-ament-pep257 ros-jazzy-ament-copyright python3-pytest -y
       - name: Test
         env:
           # add verbose flag if workflow is restarted with "enable debug logging" checked or if requested

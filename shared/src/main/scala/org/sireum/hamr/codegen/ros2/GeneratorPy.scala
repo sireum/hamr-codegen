@@ -59,6 +59,31 @@ object GeneratorPy {
     return Generator.genPortName(port)
   }
 
+  // A subscription or publisher created in __init__: `self.<attr> = self.<factory>(` with the
+  // arguments on lines of their own, or -- when a long port name would make that first line too
+  // long at __init__'s indentation -- `self.<attr> = (` with the call on the next lines, so that
+  // only the attribute's own line can be long (and is then exempted, being one name).
+  def pyEndpointCreation(attr: String, factory: String, args: ISZ[ST]): ST = {
+    val head: String = st"self.$attr = self.$factory(".render
+    if (8 + head.size <= pyMaxLineLength) {
+      return (
+        st"""$head
+            |    ${(args, ",\n")})
+            |""")
+    }
+    return (
+      st"""self.$attr = (
+          |    self.$factory(
+          |        ${(args, ",\n")}))
+          |""")
+  }
+
+  // The stem of a port's subscription or publisher attribute, self.<stem>_subscription_ or
+  // self.<stem>_publisher_: the port's identifier, unique within its node.  (The C++ members carry
+  // the node's path as well, Generator.genPortName; in Python that only lengthens lines past
+  // ament_flake8's limit.)
+  @strictpure def pyEndpointName(port: AadlPort): String = port.identifier
+
   def getPortNames(portNames: ISZ[ISZ[String]]): ISZ[String] = {
     return Generator.getPortNames(portNames)
   }
@@ -160,7 +185,7 @@ object GeneratorPy {
         val derived: ISZ[String] =
           if (invertTopicBinding && connected) getPortNames(connectionMap.get(p.path).get) else ownTopic
         val topics: Z = Generator.subscriptionTopicNames(p, derived).size
-        members = members ++ (for (a <- pyEndpointAttributes(genPortName(p), "subscription", topics)) yield (a, of))
+        members = members ++ (for (a <- pyEndpointAttributes(pyEndpointName(p), "subscription", topics)) yield (a, of))
         if (strictAADLMode) {
           members = members ++ ISZ((s"accept_${id}", of), (s"infrastructureIn_${id}", of), (s"applicationIn_${id}", of))
           if (isData) {
@@ -191,7 +216,7 @@ object GeneratorPy {
         val derived: ISZ[String] =
           if (!invertTopicBinding && connected) getPortNames(connectionMap.get(p.path).get) else ownTopic
         val topics: Z = Generator.publisherTopicNames(p, derived).size
-        members = members ++ (for (a <- pyEndpointAttributes(genPortName(p), "publisher", topics)) yield (a, of))
+        members = members ++ (for (a <- pyEndpointAttributes(pyEndpointName(p), "publisher", topics)) yield (a, of))
         members = members :+ ((s"put_${id}", of))
         if (strictAADLMode) {
           members = members ++ ISZ((s"sendOut_${id}", of), (s"infrastructureOut_${id}", of), (s"applicationOut_${id}", of))
@@ -216,8 +241,29 @@ object GeneratorPy {
   def genPyNodeCtorArgs(component: AadlThread): ST = {
     val nodeName = genNodeName(component)
     RosUtil.getRosNamespace(component) match {
-      case string"" => return st""""${nodeName}""""
-      case ns => return st""""${nodeName}", namespace="${ns}""""
+      case string"" => return st"'${nodeName}'"
+      case ns => return st"'${nodeName}', namespace='${ns}'"
+    }
+  }
+
+  // The base class's call of Node's constructor (at the indentation of __init__'s body), its
+  // arguments on lines of their own when a long node name or namespace would make it too long
+  def genPySuperInit(component: AadlThread): ST = {
+    val oneLine: ST = st"super().__init__(${genPyNodeCtorArgs(component)})"
+    if (8 + oneLine.render.size <= pyMaxLineLength) {
+      return oneLine
+    }
+    val nodeName = genNodeName(component)
+    RosUtil.getRosNamespace(component) match {
+      case string"" =>
+        return (
+          st"""super().__init__(
+              |    '${nodeName}')""")
+      case ns =>
+        return (
+          st"""super().__init__(
+              |    '${nodeName}',
+              |    namespace='${ns}')""")
     }
   }
 
@@ -228,7 +274,600 @@ object GeneratorPy {
   // How Python code refers to a message type: the name it is bound to, and the import that binds
   // it.  C++ qualifies every type by namespace and needs none of this.
   @datatype class PyMsgType(val name: String,
-                            val importDecl: String)
+                            val importDecl: PyImport)
+
+  // A Python import: `import <module>` without a name, `from <module> import <name>` with one, and
+  // `... as <alias>` with an alias.
+  @datatype class PyImport(val module: String, val name: Option[String], val alias: Option[String]) {
+    // the identifier the import binds in the importing module
+    @strictpure def bound: String =
+      if (alias.nonEmpty) alias.get
+      else if (name.nonEmpty) name.get
+      else ops.StringOps(module).split((c: C) => c == '.')(0)
+  }
+
+  @strictpure def pyImport(module: String): PyImport = PyImport(module, None(), None())
+
+  @strictpure def pyFromImport(module: String, name: String): PyImport = PyImport(module, Some(name), None())
+
+  // The standard-library modules the generated code imports; every other module is third party in
+  // ament_flake8's (flake8-import-order's Google) grouping
+  val pyStdlibModules: ISZ[String] = ISZ("collections", "copy", "threading", "time", "traceback", "typing")
+
+  @strictpure def isPyIdentChar(c: C): B =
+    ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_'
+
+  // The identifiers Python code uses: every maximal run of letters, digits and underscores in its
+  // code, which includes the expressions inside an f-string's braces but not comments or the text
+  // of string literals (a topic '/copy' or a log 'Received rclpy' is no use of the module copy or
+  // rclpy).
+  def pyIdentifiers(code: String): HashSSet[String] = {
+    val cis: ISZ[C] = conversions.String.toCis(code)
+    var ret = HashSSet.empty[String]
+    var quote: C = ' ' // the quote character of the string being scanned, ' ' outside strings
+    var triple: B = F
+    var fString: B = F
+    var braces: Z = 0 // inside an f-string: how deep in replacement fields the scan is
+    @strictpure def isPrefixChar(c: C): B =
+      c == 'f' || c == 'F' || c == 'r' || c == 'R' || c == 'b' || c == 'B' || c == 'u' || c == 'U'
+    def scanIdentifier(from: Z): Z = {
+      var j = from
+      while (j < cis.size && isPyIdentChar(cis(j))) {
+        j = j + 1
+      }
+      ret = ret + conversions.String.fromCis(ops.ISZOps(cis).slice(from, j))
+      return j
+    }
+    var i: Z = 0
+    while (i < cis.size) {
+      val c: C = cis(i)
+      if (quote == ' ') {
+        if (c == '#') {
+          while (i < cis.size && cis(i) != '\n') {
+            i = i + 1
+          }
+        } else if (c == '\'' || c == '"') {
+          // the string prefix, if any, is the run of letters just before the quote
+          var k = i
+          var prefixF: B = F
+          var onlyPrefix: B = T
+          while (k > 0 && isPyIdentChar(cis(k - 1))) {
+            k = k - 1
+            onlyPrefix = onlyPrefix && isPrefixChar(cis(k))
+            prefixF = prefixF || cis(k) == 'f' || cis(k) == 'F'
+          }
+          fString = onlyPrefix && prefixF && i - k <= 2
+          triple = i + 2 < cis.size && cis(i + 1) == c && cis(i + 2) == c
+          quote = c
+          braces = 0
+          i = i + (if (triple) 3 else 1)
+        } else if (isPyIdentChar(c)) {
+          i = scanIdentifier(i)
+        } else {
+          i = i + 1
+        }
+      } else if (fString && braces > 0) {
+        // an expression in an f-string's replacement field: code
+        if (c == '}') {
+          braces = braces - 1
+          i = i + 1
+        } else if (c == '{') {
+          braces = braces + 1
+          i = i + 1
+        } else if ((c == '\'' || c == '"') && c != quote) {
+          // a string inside the expression: its text is not code
+          i = i + 1
+          while (i < cis.size && cis(i) != c) {
+            i = i + 1
+          }
+          i = i + 1
+        } else if (isPyIdentChar(c)) {
+          i = scanIdentifier(i)
+        } else {
+          i = i + 1
+        }
+      } else if (c == '\\') {
+        i = i + 2
+      } else if (fString && c == '{') {
+        // '{{' is a literal brace, '{' opens a replacement field
+        if (i + 1 < cis.size && cis(i + 1) == '{') {
+          i = i + 2
+        } else {
+          braces = 1
+          i = i + 1
+        }
+      } else if (c == quote && (!triple || (i + 2 < cis.size && cis(i + 1) == c && cis(i + 2) == c))) {
+        i = i + (if (triple) 3 else 1)
+        quote = ' '
+        triple = F
+        fString = F
+      } else {
+        i = i + 1
+      }
+    }
+    return ret
+  }
+
+  // The import block of a generated Python file as ament_flake8 accepts it: only the imports whose
+  // bound name the code (the rest of the file) uses; the standard library's first, then the
+  // others, the two groups separated by a blank line; each group sorted by module, and the names a
+  // from-import takes sorted and on one statement, both case-insensitively (flake8-import-order's
+  // Google style); a statement longer than the line limit wrapped in parentheses.
+  def pyImportBlock(imports: ISZ[PyImport], code: String): ST = {
+    val used: HashSSet[String] = pyIdentifiers(code)
+    var modules = ISZ[String]()
+    for (i <- imports if used.contains(i.bound) && !ops.ISZOps(modules).contains(i.module)) {
+      modules = modules :+ i.module
+    }
+    @strictpure def lower(s: String): String = ops.StringOps(s).toLower
+    // a name of a from-import wrapped one per line; an aliased name too long for its line breaks
+    // after `as`
+    @strictpure def entry(n: String): ST =
+      if (4 + n.size + 1 <= pyMaxLineLength || !ops.StringOps(n).contains(" as ")) st"$n,"
+      else if (4 + ops.StringOps(n).stringIndexOf(" as ") + 3 <= pyMaxLineLength)
+        st"""${ops.StringOps(n).substring(0, ops.StringOps(n).stringIndexOf(" as "))} as
+            |${ops.StringOps(n).substring(ops.StringOps(n).stringIndexOf(" as ") + 4, n.size)},"""
+      else
+        st"""${ops.StringOps(n).substring(0, ops.StringOps(n).stringIndexOf(" as "))}
+            |as
+            |${ops.StringOps(n).substring(ops.StringOps(n).stringIndexOf(" as ") + 4, n.size)},"""
+    def statements(std: B): ISZ[ST] = {
+      var ret = ISZ[ST]()
+      val mods: ISZ[String] = ops.ISZOps(for (m <- modules if ops.ISZOps(pyStdlibModules).contains(m) == std) yield m)
+        .sortWith((a: String, b: String) => lower(a) < lower(b))
+      for (m <- mods) {
+        val ofModule: ISZ[PyImport] = for (i <- imports if i.module == m && used.contains(i.bound)) yield i
+        if (ofModule.filter((i: PyImport) => i.name.isEmpty).nonEmpty) {
+          ret = ret :+ st"import $m"
+        }
+        var names = ISZ[String]()
+        for (i <- ofModule if i.name.nonEmpty) {
+          val n: String = if (i.alias.nonEmpty) s"${i.name.get} as ${i.alias.get}" else i.name.get
+          if (!ops.ISZOps(names).contains(n)) {
+            names = names :+ n
+          }
+        }
+        if (names.nonEmpty) {
+          val sorted: ISZ[String] = ops.ISZOps(names).sortWith((a: String, b: String) => lower(a) < lower(b))
+          val oneLine: ST = st"from $m import ${(sorted, ", ")}"
+          ret = ret :+ (
+            if (oneLine.render.size <= pyMaxLineLength) oneLine
+            else
+              st"""from $m import (
+                  |    ${(for (n <- sorted) yield entry(n), "\n")}
+                  |)""")
+        }
+      }
+      return ret
+    }
+    val std: ISZ[ST] = statements(T)
+    val others: ISZ[ST] = statements(F)
+    return (
+      if (std.isEmpty) st"${(others, "\n")}"
+      else if (others.isEmpty) st"${(std, "\n")}"
+      else
+        st"""${(std, "\n")}
+            |
+            |${(others, "\n")}""")
+  }
+
+  // ament_flake8's line limit
+  val pyMaxLineLength: Z = 99
+
+  // The words that may stand around a line's one long name without making the line splittable:
+  // the statement keywords before it, and the operators and constants after it
+  val pyUnitKeywords: ISZ[String] = ISZ("def", "class", "return", "if", "elif", "while", "for", "with", "assert",
+    "match", "case", "not", "is", "None", "True", "False", "and", "or", "in", "await", "as")
+
+  // A line too long that nothing could split, because it holds a single unit a long model, node or
+  // port name makes too long: an import (its module path); or one dotted name
+  // (`self.<port>_subscription_`) or string literal (a topic name, prefix included), optionally after
+  // a keyword argument's `name=`, with nothing around it but brackets, punctuation, operators,
+  // digits and Python keywords (`def <name>(`, `[self.<name>,`, `self.<name>) == 0:`,
+  // `if self.<name>() is not None:`).  Such a line is exempted from the line limit.  Any other long
+  // line is left as it is, for its template to split: the generated packages' flake8 test fails until
+  // it does.
+  def pyUnwrappable(content: String): B = {
+    if (ops.StringOps(content).startsWith("from ") || ops.StringOps(content).startsWith("import ")) {
+      return T
+    }
+    val cis: ISZ[C] = conversions.String.toCis(content)
+    var units: Z = 0 // names other than keywords, and string literals
+    var i: Z = 0
+    while (i < cis.size) {
+      val c: C = cis(i)
+      if (c == '\'' || c == '"') {
+        i = i + 1
+        while (i < cis.size && cis(i) != c) {
+          i = i + (if (cis(i) == '\\') 2 else 1)
+        }
+        i = i + 1
+        units = units + 1
+      } else if (isPyIdentChar(c) && !('0' <= c && c <= '9')) {
+        // a dotted name (self.x.y counts once), a keyword, a keyword argument's name, or a string
+        // literal's prefix
+        val start: Z = i
+        while (i < cis.size && (isPyIdentChar(cis(i)) || cis(i) == '.')) {
+          i = i + 1
+        }
+        val word: String = conversions.String.fromCis(ops.ISZOps(cis).slice(start, i))
+        val isPrefix: B = i < cis.size && (cis(i) == '\'' || cis(i) == '"') && i - start <= 2
+        val isKeywordArg: B = i < cis.size && cis(i) == '=' && (i + 1 >= cis.size || cis(i + 1) != '=')
+        if (!isPrefix && !isKeywordArg && !ops.ISZOps(pyUnitKeywords).contains(word)) {
+          units = units + 1
+        }
+      } else {
+        i = i + 1
+      }
+    }
+    return units == 1
+  }
+
+  // For each character of a line of Python code: whether it is in a string literal, and how deep
+  // in brackets it is (the brackets of string text not counted); and the depth after the line
+  def pyLineStructure(cis: ISZ[C]): (ISZ[B], ISZ[Z], Z) = {
+    var inString = ISZ[B]()
+    var depth = ISZ[Z]()
+    var quote: C = ' '
+    var d: Z = 0
+    var i: Z = 0
+    while (i < cis.size) {
+      val c: C = cis(i)
+      if (quote != ' ') {
+        inString = inString :+ T
+        depth = depth :+ d
+        if (c == '\\' && i + 1 < cis.size) {
+          inString = inString :+ T
+          depth = depth :+ d
+          i = i + 1
+        } else if (c == quote) {
+          quote = ' '
+        }
+      } else if (c == '\'' || c == '"') {
+        quote = c
+        inString = inString :+ T
+        depth = depth :+ d
+      } else {
+        if (c == ')' || c == ']' || c == '}') {
+          d = d - 1
+        }
+        inString = inString :+ F
+        depth = depth :+ d
+        if (c == '(' || c == '[' || c == '{') {
+          d = d + 1
+        }
+      }
+      i = i + 1
+    }
+    return (inString, depth, d)
+  }
+
+  // A code line too long, split as a formatter would, at its own structure: `x = y` as `x = (` and
+  // `y)`; `return x` as `return (` and `x)`; an if/elif/while/match condition as `<keyword> (`, its
+  // operands (split at top-level operators) and `):` on lines of their own; otherwise after its first
+  // top-level opening bracket, one argument per line.  Continuations are indented 4; a compound
+  // statement's header (def, class, for, with, a condition) closes on a line of its own at the
+  // statement's indentation, as pycodestyle wants it told apart from the block.  Each new line is
+  // split again if still too long; a line nothing splits is returned as it is.  Only a line whose
+  // brackets close within it is split, and string literals are never broken.
+  def pyBreakLine(line: String, fuel: Z): ISZ[String] = {
+    val cis: ISZ[C] = conversions.String.toCis(line)
+    if (cis.size <= pyMaxLineLength || fuel <= 0) {
+      return ISZ(line)
+    }
+    var indent: Z = 0
+    while (indent < cis.size && cis(indent) == ' ') {
+      indent = indent + 1
+    }
+    val pad: String = conversions.String.fromCis(ops.ISZOps(cis).slice(0, indent))
+    val content: ISZ[C] = ops.ISZOps(cis).slice(indent, cis.size)
+    if (content.size == 0 || content(0) == '#') {
+      return ISZ(line)
+    }
+    val (inString, depth, after) = pyLineStructure(content)
+    if (after != 0) {
+      // the line opens or closes brackets it does not close or open: part of a statement that
+      // spans lines, which only its template can split
+      return ISZ(line)
+    }
+    for (k <- 0 until content.size) {
+      if (!inString(k) && content(k) == '#') {
+        // a comment at the end of the line: splitting would put the code after it
+        return ISZ(line)
+      }
+    }
+    @strictpure def text(from: Z, to: Z): String = conversions.String.fromCis(ops.ISZOps(content).slice(from, to))
+    def again(lines: ISZ[String]): ISZ[String] = {
+      var ret = ISZ[String]()
+      for (l <- lines) {
+        ret = ret ++ pyBreakLine(l, fuel - 1)
+      }
+      return ret
+    }
+    val startsWith: String => B = (k: String) => ops.StringOps(text(0, content.size)).startsWith(k)
+    // return x
+    if (startsWith("return ") && !(content(7) == '(')) {
+      return again(ISZ(st"${pad}return (".render, st"$pad    ${text(7, content.size)})".render))
+    }
+    // if/elif/while <condition>: as `<keyword> (<operand>` and, one per line, `<operator> <operand>`,
+    // the last closing the parenthesis -- at the condition's top-level comparison and boolean
+    // operators (a break before a binary operator, W503, is in flake8's default ignore list)
+    val conditionKeyword: String =
+      if (startsWith("if ")) "if" else if (startsWith("elif ")) "elif" else if (startsWith("while ")) "while"
+      else if (startsWith("match ")) "match" else ""
+    if (conditionKeyword != "" && content(content.size - 1) == ':') {
+      val operators: ISZ[String] = ISZ(" is not ", " not in ", " is ", " == ", " != ", " and ", " or ", " in ")
+      val condStart: Z = conditionKeyword.size + 1
+      val condEnd: Z = content.size - 1
+      var cuts = ISZ[(Z, String)]() // where each operator starts, and the operator
+      var k: Z = condStart
+      while (k < condEnd) {
+        var matched: String = ""
+        if (!inString(k) && depth(k) == 0) {
+          for (op <- operators if matched == "") {
+            val ocis: ISZ[C] = conversions.String.toCis(op)
+            if (k + ocis.size <= condEnd && ops.ISZOps(content).slice(k, k + ocis.size) == ocis) {
+              matched = op
+            }
+          }
+        }
+        if (matched != "") {
+          cuts = cuts :+ ((k, ops.StringOps(matched).trim))
+          k = k + matched.size
+        } else {
+          k = k + 1
+        }
+      }
+      // `<keyword> (` alone, the condition (or match subject) on lines of their own indented 4, and
+      // `):` on a line of its own at the keyword's indentation (attached to a line indented like
+      // the block, it would be pycodestyle's E125)
+      val cont: String = st"$pad    ".render
+      var lines = ISZ[String](st"$pad$conditionKeyword (".render)
+      if (cuts.isEmpty) {
+        // no operator to split at: the condition, split in turn
+        lines = lines ++ pyBreakLine(st"$cont${text(condStart, condEnd)}".render, fuel - 1)
+      } else {
+        // the first operand and each `<operator> <operand>` on lines of their own; an operand line
+        // still too long is split in turn (its brackets balance)
+        lines = lines ++ pyBreakLine(st"$cont${text(condStart, cuts(0)._1)}".render, fuel - 1)
+        for (c <- 0 until cuts.size) {
+          val operandStart: Z = cuts(c)._1 + cuts(c)._2.size + 2
+          val operandEnd: Z = if (c + 1 < cuts.size) cuts(c + 1)._1 else condEnd
+          val together: String = st"$cont${cuts(c)._2} ${text(operandStart, operandEnd)}".render
+          if (together.size <= pyMaxLineLength) {
+            lines = lines :+ together
+          } else {
+            // the operator on a line of its own, then the operand, split in turn
+            lines = lines :+ st"$cont${cuts(c)._2}".render
+            lines = lines ++ pyBreakLine(st"$cont${text(operandStart, operandEnd)}".render, fuel - 1)
+          }
+        }
+      }
+      return lines :+ st"$pad):".render
+    }
+    // x = y, at the first top-level plain assignment
+    var i: Z = 0
+    while (i < content.size) {
+      if (!inString(i) && depth(i) == 0 && content(i) == '=' && i > 0 && content(i - 1) == ' ' &&
+        i + 2 < content.size && content(i + 1) == ' ' && content(i + 2) != '(') {
+        return again(ISZ(st"$pad${text(0, i + 1)} (".render, st"$pad    ${text(i + 2, content.size)})".render))
+      }
+      i = i + 1
+    }
+    // f(a, b) and the like, after the first top-level opening bracket
+    // the first top-level bracket with something inside (an empty pair, as in get_logger(), splits
+    // nothing)
+    var open: Z = -1
+    i = 0
+    while (i < content.size && open < 0) {
+      if (!inString(i) && depth(i) == 0 && (content(i) == '(' || content(i) == '[') &&
+        i + 1 < content.size && !(content(i + 1) == ')' || content(i + 1) == ']')) {
+        open = i
+      }
+      i = i + 1
+    }
+    if (open < 0) {
+      return ISZ(line)
+    }
+    var close: Z = open + 1
+    while (close < content.size && !(!inString(close) && depth(close) == 0 && (content(close) == ')' || content(close) == ']'))) {
+      close = close + 1
+    }
+    if (close >= content.size || close == open + 1) {
+      return ISZ(line)
+    }
+    var args = ISZ[String]()
+    var from: Z = open + 1
+    for (k <- open + 1 until close) {
+      if (!inString(k) && depth(k) == 1 && content(k) == ',') {
+        args = args :+ ops.StringOps(text(from, k)).trim
+        from = k + 1
+      }
+    }
+    args = args :+ ops.StringOps(text(from, close)).trim
+    val compound: B = startsWith("def ") || startsWith("class ") || startsWith("if ") || startsWith("elif ") ||
+      startsWith("while ") || startsWith("for ") || startsWith("with ")
+    // one argument per line, indented 4; a compound statement's header closes on a line of its own
+    // at the statement's indentation (attached to an argument line indented like the block, its
+    // closing would be pycodestyle's E125); no trailing comma is added, which in a subscript would
+    // make a tuple
+    var lines = ISZ[String](st"$pad${text(0, open + 1)}".render)
+    for (k <- 0 until args.size) {
+      lines = lines :+ (
+        if (k < args.size - 1) st"$pad    ${args(k)},".render
+        else if (compound) st"$pad    ${args(k)}".render
+        else st"$pad    ${args(k)}${text(close, content.size)}".render)
+    }
+    if (compound) {
+      lines = lines :+ st"$pad${text(close, content.size)}".render
+    }
+    return again(lines)
+  }
+
+  // A comment line too long, as several comment lines at its indentation; a word that does not fit
+  // on a line of its own (a long name) keeps its line, exempted from the limit
+  def pyWrapComment(line: String): ISZ[String] = {
+    val cis: ISZ[C] = conversions.String.toCis(line)
+    var indent: Z = 0
+    while (indent < cis.size && cis(indent) == ' ') {
+      indent = indent + 1
+    }
+    val prefix: String = st"${conversions.String.fromCis(ops.ISZOps(cis).slice(0, indent))}# ".render
+    val text: String = ops.StringOps(ops.StringOps(conversions.String.fromCis(ops.ISZOps(cis).slice(indent, cis.size))).substring(1, cis.size - indent)).trim
+    var ret = ISZ[String]()
+    var current: String = ""
+    for (word <- ops.StringOps(text).split((c: C) => c == ' ')) {
+      val candidate: String = if (current == "") word else st"$current $word".render
+      if (prefix.size + candidate.size <= pyMaxLineLength || current == "") {
+        current = candidate
+      } else {
+        ret = ret :+ st"$prefix$current".render
+        current = word
+      }
+    }
+    if (current != "") {
+      ret = ret :+ st"$prefix$current".render
+    }
+    return for (l <- ret) yield (if (l.size > pyMaxLineLength) st"$l  # noqa: E501".render else l)
+  }
+
+  // A generated Python file's text as written: no line ends in whitespace, no more blank lines in a
+  // row than pycodestyle allows -- one before an indented line, two before a top-level one (E303)
+  // --, a long comment wrapped and a long line no template could wrap exempted from the line limit
+  // (E501), and the file ends in exactly one newline (W291/W293, W391).  The generated files have
+  // no multi-line string literals and no backslash continuations, whose text this would change.
+  def pyFinish(file: ST): ST = {
+    // the lines, empty ones included (StringOps.split drops empty segments)
+    val text: ISZ[C] = conversions.String.toCis(file.render)
+    var lines = ISZ[String]()
+    var from: Z = 0
+    for (i <- 0 until text.size) {
+      if (text(i) == '\n') {
+        lines = lines :+ conversions.String.fromCis(ops.ISZOps(text).slice(from, i))
+        from = i + 1
+      }
+    }
+    lines = lines :+ conversions.String.fromCis(ops.ISZOps(text).slice(from, text.size))
+    var trimmed = ISZ[String]()
+    for (line <- lines) {
+      val cis: ISZ[C] = conversions.String.toCis(line)
+      var end = cis.size
+      while (end > 0 && (cis(end - 1) == ' ' || cis(end - 1) == '\t' || cis(end - 1) == '\r')) {
+        end = end - 1
+      }
+      trimmed = trimmed :+ conversions.String.fromCis(ops.ISZOps(cis).slice(0, end))
+    }
+    var last = trimmed.size
+    while (last > 0 && trimmed(last - 1) == "") {
+      last = last - 1
+    }
+    var kept = ISZ[String]()
+    var blanks: Z = 0
+    for (i <- 0 until last) {
+      val line: String = trimmed(i)
+      if (line == "") {
+        blanks = blanks + 1
+      } else {
+        val allowed: Z = if (ops.StringOps(line).startsWith(" ")) 1 else 2
+        for (_ <- 0 until (if (blanks < allowed) blanks else allowed)) {
+          kept = kept :+ ""
+        }
+        blanks = 0
+        val content: String = ops.StringOps(line).trim
+        if (line.size <= pyMaxLineLength || ops.StringOps(line).contains("# noqa")) {
+          kept = kept :+ line
+        } else if (ops.StringOps(content).startsWith("#")) {
+          kept = kept ++ pyWrapComment(line)
+        } else {
+          // split as a formatter would; what is still too long is exempted if it is one unit, and
+          // otherwise left for its template to wrap (the packages' flake8 test fails until it does)
+          for (l <- pyBreakLine(line, 6)) {
+            if (l.size > pyMaxLineLength && pyUnwrappable(ops.StringOps(l).trim)) {
+              // one unit: its closing brackets (and a block's colon) go on a line of their own when
+              // that lets the unit fit (pycodestyle's E123, a closer at the hanging indentation, is
+              // in flake8's default ignore list); otherwise the line is exempted
+              val cis: ISZ[C] = conversions.String.toCis(l)
+              var cut: Z = cis.size
+              while (cut > 0 && (cis(cut - 1) == ')' || cis(cut - 1) == ']' || cis(cut - 1) == '}' || cis(cut - 1) == ':')) {
+                cut = cut - 1
+              }
+              var indent: Z = 0
+              while (indent < cis.size && cis(indent) == ' ') {
+                indent = indent + 1
+              }
+              // a bracket the remaining part opens but leaves open (the `[0` of `self.x[0])`) moves
+              // along with what closes it, so no bracket pair is split across the two lines; that is
+              // only valid when the line continues a bracket opened on an earlier line (one of its
+              // trailing closers closes that bracket), where a newline does not end the statement
+              var closers: Z = 0
+              for (k <- cut until cis.size) {
+                if (cis(k) != ':') {
+                  closers = closers + 1
+                }
+              }
+              var opened = ISZ[Z]()
+              var quote: C = ' '
+              var k: Z = indent
+              while (k < cut) {
+                val c: C = cis(k)
+                if (quote != ' ') {
+                  if (c == '\\') {
+                    k = k + 1
+                  } else if (c == quote) {
+                    quote = ' '
+                  }
+                } else if (c == '\'' || c == '"') {
+                  quote = c
+                } else if (c == '(' || c == '[' || c == '{') {
+                  opened = opened :+ k
+                } else if ((c == ')' || c == ']' || c == '}') && opened.nonEmpty) {
+                  opened = ops.ISZOps(opened).dropRight(1)
+                }
+                k = k + 1
+              }
+              val movable: B =
+                if (opened.nonEmpty) quote == ' ' && closers > opened.size
+                // (only a part that starts with a closing bracket moves: a newline before a bare
+                // `:` would end the statement)
+                else cut < cis.size && (cis(cut) == ')' || cis(cut) == ']' || cis(cut) == '}')
+              if (opened.nonEmpty) {
+                cut = opened(0)
+              }
+              if (movable && cut < cis.size && cut <= pyMaxLineLength && cut > indent) {
+                kept = kept :+ conversions.String.fromCis(ops.ISZOps(cis).slice(0, cut))
+                kept = kept :+ conversions.String.fromCis(ops.ISZOps(cis).slice(0, indent) ++ ops.ISZOps(cis).slice(cut, cis.size))
+              } else {
+                kept = kept :+ st"$l  # noqa: E501".render
+              }
+            } else {
+              kept = kept :+ l
+            }
+          }
+        }
+      }
+    }
+    // in a wrapped from-import, an exempted last name that fits without its optional trailing comma
+    // loses the comma, and the exemption (only there: elsewhere a trailing comma can make a tuple)
+    val noqa: String = "  # noqa: E501"
+    var finished = ISZ[String]()
+    var inImport: B = F
+    for (k <- 0 until kept.size) {
+      val l: String = kept(k)
+      val content: String = ops.StringOps(l).trim
+      if (ops.StringOps(content).startsWith("from ") && (ops.StringOps(content).endsWith("(") || ops.StringOps(content).endsWith(s"($noqa"))) {
+        inImport = T
+      }
+      val bare: String =
+        if (ops.StringOps(l).endsWith(st",$noqa".render)) ops.StringOps(l).substring(0, l.size - noqa.size - 1) else ""
+      val closesNext: B = k + 1 < kept.size && ops.StringOps(kept(k + 1)).trim == ")"
+      finished = finished :+ (if (inImport && bare != "" && closesNext && bare.size <= pyMaxLineLength) bare else l)
+      if (content == ")") {
+        inImport = F
+      }
+    }
+    return st"""${(finished, "\n")}
+               |"""
+  }
 
   // The module-level names the generated Python imports, which a message type must not shadow: a
   // native rosgraph_msgs/Clock imported as Clock would replace rclpy's Clock in the timer, and a
@@ -279,7 +918,7 @@ object GeneratorPy {
       case _ => taken
     }
     if (!needsAlias) {
-      return PyMsgType(dtype.name, s"from ${packageName}.msg import ${dtype.name}")
+      return PyMsgType(dtype.name, pyFromImport(s"${packageName}.msg", dtype.name))
     }
     var alias: String = s"${packageName}_${dtype.name}"
     var aliasTaken: B = T
@@ -294,11 +933,11 @@ object GeneratorPy {
         alias = s"${alias}_"
       }
     }
-    return PyMsgType(alias, s"from ${packageName}.msg import ${dtype.name} as ${alias}")
+    return PyMsgType(alias, PyImport(s"${packageName}.msg", Some(dtype.name), Some(alias)))
   }
 
   @strictpure def emptyMsgType(interfacesPackageName: String): PyMsgType =
-    PyMsgType(emptyMsgTypeName, s"from ${interfacesPackageName}.msg import ${emptyMsgTypeName}")
+    PyMsgType(emptyMsgTypeName, pyFromImport(s"${interfacesPackageName}.msg", emptyMsgTypeName))
 
   // The Python counterpart of Generator.genPortDatatype: the type a port's messages are carried
   // in.  Event ports carry the interfaces package's Empty.
@@ -328,10 +967,10 @@ object GeneratorPy {
 
   // The imports binding the payload types of the given ports, each once, in port order
   def genPortTypeImports(ports: ISZ[AadlPort], interfacesPackageName: String,
-                         datatypeMap: Map[AadlType, Ros2Datatype], reporter: Reporter): ISZ[String] = {
-    var imports: ISZ[String] = ISZ()
+                         datatypeMap: Map[AadlType, Ros2Datatype], reporter: Reporter): ISZ[PyImport] = {
+    var imports: ISZ[PyImport] = ISZ()
     for (p <- ports) {
-      val importDecl: String = genPortMsgType(p, interfacesPackageName, datatypeMap, reporter).importDecl
+      val importDecl: PyImport = genPortMsgType(p, interfacesPackageName, datatypeMap, reporter).importDecl
       if (!ISZOps(imports).contains(importDecl)) {
         imports = imports :+ importDecl
       }
@@ -408,7 +1047,10 @@ object GeneratorPy {
   // Python expression holding the message
   @strictpure def genPyReceivedLog(port: AadlPort, msgExpr: String): ST =
     if (RosUtil.isRosoutPort(port)) genPyRosoutHandlerNote
-    else st"""self.get_logger().info(f"Received ${port.identifier}: {self.message_to_string(${msgExpr})}")"""
+    else
+      st"""self.get_logger().info(
+          |    f'Received ${port.identifier}: '
+          |    f'{self.message_to_string(${msgExpr})}')"""
 
   //================================================
   //  Setup file for node source package (Python)
@@ -485,7 +1127,7 @@ object GeneratorPy {
 
     val filePath: ISZ[String] = IS("src", top_level_package_nameT, fileName)
 
-    return (filePath, setupFileBody, T, IS(marker))
+    return (filePath, pyFinish(setupFileBody), T, IS(marker))
   }
 
   def genPackageFilePkgDependencies(packages: ISZ[String]): ISZ[ST] = {
@@ -758,7 +1400,7 @@ object GeneratorPy {
   // derivedTopicNames are the path-derived defaults; the topics actually subscribed to come from
   // Generator.subscriptionTopicNames, which applies the resolved bindings and pins rosout
   def genPyTopicSubscriptionStrict(inPort: AadlPort, portType: String, derivedTopicNames: ISZ[String]): ST = {
-    val portName = genPortName(inPort)
+    val portName = pyEndpointName(inPort)
     val handlerName = inPort.identifier
     val outPortNames: ISZ[String] = Generator.subscriptionTopicNames(inPort, derivedTopicNames)
 
@@ -768,13 +1410,7 @@ object GeneratorPy {
       val topicName = outPortNames.apply(0)
 
       val portCode: ST =
-        st"""self.${portName}_subscription_ = self.create_subscription(
-            |    ${portType},
-            |    "${topicName}",
-            |    ${handler},
-            |    1,
-            |    callback_group=self.${callback_group_name})
-        """
+        pyEndpointCreation(s"${portName}_subscription_", "create_subscription", ISZ[ST](st"${portType}", st"'${topicName}'", st"${handler}", st"1", st"callback_group=self.${callback_group_name}"))
       return portCode
     }
 
@@ -784,13 +1420,7 @@ object GeneratorPy {
 
     for (outPortName <- outPortNames) {
       inputInstances = inputInstances :+
-        st"""self.${portName}_subscription_${counter} = self.create_subscription(
-            |    ${portType},
-            |    "${outPortName}",
-            |    ${handler},
-            |    1,
-            |    callback_group=self.${callback_group_name})
-        """
+        pyEndpointCreation(s"${portName}_subscription_${counter}", "create_subscription", ISZ[ST](st"${portType}", st"'${outPortName}'", st"${handler}", st"1", st"callback_group=self.${callback_group_name}"))
       counter = counter + 1
     }
 
@@ -808,7 +1438,9 @@ object GeneratorPy {
     val dispatch: ST =
       st"""def ${handlerName}_dispatch(self):
         |    with self.state_lock_:
-        |        taken = self.receiveInputs(self.infrastructureIn_${handlerName}, self.applicationIn_${handlerName})
+        |        taken = self.receiveInputs(
+        |            self.infrastructureIn_${handlerName},
+        |            self.applicationIn_${handlerName})
         |        if len(self.applicationIn_${handlerName}) == 0:
         |            return
         |        arrival = self.applicationIn_${handlerName}.popleft()
@@ -817,8 +1449,8 @@ object GeneratorPy {
         |    # change the object the middleware delivered.
         |    self.freezeInputs(taken)
         |    dispatched = copy.deepcopy(arrival)
-        |    # Deliberately outside state_lock_: the handler is user code and calls put_<port>/get_<port>,
-        |    # which take that lock themselves.
+        |    # Deliberately outside state_lock_: the handler is user code and calls
+        |    # put_<port>/get_<port>, which take that lock themselves.
         |    self.handle_${handlerName}_base(dispatched)
         |    self.sendOutputs()
       """
@@ -871,9 +1503,11 @@ object GeneratorPy {
 
     val subscriptionMessageHeader: ST =
       st"""def get_${portName}(self):
-         |    # Called from the compute entry point, which runs without state_lock_ held.  Returns a copy,
-         |    # so the caller cannot change the dispatch's input; ${absent}.  The copy is made after
-         |    # the lock is released: a stored value is only ever replaced, never changed in place.
+         |    # Called from the compute entry point, which runs without state_lock_ held.  Returns
+         |    # a copy, so the caller cannot change the dispatch's input -- or
+         |    # ${absent}.
+         |    # The copy is made after the lock is released: a stored value is only ever replaced,
+         |    # never changed in place.
          |    with self.state_lock_:
          |        if len(self.applicationIn_${portName}) == 0:
          |            return None
@@ -890,12 +1524,12 @@ object GeneratorPy {
     if (isEventPort(portType)) {
       handlerCode =
         st"""def handle_${handlerName}(self):
-           |    raise NotImplementedError("Subclasses must implement this method")
+           |    raise NotImplementedError('Subclasses must implement this method')
          """
     } else {
       handlerCode =
         st"""def handle_${handlerName}(self, msg):
-            |    raise NotImplementedError("Subclasses must implement this method")
+            |    raise NotImplementedError('Subclasses must implement this method')
           """
     }
 
@@ -918,7 +1552,10 @@ object GeneratorPy {
           |    if type(msg) is ${portType}:
           |        self.handle_${handlerName}(msg)
           |    else:
-          |        self.get_logger().error("Receiving wrong type of variable on port ${handlerName}.\nThis shouldn't be possible.  If you are seeing this message, please notify this tool's current maintainer.")
+          |        self.get_logger().error(
+          |            'Receiving wrong type of variable on port ${handlerName}.\n'
+          |            "This shouldn't be possible.  If you are seeing this message, please notify "
+          |            "this tool's current maintainer.")
         """
     }
     return handlerCode
@@ -932,18 +1569,14 @@ object GeneratorPy {
   //     callback_group=self.${callback_group_name})
   // derivedTopicNames as for genPyTopicSubscriptionStrict, resolved by Generator.publisherTopicNames
   def genPyTopicPublisher(outPort: AadlPort, portType: String, derivedTopicNames: ISZ[String]): ST = {
-    val portName = genPortName(outPort)
+    val portName = pyEndpointName(outPort)
     val inPortNames: ISZ[String] = Generator.publisherTopicNames(outPort, derivedTopicNames)
 
     if (inPortNames.size == 1) {
       val inPortName = inPortNames.apply(0)
 
       val portCode: ST =
-        st"""self.${portName}_publisher_ = self.create_publisher(
-           |    ${portType},
-           |    "${inPortName}",
-           |    1)
-         """
+        pyEndpointCreation(s"${portName}_publisher_", "create_publisher", ISZ[ST](st"${portType}", st"'${inPortName}'", st"1"))
       return portCode
     }
 
@@ -953,11 +1586,7 @@ object GeneratorPy {
 
     for (inPortName <- inPortNames) {
       outputInstances = outputInstances :+
-        st"""self.${portName}_publisher_${counter} = self.create_publisher(
-           |    ${portType},
-           |    "${inPortName}",
-           |    1)
-         """
+        pyEndpointCreation(s"${portName}_publisher_${counter}", "create_publisher", ISZ[ST](st"${portType}", st"'${inPortName}'", st"1"))
       counter = counter + 1
     }
 
@@ -971,7 +1600,7 @@ object GeneratorPy {
   // publishers it created, one per resolved topic (Generator.publisherTopicNames), which can be
   // fewer than the port's connections when several are bound to one topic.
   def genPyTopicPublishMethodStrict(outPort: AadlPort, portType: String, derivedTopicNames: ISZ[String]): ST = {
-    val portName = genPortName(outPort)
+    val portName = pyEndpointName(outPort)
     val handlerName = outPort.identifier
     val inputPortCount: Z = Generator.publisherTopicNames(outPort, derivedTopicNames).size
 
@@ -992,7 +1621,10 @@ object GeneratorPy {
          |    if type(msg) is ${portType}:
          |        ${(publishers, "\n")}
          |    else:
-         |        self.get_logger().error("Sending out wrong type of variable on port ${handlerName}.\nThis shouldn't be possible.  If you are seeing this message, please notify this tool's current maintainer.")
+         |        self.get_logger().error(
+         |            'Sending out wrong type of variable on port ${handlerName}.\n'
+         |            "This shouldn't be possible.  If you are seeing this message, please notify "
+         |            "this tool's current maintainer.")
        """
     return publisherCode
   }
@@ -1044,7 +1676,7 @@ object GeneratorPy {
   // event_handle_<port>, which calls the user's no-argument handle_<port>; a periodic node's event
   // port is stored like any other input (genPySubscriptionHandlerPeriodicEvent).
   def genPyTopicSubscription(inPort: AadlPort, portType: String, derivedTopicNames: ISZ[String], sporadic: B): ST = {
-    val portName = genPortName(inPort)
+    val portName = pyEndpointName(inPort)
     val handlerName = inPort.identifier
     val outPortNames: ISZ[String] = Generator.subscriptionTopicNames(inPort, derivedTopicNames)
 
@@ -1060,13 +1692,7 @@ object GeneratorPy {
     if (outPortNames.size == 1) {
       val topicName = outPortNames.apply(0)
       val portCode: ST =
-        st"""self.${portName}_subscription_ = self.create_subscription(
-          |    ${portType},
-          |    "${topicName}",
-          |    ${handler},
-          |    1,
-          |    callback_group=self.${callback_group_name})
-        """
+        pyEndpointCreation(s"${portName}_subscription_", "create_subscription", ISZ[ST](st"${portType}", st"'${topicName}'", st"${handler}", st"1", st"callback_group=self.${callback_group_name}"))
       return portCode
     }
 
@@ -1076,13 +1702,7 @@ object GeneratorPy {
 
     for (outPortName <- outPortNames) {
       inputInstances = inputInstances :+
-        st"""self.${portName}_subscription_${counter} = self.create_subscription(
-            |    ${portType},
-            |    "${outPortName}",
-            |    ${handler},
-            |    1,
-            |    callback_group=self.${callback_group_name})
-          """
+        pyEndpointCreation(s"${portName}_subscription_${counter}", "create_subscription", ISZ[ST](st"${portType}", st"'${outPortName}'", st"${handler}", st"1", st"callback_group=self.${callback_group_name}"))
       counter = counter + 1
     }
 
@@ -1125,7 +1745,9 @@ object GeneratorPy {
         exampleUsage =
           st"""${exampleUsage}
               |${pyLocalName(inDataPort.identifier)} = self.get_${inDataPort.identifier}()
-              |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${pyLocalName(inDataPort.identifier)})}")
+              |self.get_logger().info(
+              |    f'Received ${inDataPort.identifier}: '
+              |    f'{self.message_to_string(${pyLocalName(inDataPort.identifier)})}')
             """
       }
     }
@@ -1135,7 +1757,7 @@ object GeneratorPy {
     if (isEventPort(portType)) {
       subscriptionHandlerHeader = st"""def handle_${handlerName}(self):
                                       |    # Handle ${handlerName} event
-                                      |    self.get_logger().info("Received ${handlerName}")
+                                      |    self.get_logger().info('Received ${handlerName}')
                                     """
     }
     else {
@@ -1200,9 +1822,10 @@ object GeneratorPy {
 
     val caller: ST =
       st"""def timeTriggeredCaller(self):
-         |    # The callback group is reentrant, so a tick can come while the previous dispatch still runs.
-         |    # It is skipped: the dispatched events must stay as they are until that dispatch returns, and
-         |    # what arrives meanwhile is held for the next tick, so nothing is lost or seen twice.
+         |    # The callback group is reentrant, so a tick can come while the previous dispatch still
+         |    # runs. It is skipped: the dispatched events must stay as they are until that dispatch
+         |    # returns, and what arrives meanwhile is held for the next tick, so nothing is lost or seen
+         |    # twice.
          |    if not self.dispatch_lock_.acquire(blocking=False):
          |        return
          |    try:
@@ -1242,12 +1865,12 @@ object GeneratorPy {
     if (isEventPort(portType)) {
       handlerCode =
         st"""def handle_${handlerName}(self):
-            |    raise NotImplementedError("Subclasses must implement this method")
+            |    raise NotImplementedError('Subclasses must implement this method')
           """
     } else {
       handlerCode =
         st"""def handle_${handlerName}(self, msg):
-            |    raise NotImplementedError("Subclasses must implement this method")
+            |    raise NotImplementedError('Subclasses must implement this method')
           """
     }
 
@@ -1274,7 +1897,7 @@ object GeneratorPy {
   // publishers it created, one per resolved topic (Generator.publisherTopicNames), which can be
   // fewer than the port's connections when several are bound to one topic.
   def genPyTopicPublishMethod(outPort: AadlPort, portType: String, derivedTopicNames: ISZ[String]): ST = {
-    val portName = genPortName(outPort)
+    val portName = pyEndpointName(outPort)
     val handlerName = outPort.identifier
     val inputPortCount: Z = Generator.publisherTopicNames(outPort, derivedTopicNames).size
 
@@ -1317,7 +1940,7 @@ object GeneratorPy {
   def genPyTimeTriggeredBaseMethod(): ST = {
     val timeTriggered: ST =
       st"""def timeTriggered(self):
-          |    raise NotImplementedError("Subclasses must implement this method")
+          |    raise NotImplementedError('Subclasses must implement this method')
         """
     return timeTriggered
   }
@@ -1336,7 +1959,7 @@ object GeneratorPy {
     var tuples: ISZ[String] = IS()
 
     for (name <- portNames) {
-      tuples = tuples :+ s"[self.infrastructureIn_${name}, self.applicationIn_${name}]"
+      tuples = tuples :+ s"[self.infrastructureIn_${name},\n self.applicationIn_${name}]"
     }
 
     val vector: ST =
@@ -1351,7 +1974,7 @@ object GeneratorPy {
     var tuples: ISZ[String] = IS()
 
     for (name <- portNames) {
-      tuples = tuples :+ s"[self.infrastructureIn_${name}, self.applicationIn_${name}]"
+      tuples = tuples :+ s"[self.infrastructureIn_${name},\n self.applicationIn_${name}]"
     }
 
      val vector: ST =
@@ -1366,7 +1989,7 @@ object GeneratorPy {
     var tuples: ISZ[String] = IS()
 
     for (name <- portNames) {
-      tuples = tuples :+ s"[self.applicationOut_${name}, self.infrastructureOut_${name}, self.sendOut_${name}]"
+      tuples = tuples :+ s"[self.applicationOut_${name},\n self.infrastructureOut_${name},\n self.sendOut_${name}]"
     }
 
     val vector: ST =
@@ -1380,21 +2003,22 @@ object GeneratorPy {
   // The strict node's synchronization state, set up first in __init__
   def genPyStrictStateFields(): ST = {
     val fields: ST =
-      st"""# Every queue below is guarded by state_lock_.  It is held for queue operations only, never
-        |# while user code runs (the handlers and timeTriggered call put_<port>/get_<port>, which take it
-        |# themselves) nor while a value is deep-copied, so no thread waits long for it.
+      st"""# Every queue below is guarded by state_lock_.  It is held for queue operations only,
+        |# never while user code runs (the handlers and timeTriggered call put_<port>/get_<port>,
+        |# which take it themselves) nor while a value is deep-copied, so no thread waits long
+        |# for it.
         |self.state_lock_ = threading.Lock()
         |# Dispatches run one at a time on a single worker thread per node (start_dispatching).
-        |# Subscription and timer callbacks only record what arrived and wake it, so no callback waits
-        |# for user code and no thread is started per arrival.
+        |# Subscription and timer callbacks only record what arrived and wake it, so no callback
+        |# waits for user code and no thread is started per arrival.
         |self.dispatch_ready_ = threading.Condition(self.state_lock_)
         |self.pending_dispatches_ = deque()
         |self.dispatch_worker_ = None
         |self.dispatch_stopping_ = False
-        |# sendOutputs publishes outside every lock; publish_lock_ guards only the closed flag and the
-        |# count of publishes in progress.  stop_dispatching closes publishing and waits, bounded, for
-        |# that count to reach zero, so no publish starts once the runner may destroy the node.  Never
-        |# taken together with state_lock_.
+        |# sendOutputs publishes outside every lock; publish_lock_ guards only the closed flag and
+        |# the count of publishes in progress. stop_dispatching closes publishing and waits,
+        |# bounded, for that count to reach zero, so no publish starts once the runner may destroy
+        |# the node. Never taken together with state_lock_.
         |self.publish_lock_ = threading.Lock()
         |self.publishes_done_ = threading.Condition(self.publish_lock_)
         |self.publishing_closed_ = False
@@ -1405,29 +2029,32 @@ object GeneratorPy {
 
   def genPyDispatchMachinery(nodeName: String): ST = {
     val machinery: ST =
-      st"""#=================================================
+      st"""# =================================================
         |#  D i s p a t c h
-        |#=================================================
+        |# =================================================
         |def start_dispatching(self):
-        |    # Starts the dispatch worker; the runner calls this before spinning.  A node is dispatched by
-        |    # one worker for its lifetime, so this does nothing once dispatching has started or stopped.
+        |    # Starts the dispatch worker; the runner calls this before spinning. A node is dispatched
+        |    # by one worker for its lifetime, so this does nothing once dispatching has started or
+        |    # stopped.
         |    with self.state_lock_:
         |        if self.dispatch_worker_ is not None or self.dispatch_stopping_:
         |            return
         |        self.dispatch_worker_ = threading.Thread(
-        |            target=self.dispatch_loop_, name="${nodeName}_dispatch", daemon=True)
+        |            target=self.dispatch_loop_,
+        |            name='${nodeName}_dispatch',
+        |            daemon=True)
         |        self.dispatch_worker_.start()
         |
         |def stop_dispatching(self):
-        |    # Lets the dispatch in progress finish and drops those still pending, then closes publishing.
-        |    # Shutdown is bounded: the dispatch and any publish in progress get 5 seconds together.  An
-        |    # entry point still running then is left on the daemon worker, and what it puts later is
-        |    # never published.  A publish still in progress may then meet a destroyed node: one inside a
-        |    # publisher holds its handle, and rclpy defers destroying a handle in use; one that has not
-        |    # reached its publisher yet gets InvalidHandle, which sendOutputs drops (nothing is sent).
-        |    # The bound covers Python code only: rclpy keeps the GIL while the middleware publishes, so
-        |    # a publish blocked there stops every thread of the process, this one included, for as long
-        |    # as the middleware lets it block.
+        |    # Lets the dispatch in progress finish and drops those still pending, then closes
+        |    # publishing. Shutdown is bounded: the dispatch and any publish in progress get 5 seconds
+        |    # together. An entry point still running then is left on the daemon worker, and what it
+        |    # puts later is never published. A publish still in progress may then meet a destroyed
+        |    # node: one inside a publisher holds its handle, and rclpy defers destroying a handle in
+        |    # use; one that has not reached its publisher yet gets InvalidHandle, which sendOutputs
+        |    # drops (nothing is sent). The bound covers Python code only: rclpy keeps the GIL while the
+        |    # middleware publishes, so a publish blocked there stops every thread of the process, this
+        |    # one included, for as long as the middleware lets it block.
         |    deadline = time.monotonic() + 5.0
         |    with self.state_lock_:
         |        worker = self.dispatch_worker_
@@ -1437,15 +2064,17 @@ object GeneratorPy {
         |    if worker is not None and worker is not threading.current_thread():
         |        worker.join(timeout=max(0.0, deadline - time.monotonic()))
         |        if worker.is_alive():
-        |            self.get_logger().warning("An entry point was still running when dispatching stopped")
+        |            self.get_logger().warning(
+        |                'An entry point was still running when dispatching stopped')
         |    with self.publish_lock_:
         |        self.publishing_closed_ = True
         |        if not self.publishes_done_.wait_for(lambda: self.publishes_in_progress_ == 0,
         |                                             timeout=max(0.0, deadline - time.monotonic())):
-        |            self.get_logger().warning("A publish was still in progress when dispatching stopped")
+        |            self.get_logger().warning(
+        |                'A publish was still in progress when dispatching stopped')
         |
         |def request_dispatch_(self, entry):
-        |    # Called with state_lock_ held.  An entry already pending is not queued again: that dispatch
+        |    # Called with state_lock_ held. An entry already pending is not queued again: that dispatch
         |    # has not started, so it will see the newest input anyway (the queues hold one value).
         |    if not self.dispatch_stopping_ and entry not in self.pending_dispatches_:
         |        self.pending_dispatches_.append(entry)
@@ -1462,10 +2091,11 @@ object GeneratorPy {
         |        try:
         |            entry()
         |        except Exception:
-        |            # A failing entry point is reported and the node goes on to the next dispatch.  What it
-        |            # put before failing is not sent.
+        |            # A failing entry point is reported and the node goes on to the next dispatch. What
+        |            # it put before failing is not sent.
         |            self.discard_outputs_()
-        |            self.get_logger().error(f"An entry point raised an exception:\n{traceback.format_exc()}")
+        |            self.get_logger().error(
+        |                f'An entry point raised an exception:\n{traceback.format_exc()}')
         |
         |def discard_outputs_(self):
         |    with self.state_lock_:
@@ -1478,7 +2108,7 @@ object GeneratorPy {
   def genPyTimeTriggeredCaller(): ST = {
     val timeTriggered: ST =
       st"""def request_time_triggered_(self):
-        |    # The timer callback.  A tick while the previous one is still pending is merged into it: the
+        |    # The timer callback. A tick while the previous one is still pending is merged into it: the
         |    # dispatch has not started, so it will see the newest inputs anyway.
         |    with self.state_lock_:
         |        self.request_dispatch_(self.timeTriggeredCaller)
@@ -1487,8 +2117,8 @@ object GeneratorPy {
         |    with self.state_lock_:
         |        taken = self.receiveInputs()
         |    self.freezeInputs(taken)
-        |    # Deliberately outside state_lock_: timeTriggered is user code and calls put_<port>/get_<port>,
-        |    # which take that lock themselves.
+        |    # Deliberately outside state_lock_: timeTriggered is user code and calls
+        |    # put_<port>/get_<port>, which take that lock themselves.
         |    try:
         |        self.timeTriggered()
         |    finally:
@@ -1505,9 +2135,9 @@ object GeneratorPy {
   def genPyReceiveInputsSporadic(): ST = {
     val method: ST =
       st"""def receiveInputs(self, infrastructureQueue, applicationQueue):
-        |    # Called with state_lock_ held.  The dispatching input moves to the application side.
-        |    # Returns what freezeInputs copies there once the lock is released: each data input's newest
-        |    # value, which stays for later dispatches.
+        |    # Called with state_lock_ held. The dispatching input moves to the application side.
+        |    # Returns what freezeInputs copies there once the lock is released: each data input's
+        |    # newest value, which stays for later dispatches.
         |    if len(infrastructureQueue) != 0:
         |        self.enqueue(applicationQueue, infrastructureQueue.popleft())
         |    return [(port[1], port[0][0]) for port in self.inDataPortTupleVector if len(port[0]) != 0]
@@ -1539,10 +2169,11 @@ object GeneratorPy {
   def genPyFreezeInputs(): ST = {
     val method: ST =
       st"""def freezeInputs(self, taken):
-        |    # Called on the dispatch worker without state_lock_ held: deep copies take unbounded time, so
-        |    # they are made outside the lock, which then guards queue operations only, and nothing that
-        |    # takes it (an acceptor, the timer, stop_dispatching) waits for a copy.  A stored value is
-        |    # only ever replaced, never changed in place, so copying what receiveInputs took is safe.
+        |    # Called on the dispatch worker without state_lock_ held: deep copies take unbounded time,
+        |    # so they are made outside the lock, which then guards queue operations only, and nothing
+        |    # that takes it (an acceptor, the timer, stop_dispatching) waits for a copy. A stored value
+        |    # is only ever replaced, never changed in place, so copying what receiveInputs took is
+        |    # safe.
         |    frozen = [(queue, copy.deepcopy(value)) for (queue, value) in taken]
         |    with self.state_lock_:
         |        for (queue, value) in frozen:
@@ -1564,11 +2195,11 @@ object GeneratorPy {
   def genPySendOutputs(): ST = {
     val method: ST =
       st"""def sendOutputs(self):
-          |    # The queue work happens under state_lock_; the publishing does not.  accept_<port> runs from
-          |    # a subscription callback, so the middleware already holds locks of its own when it takes
-          |    # state_lock_; publishing while holding state_lock_ would establish the reverse order.
-          |    # Collect first, release, then publish.  Publishing can block, so no lock is held across a
-          |    # publish either: each one is only counted (stop_dispatching).
+          |    # The queue work happens under state_lock_; the publishing does not. accept_<port> runs
+          |    # from a subscription callback, so the middleware already holds locks of its own when it
+          |    # takes state_lock_; publishing while holding state_lock_ would establish the reverse
+          |    # order. Collect first, release, then publish. Publishing can block, so no lock is held
+          |    # across a publish either: each one is only counted (stop_dispatching).
           |    pending = []
           |    with self.state_lock_:
           |        for port in self.outPortTupleVector:
@@ -1585,9 +2216,10 @@ object GeneratorPy {
           |        try:
           |            send(msg)
           |        except InvalidHandle:
-          |            # A publisher was destroyed under this publish: stop_dispatching stopped waiting for
-          |            # it and the runner destroyed the node.  What it would have sent is dropped, as is
-          |            # everything put after dispatching stopped.  Before that, the error is a real one.
+          |            # A publisher was destroyed under this publish: stop_dispatching stopped waiting
+          |            # for it and the runner destroyed the node. What it would have sent is dropped, as
+          |            # is everything put after dispatching stopped. Before that, the error is a real
+          |            # one.
           |            with self.publish_lock_:
           |                closed = self.publishing_closed_
           |            if not closed:
@@ -1780,48 +2412,23 @@ object GeneratorPy {
       }
     }
 
-    val typeIncludes: ISZ[String] = genPortTypeImports(ports, interfacesPackageName, datatypeMap, reporter)
-    var stdIncludes: ST =
-      st"""from collections import deque"""
-
-    if (!isSporadic(component)) {
-      stdIncludes =
-        st"""${stdIncludes}
-            |from rclpy.clock import Clock, ClockType"""
-    }
-
-    if (strictAADLMode) {
-      stdIncludes =
-        st"""${stdIncludes}
-            |from typing import Union
-            |import copy
-            |import threading
-            |import time
-            |import traceback
-            |from rclpy.exceptions import InvalidHandle"""
-    } else if (laxEventInputs.nonEmpty) {
-      stdIncludes =
-        st"""${stdIncludes}
-            |import threading"""
-    }
+    // what the base may import; pyImportBlock keeps those its code uses
+    val imports: ISZ[PyImport] = ISZ(
+      pyImport("rclpy"), pyFromImport("rclpy.node", "Node"), pyFromImport("collections", "deque"),
+      pyFromImport("rclpy.clock", "Clock"), pyFromImport("rclpy.clock", "ClockType"),
+      pyFromImport("typing", "Union"), pyImport("copy"), pyImport("threading"), pyImport("time"),
+      pyImport("traceback"), pyFromImport("rclpy.exceptions", "InvalidHandle"),
+      pyFromImport("rclpy.callback_groups", callback_group_type)) ++
+      genPortTypeImports(ports, interfacesPackageName, datatypeMap, reporter)
 
     // The base never imports its user module: the handlers it dispatches to are methods the user
     // subclass overrides, reached through self, and importing the subclass's module from the base
     // would make the two modules import each other.
 
     var fileBody =
-      st"""#!/usr/bin/env python3
-        |import rclpy
-        |from rclpy.node import Node
-        |${(stdIncludes, "\n")}
-        |from rclpy.callback_groups import ${callback_group_type}
-        |${(typeIncludes, "\n")}
-        |
-        |${CommentTemplate.doNotEditComment_hash}
-        |
-        |class ${nodeName}(Node):
+      st"""class ${nodeName}(Node):
         |    def __init__(self):
-        |        super().__init__(${genPyNodeCtorArgs(component)})
+        |        ${genPySuperInit(component)}
         |
         |        ${genPyCallbackGroupVar()}
       """
@@ -1912,9 +2519,9 @@ object GeneratorPy {
         eventPortHandlers.size > 0) {
       fileBody =
         st"""${fileBody}
-            |    #=================================================
+            |    # =================================================
             |    #  C o m m u n i c a t i o n
-            |    #=================================================
+            |    # =================================================
           """
 
       if (strictSubscriptionMessageAcceptorMethods.size > 0) {
@@ -1952,9 +2559,9 @@ object GeneratorPy {
     if (subscriptionHandlerMethods.size > 0) {
       fileBody =
         st"""${fileBody}
-           |    #=================================================
+           |    # =================================================
            |    #  C o m p u t e    E n t r y    P o i n t
-           |    #=================================================
+           |    # =================================================
            |    ${(subscriptionHandlerMethods, "\n")}
          """
     }
@@ -1984,9 +2591,18 @@ object GeneratorPy {
             |    ${genPyTimeTriggeredCallerLax(laxEventInputs)}"""
     }
 
+    val file: ST =
+      st"""#!/usr/bin/env python3
+          |${pyImportBlock(imports, fileBody.render)}
+          |
+          |${CommentTemplate.doNotEditComment_hash}
+          |
+          |
+          |${fileBody}"""
+
     val filePath: ISZ[String] = IS("src", packageName, packageName, "base_code", fileName)
 
-    return (filePath, fileBody, T, IS())
+    return (filePath, pyFinish(file), T, IS())
   }
 
   def genPySubscriptionHandlerSporadicStrict(inPort: AadlPort, portType: String): ST = {
@@ -1997,7 +2613,7 @@ object GeneratorPy {
       subscriptionHandlerHeader =
         st"""def handle_${handlerName}(self):
             |    # Handle ${handlerName} event
-            |    self.get_logger().info("Received ${handlerName}")
+            |    self.get_logger().info('Received ${handlerName}')
           """
     }
     else {
@@ -2018,7 +2634,7 @@ object GeneratorPy {
       subscriptionHandlerHeader =
         st"""def handle_${handlerName}(self):
             |    # Handle ${handlerName} event
-            |    self.get_logger().info("Received ${handlerName}")
+            |    self.get_logger().info('Received ${handlerName}')
           """
     }
     else {
@@ -2043,7 +2659,9 @@ object GeneratorPy {
         exampleUsage =
           st"""${exampleUsage}
               |${pyLocalName(inDataPort.identifier)} = self.get_${inDataPort.identifier}()
-              |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${pyLocalName(inDataPort.identifier)})}")
+              |self.get_logger().info(
+              |    f'Received ${inDataPort.identifier}: '
+              |    f'{self.message_to_string(${pyLocalName(inDataPort.identifier)})}')
             """
       }
     }
@@ -2052,7 +2670,7 @@ object GeneratorPy {
     if (isEventPort(portType)) {
       subscriptionHandlerHeader = st"""def handle_${handlerName}(self):
                                       |    # Handle ${handlerName} event
-                                      |    self.get_logger().info("Received ${handlerName}")
+                                      |    self.get_logger().info('Received ${handlerName}')
                                     """
     }
     else {
@@ -2106,14 +2724,18 @@ object GeneratorPy {
           exampleUsage =
             st"""${exampleUsage}
                 |${pyLocalName(inDataPort.identifier)} = self.get_${inDataPort.identifier}()
-                |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${pyLocalName(inDataPort.identifier)})}")
+                |self.get_logger().info(
+                |    f'Received ${inDataPort.identifier}: '
+                |    f'{self.message_to_string(${pyLocalName(inDataPort.identifier)})}')
               """
         }
         else {
           exampleUsage =
             st"""${exampleUsage}
                 |${pyLocalName(inDataPort.identifier)} = self.get_${inDataPort.identifier}()
-                |self.get_logger().info(f"Received ${inDataPort.identifier}: {self.message_to_string(${pyLocalName(inDataPort.identifier)})}")
+                |self.get_logger().info(
+                |    f'Received ${inDataPort.identifier}: '
+                |    f'{self.message_to_string(${pyLocalName(inDataPort.identifier)})}')
               """
         }
       }
@@ -2136,14 +2758,15 @@ object GeneratorPy {
         for (pe <- inEventPorts) yield
           if (pe._2)
             st"""if self.get_${pe._1.identifier}() is not None:
-                |    self.get_logger().info("Received ${pe._1.identifier}")"""
+                |    self.get_logger().info('Received ${pe._1.identifier}')"""
           else
             st"""${pyLocalName(pe._1.identifier)} = self.get_${pe._1.identifier}()
                 |if ${pyLocalName(pe._1.identifier)} is not None:
                 |    ${genPyReceivedLog(pe._1, pyLocalName(pe._1.identifier))}"""
       timeTriggered =
         st"""${timeTriggered}
-            |    # Example receiving events: get_<port> returns what arrived since the last dispatch, or None
+            |    # Example receiving events: get_<port> returns what arrived since the last dispatch, or
+            |    # None
             |    ${(eventExamples, "\n")}
           """
     }
@@ -2243,67 +2866,67 @@ object GeneratorPy {
 
     val inDataPortInitializers: ISZ[ST] = genPyUserDataPortInitializers(inDataPorts, interfacesPackageName, datatypeMap, reporter)
 
-    val typeIncludes: ISZ[String] = genPortTypeImports(ports, interfacesPackageName, datatypeMap, reporter)
+    // what the user stub may import; pyImportBlock keeps those its code uses
+    val imports: ISZ[PyImport] = ISZ(
+      pyImport("rclpy"), pyFromImport("rclpy.node", "Node"),
+      pyFromImport("rosidl_runtime_py.convert", "message_to_yaml"),
+      pyFromImport(s"${packageName}.base_code.${nodeName}_base_src", s"${nodeName}_base")) ++
+      genPortTypeImports(ports, interfacesPackageName, datatypeMap, reporter) ++
+      (if (hasConverterFiles) ISZ(pyFromImport(s"${packageName}.base_code.enum_converter", "enumToString"))
+       else ISZ[PyImport]())
 
-    var includeFiles: ST =
-      st"""#!/usr/bin/env python3
-          |import rclpy
-          |from rclpy.node import Node
-          |from rosidl_runtime_py.convert import message_to_yaml
-          |from ${packageName}.base_code.${nodeName}_base_src import ${nodeName}_base"""
+    val initializeBody: ST =
+      if (inDataPortInitializers.size != 0)
+        st"""# Initialize the node's incoming data port values here
+            |${(inDataPortInitializers, "\n")}"""
+      else st"# Initialize the node's incoming data port values here"
 
-    if (typeIncludes.size != 0) {
-      includeFiles =
-        st"""${includeFiles}
-            |${(typeIncludes, "\n")}"""
-    }
-
-    if (hasConverterFiles) {
-      includeFiles =
-        st"""${includeFiles}
-          |from ${packageName}.base_code.enum_converter import *"""
-    }
-
-    var fileBody =
-      st"""${includeFiles}
+    // the class line, its base on a line of its own (indented 4, `):` closing on the next line)
+    // when a long node name makes it too long
+    val classLine: ST =
+      if (s"class ${nodeName}(${nodeName}_base):".size <= pyMaxLineLength) st"class ${nodeName}(${nodeName}_base):"
+      else
+        st"""class ${nodeName}(
+            |    ${nodeName}_base
+            |):"""
+    val classBody =
+      st"""${classLine}
           |
-          |${CommentTemplate.safeToEditComment_hash}
-          |
-          |class ${nodeName}(${nodeName}_base):
           |    def __init__(self):
           |        super().__init__()
           |        # invoke initialize entry point
           |        self.initialize()
           |
-          |        self.get_logger().info("${nodeName} infrastructure set up")
+          |        self.get_logger().info(f'{self.get_name()} infrastructure set up')
           |
-          |#=================================================
-          |#  I n i t i a l i z e    E n t r y    P o i n t
-          |#=================================================
+          |    # =================================================
+          |    #  I n i t i a l i z e    E n t r y    P o i n t
+          |    # =================================================
+          |
           |    def initialize(self):
-          |        self.get_logger().info("Initialize Entry Point invoked")
+          |        self.get_logger().info('Initialize Entry Point invoked')
           |
           |        # Initialize the node
           |
-          |        # Initialize the node's incoming data port values here
-        """
+          |        ${initializeBody}
+          |
+          |    # =================================================
+          |    #  C o m p u t e    E n t r y    P o i n t
+          |    # =================================================
+          |
+          |    ${genPyMessageToString()}
+          |
+          |    ${(subscriptionHandlers, "\n\n")}"""
 
-    if (inDataPortInitializers.size != 0) {
-      fileBody =
-        st"""${fileBody}
-          |        # Initialize the node's incoming data port values here
-          |        ${(inDataPortInitializers, "\n")}"""
-    }
-
-    fileBody =
-      st"""${fileBody}
-         |
-         |#=================================================
-         |#  C o m p u t e    E n t r y    P o i n t
-         |#=================================================
-         |    ${genPyMessageToString()}
-         |    ${(subscriptionHandlers, "\n")}
-       """
+    val fileBody: ST =
+      pyFinish(
+        st"""#!/usr/bin/env python3
+            |${pyImportBlock(imports, classBody.render)}
+            |
+            |${CommentTemplate.safeToEditComment_hash}
+            |
+            |
+            |${classBody}""")
 
     val filePath: ISZ[String] = IS("src", packageName, packageName, "user_code", fileName)
 
@@ -2329,16 +2952,8 @@ object GeneratorPy {
       ISZ(st"executor.shutdown()") ++ (if (strictAADLMode) ISZ(st"node.stop_dispatching()") else ISZ[ST]()) ++
         ISZ(st"node.destroy_node()", st"rclpy.try_shutdown()")
 
-    val fileBody =
-      st"""#!/usr/bin/env python3
-          |import rclpy
-          |from rclpy.node import Node
-          |from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
-          |from ${packageName}.user_code.${nodeName}_src import ${nodeName}
-          |
-          |${CommentTemplate.doNotEditComment_hash}
-          |
-          |def main(args=None):
+    val code =
+      st"""def main(args=None):
           |    ${(setUp, "\n")}
           |    try:
           |        executor.spin()
@@ -2347,9 +2962,23 @@ object GeneratorPy {
           |    finally:
           |        ${(tearDown, "\n")}
           |
-          |if __name__ == "__main__":
-          |    main()
-        """
+          |
+          |if __name__ == '__main__':
+          |    main()"""
+    val imports: ISZ[PyImport] = ISZ(
+      pyImport("rclpy"),
+      pyFromImport("rclpy.executors", "ExternalShutdownException"), pyFromImport("rclpy.executors", "MultiThreadedExecutor"),
+      pyFromImport(s"${packageName}.user_code.${nodeName}_src", nodeName))
+
+    val fileBody: ST =
+      pyFinish(
+        st"""#!/usr/bin/env python3
+            |${pyImportBlock(imports, code.render)}
+            |
+            |${CommentTemplate.doNotEditComment_hash}
+            |
+            |
+            |${code}""")
 
     val filePath: ISZ[String] = IS("src", packageName, packageName, "base_code", fileName)
 
@@ -2395,34 +3024,35 @@ object GeneratorPy {
       val cases: ISZ[ST] =
         for (value <- enumValues) yield
           st"""case ${pyName}.${StringOps(field).toUpper}_${StringOps(value).toUpper}:
-              |    return "${enumName} ${value}""""
+              |    return '${enumName} ${value}'"""
 
       branches = branches :+
         st"""if isinstance(value, ${pyName}):
             |    match value.${field}:
             |        ${(cases, "\n")}
             |        case _:
-            |            return "Unknown value for ${enumName}""""
+            |            return 'Unknown value for ${enumName}'"""
     }
 
     return (
       st"""def enumToString(value):
           |    ${(branches, "\n")}
-          |    raise TypeError(f"enumToString: {type(value).__name__} is not an enum message")""")
+          |    raise TypeError(f'enumToString: {type(value).__name__} is not an enum message')""")
   }
 
   def genPyEnumConverterFile(packageName: String, enumTypes: ISZ[(String, AadlType, PyMsgType)]): (ISZ[String], ST, B, ISZ[Marker]) = {
-    val includes: ISZ[String] = for (enum <- enumTypes) yield enum._3.importDecl
+    val imports: ISZ[PyImport] = for (enum <- enumTypes) yield enum._3.importDecl
+    val code: ST = genPyEnumConverter(enumTypes)
 
-    val fileBody =
-      st"""#!/usr/bin/env python3
-          |${(includes, "\n")}
-          |
-          |${CommentTemplate.doNotEditComment_hash}
-          |
-          |
-          |${genPyEnumConverter(enumTypes)}
-          |"""
+    val fileBody: ST =
+      pyFinish(
+        st"""#!/usr/bin/env python3
+            |${pyImportBlock(imports, code.render)}
+            |
+            |${CommentTemplate.doNotEditComment_hash}
+            |
+            |
+            |${code}""")
 
     val filePath: ISZ[String] = IS("src", packageName, packageName, "base_code", "enum_converter.py")
 

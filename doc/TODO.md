@@ -79,6 +79,22 @@ lax C++ nodes kept them in order; strict nodes of both keep it. If lax users are
 per-port order, a mutually exclusive callback group per subscription would give it in Python
 (and make the C++ guarantee explicit) without serializing different ports.
 
+**Follow-up from milestone 6: topic names past ROS 2's limit.** A derived topic name joins the
+process, component and port names, and ROS 2 rejects a topic longer than 247 characters (`255U -
+8U`) when the node creates its endpoint: with 85-character names the milestone 6 stress models'
+nodes, Python or C++, fail at start-up with `InvalidTopicNameException` (rclpy) or its rclcpp
+counterpart. Codegen checks message and field names against rosidl's rules (milestone 2) but not
+topic lengths; it should report a model whose derived topic names exceed the limit, for every
+node language.
+
+**Follow-up from milestone 6: compound-header tails in the Python line breaker.**
+`GeneratorPy.pyBreakLine` splits a long `def`/`class`/`for`/`with` header after its first bracket
+and keeps the rest of the header (`):`, `) -> T:`, `) as f:`, the iterable of a `for`) on one line,
+which it does not split further. No generated template produces a long tail today, but a future one
+could: `for (a, b) in values(<long name>):` or `def f(self) -> list[<long name>]:` would leave a line
+over 99 columns that flake8 reports (E501). Split the tail in turn, or wrap such headers at their
+last bracket instead.
+
 **Follow-up from milestone 4: lax Python nodes on Fast DDS.** On Jazzy's default middleware,
 Fast DDS (`rmw_fastrtps` 8.4.5), rclpy's `MultiThreadedExecutor` busy-loops while a subscription
 has an untaken sample: a subscription's QoS-event waitables share the DataReader's status

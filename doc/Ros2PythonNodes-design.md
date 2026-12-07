@@ -376,8 +376,25 @@ Executable correctness comes before any expected tree is accepted:
   both node languages on fan-in/fan-out (lax and strict), isolette (per-process launch files) and
   the mixed micro-ROS temperature control. It replaces the C++ marker test, which had been ignored
   and whose expected tree had gone stale.
-- **Build.** `Ros2TestUtil`'s container build is conditional and is disabled in CI without a
-  local ROS installation. Decide whether the Python build runs in CI, and where.
+- **Build, lint and CI** (milestone 6). The generated Python passes the packages' own flake8 test
+  (ament_flake8: Google import order, single quotes, 99 columns): GeneratorPy renders each file's
+  imports from what its code uses (`pyImportBlock`), and finishes each file (`pyFinish`: blank
+  lines, trailing whitespace, comment wrapping, and line breaking). A code line over 99 columns
+  is split as a formatter would (`pyBreakLine`): an assignment or `return` in parentheses, an
+  `if`/`elif`/`while`/`match` condition at its top-level operators, otherwise one argument per
+  line, continuations indented 4 and a compound statement's header closing on a line of its own.
+  `# noqa: E501` marks only a line nothing could split -- one dotted name or string literal (a
+  long model or port name), after moving its closing brackets off when that lets it fit; in the
+  test models, isolette's import paths and two of its topic names. Long-name stress models (names
+  of 20 to 85 characters) checked this: flake8-clean, and their ASTs equal to the short-name
+  ones. Python subscription and publisher attributes are named by port alone
+  (`self.<port>_subscription_`). `Ros2TestUtil`'s checks run `colcon test` on the Python package
+  besides the validator, dispatch, timing and topic parity tests. CI: `CI_linux` (Jazzy) runs
+  `Ros2Tests` in a matrix row of its own with Cyclone DDS, turtlesim and the ament linters
+  installed; `CI-microROS` (Humble) builds and checks only the C++ and micro-ROS cases of
+  `MicroRosTests` -- `Ros2TestUtil` skips a Python case's build and checks on a local ROS 2 other
+  than Jazzy, saying so -- whose Python cases are covered by the Docker path and, for the Jazzy
+  ones in `Ros2Tests`, by `CI_linux`.
 
 ## Credit
 
