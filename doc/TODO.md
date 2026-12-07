@@ -12,9 +12,11 @@ once it is done; the changelog records it. Add each new entry to the contents be
 - [System tests: warn about incomplete setup, and offer isolated runs](SystemTestIsolation-design.md)
   (proposed 2026-10-30; moved to its own design document 2026-11-20, milestone 1 ready)
 - [ROS 2 Python nodes: incorporating Cat's pull requests](Ros2PythonNodes-design.md)
-  (design accepted 2026-12-01; milestones 1-5 committed, milestone 6 next)
+  (design accepted 2026-12-01; milestones 1-7 done 2026-12-07; follow-ups below)
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
-  (proposed 2026-11-10; blocked on verus-lang/verus#3583)
+  (proposed 2026-11-10; verus-lang/verus#3583 fixed upstream, waits on the Verus bump below)
+- [Microkit dependency updates held back by upstream](#microkit-dependency-updates-held-back-by-upstream)
+  (2026-12-07)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
   - [Notices on successful runs that look like problems](#notices-on-successful-runs-that-look-like-problems)
   - [System tests: injecting a data port for one consumer of a fan-out](#system-tests-injecting-a-data-port-for-one-consumer-of-a-fan-out)
@@ -61,7 +63,7 @@ Its milestone 1, exact test matching and `run-tests.cmd --isolate`, is ready to 
 Designed in [Ros2PythonNodes-design.md](Ros2PythonNodes-design.md) (accepted 2026-12-01): port
 the Python node generator from sireum/hamr-codegen#5 and sireum/hamr-codegen-test#2 onto master,
 fixing its runtime and generation defects, so `--ros2-nodes-language Python` works. Milestones 1
-to 5 are committed (branch `ros2-python`); milestone 6, build, lint and run, is next.
+to 7 are done and on master (2026-12-07); the follow-ups below remain.
 
 **Follow-up from milestone 3: event absence in C++ periodic nodes.** A Python periodic node consumes
 an event or event-data input in the dispatch that sees it, so `get_<port>` returns `None` when
@@ -112,9 +114,130 @@ Until the backport is released, the generated Makefile of a workspace with lax P
 Makefile default, the readme's Middleware section, the note in the design doc and the notes in the
 HAMR website's ROS 2 chapters (component development and build and run).
 
+## Microkit dependency updates held back by upstream
+
+**Status (2026-12-07).** `bin/scripts/checkVersions.sc no-update` reports these pins in
+`jvm/src/main/resources/microkit_versions.properties` as behind upstream. The first two groups
+are held back on purpose, the last is not; this entry says why, what each holds back, and what to
+watch for. Update it, or delete it, when one moves.
+
+### Verus, its crates, the Rust channel and Vest
+
+| Pin | Pinned | Latest |
+|---|---|---|
+| `verus-release` | `0.2026.10.26.d17fbd0` | `0.2026.12.06.d8ac11a` |
+| `rust-channel` | 1.99.1 | (follows Verus) |
+| `vest_lib`, `vest` | 0.2.3 | 0.2.4 (2026-11-25) |
+
+**Why blocked.** Verus is pinned to the release Vest builds against, since a crate that depends on
+`vest_lib` must share its `vstd` and toolchain. Vest 0.2.4 pins Verus `0.2026.11.22.1ce6a59`, which
+includes verus-lang/verus#3574: it rejects any local lang item, so every generated component,
+monitor and test-controller crate's `#[panic_handler]` fails `make verus` ("Verus does not support
+defining lang items (found `panic_impl`)"). The bump was tried and reverted on 2026-12-01. Gating
+the handler on `cfg(not(verus_keep_ghost_body))` does not work: the staticlib then has no panic
+handler. verus-lang/verus#3622 allows the handler again; it is in Verus `0.2026.11.29.f823b28` and
+later, but no Vest release builds on one of those yet (Vest `main` still pins `1ce6a59`).
+
+**What it holds back.**
+
+- [Tagging generated Verus contract clauses with their GUMBO ids
+  (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note). Notes on
+  `ensures` clauses need verus-lang/verus#3590, the fix for our #3583, which is in Verus
+  `f823b28` and later. Without it codegen can tag only `requires` clauses, which leaves most GUMBO
+  guarantees untraced.
+- Quiet builds. The pinned `verus_builtin_macros` (`0.0.0-2026-10-25-0158`) was published the day
+  before Verus `d17fbd0` renamed `verifier::verify`, so every `cargo-verus build` of a crate with
+  `#[verus_verify]` prints "`#[verifier(verifier::verify)]` is deprecated" warnings. They are harmless,
+  but they show in CI logs and read as a problem. `vstd` pins the macros exactly, so they cannot be
+  bumped alone.
+- Vest 0.2.4 for the verified parsers built on `vest_lib`, such as INSPECTA's Open Platform
+  MAVLink parser.
+
+**Unblocked when** Vest releases on Verus `f823b28` or later (check its `verus.json` at the
+`vest_lib-v<version>` tag), and `make verus` passes on the generated crates with it. Bump with
+it, in `microkit_versions.properties`: `verus-release`, `rust-channel`, `vstd`, `verus_builtin`,
+`verus_builtin_macros`, `vest_lib`, `vest`, and `z3` if it changes; and in INSPECTA-models'
+`provers-env/bin/versions.sh`: `VERUS_VER`, `RUST_TOOLCHAIN_VER`, and `Z3_VER` if Z3 changes
+(checkVersions checks both sides).
+
+### Microkit SDK 2.4.0, LionsOS (sDDF, libvmm), sdfgen and rust-sel4 6.0.0
+
+| Pin | Pinned | Latest |
+|---|---|---|
+| `microkit-sdk` | 2.3.1 | 2.4.0 (2026-10-30) |
+| `lionsos` (sDDF, libvmm) | `7554a0f` | `3a36765` (still Microkit 2.3.1) |
+| `sdfgen` | 0.35.0 | 0.35.1; sDDF has since replaced it (below) |
+| `sel4`, `sel4-logging` | v5.0.0 | 6.0.0 (2026-10-30) |
+
+**Why blocked.** Two reasons, one a choice and one technical.
+
+- *Policy.* provers-env installs LionsOS as one bundle (`LIONSOS_VER`), and generated VM and ARINC
+  builds take `SDDF` and `LIBVMM` from it by default. We move Microkit, sDDF and libvmm only to a
+  LionsOS commit that builds them together on Microkit 2.4.0, and LionsOS `main` still builds
+  with Microkit 2.3.1 (`flake.nix`, `.github/workflows/examples.yaml`). The generated Makefiles do
+  accept separate `SDDF` and `LIBVMM` checkouts, so this is a packaging choice, not a hard limit:
+  libvmm's own 2.4.0 update (au-ts/libvmm#426, `2ad84e9`) runs Microkit 2.4.0 with the older sDDF.
+  seL4 17.0.0, which Microkit 2.4.0 ships, has breaking changes for virtual machines, so VMs need
+  that libvmm update; LionsOS `main`'s `dep/libvmm` (`f91042d`, as at our pin) predates it.
+- *sDDF's move to Acacia.* After our pin, sDDF replaced sdfgen with Acacia, its new configuration
+  tool, and changed its configuration layouts: at its 2.4.0 update (au-ts/sddf#829, `0e15664`) the
+  timer config's `magic` field is 6 bytes rather than 5, which moves `driver_id`. HAMR generates
+  the system description with sdfgen (`SystemDescriptionProvider_MCS`, sdfgen 0.35.0's
+  `Sddf.Timer`), so an sDDF from `0e15664` on needs HAMR's configuration generation migrated to
+  Acacia, or shown to still produce the layouts that sDDF reads. libvmm's 2.4.0 commit keeps the
+  older sDDF for the same reason, "to avoid pulling in the new Acacia changes". LionsOS `main`'s
+  `dep/sddf` (`e3fc6dc`) also predates `0e15664`.
+
+rust-sel4 releases follow Microkit: 6.0.0 (released with Microkit 2.4.0) carries "Bump microkit to
+main" and "Bump seL4 to 17.0.0", as 5.0.0 went with Microkit 2.3.0, so it belongs to the same bump.
+
+**What it holds back.** Microkit 2.4.0 is a security and bug-fix release on seL4 17.0.0, so
+generated systems go without, until the bump:
+
+- Reply capabilities without grant permission: a server can no longer send capabilities over a
+  reply.
+- Protection domains no longer given their parent's fault endpoint. On 2.3.1 a PD can send its
+  parent fake faults with arbitrary messages, and on 2.3.0 and earlier it could consume fault IPCs
+  meant for its parent.
+- Working x86-64 VMs with more than one VM per system, and in the SMP `x86_64_generic_vtx`
+  configuration (seL4/seL4#1732).
+
+Neither sDDF notice in [Notices on successful runs that look like
+problems](#notices-on-successful-runs-that-look-like-problems) is held back by this pin: sDDF
+`main` still has no `drivers/gpio`, and still has the unused `generic_timer_disable`.
+
+**Unblocked when** LionsOS `main` builds with Microkit 2.4.0, with its `dep/libvmm` at or after
+`2ad84e9` and its `dep/sddf` at or after `0e15664`, and HAMR's configuration generation works with
+that sDDF (the Acacia migration above). Each comparison below answers `ahead` or `identical` when
+the pointer includes the change:
+
+```bash
+sddf=$(gh api repos/au-ts/lionsos/contents/dep/sddf --jq .sha)
+gh api "repos/au-ts/sddf/compare/0e15664...$sddf" --jq .status
+libvmm=$(gh api repos/au-ts/lionsos/contents/dep/libvmm --jq .sha)
+gh api "repos/au-ts/libvmm/compare/2ad84e9...$libvmm" --jq .status
+```
+
+Then move together, in `microkit_versions.properties`: `microkit-sdk`, `lionsos`, `sel4`,
+`sel4-logging`, and `sdfgen` or what replaces it; and in provers-env's `versions.sh`:
+`MICROKIT_SDK_VER`, `LIONSOS_VER` and `SDFGEN_VER` (or its replacement). Check the VM examples'
+libvmm API and the domain-scheduling `<domains>` element against 2.4.0.
+
+### Not blocked
+
+- `log` 0.4.34 to 0.4.35 and `env_logger` 0.11.11 to 0.11.12 are patch releases with nothing
+  holding them back. Bumping them changes every generated `Cargo.toml` and its expected output, so
+  they are best taken with one of the bumps above rather than on their own.
+- LionsOS's own commits since our pin (`7554a0f` to `3a36765`: build fixes, a firewall-example
+  queue fix, `lionsos.mk`, musl headers as `-isystem`) are still on Microkit 2.3.1 and the older
+  sDDF, so moving the pin there is not blocked; nothing in them is needed by generated systems so
+  far.
+
 ## Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)
 
-**Status:** proposed (2026-11-10); blocked on a Verus fix (2026-11-20).
+**Status:** proposed (2026-11-10); blocked on a Verus fix (2026-11-20). Fixed upstream by
+verus-lang/verus#3590 (2026-11-22, in Verus `f823b28` and later); now waits on the Verus bump in
+[Microkit dependency updates held back by upstream](#microkit-dependency-updates-held-back-by-upstream).
 
 **Blocker.** In the pinned Verus, and on Verus `main` as of 2026-11-20, a `proof_note` (or
 `custom_err`) on an `ensures` clause hides that clause from callers. The function is still

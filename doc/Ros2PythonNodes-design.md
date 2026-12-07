@@ -5,7 +5,8 @@ reviews and transcripts kept outside the repository). The five design decisions 
 settled; a few runtime choices are deliberately left to the milestones that need them (listed at
 the end of "Semantics to define"). Records what the open pull requests contain, how master has
 moved since they were written, the defects found in the generated Python, and the way to bring
-the work in. Milestones 1 to 5 are implemented (branch `ros2-python`); milestone 6 is next.
+the work in. Milestones 1 to 7 are implemented and on master (2026-12-07); follow-ups are in
+doc/TODO.md.
 
 ## Goal
 
