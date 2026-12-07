@@ -1,7 +1,31 @@
-*Last Updated 2026-10-08*
+*Last Updated 2026-12-07*
 
 <!-- begin pre-release -->
 # Pre-Release
+
+**ROS2**
+
+  * Python nodes: ``--ros2-nodes-language Python`` now generates an ``ament_python`` package of rclpy nodes instead of reporting an error (``doc/Ros2PythonNodes-design.md``).  It is built on the generator from [#5](https://github.com/sireum/hamr-codegen/pull/5) by Cat ([CatLiSantos](https://github.com/CatLiSantos)), ported onto the current ROS 2 generator: message types come from the shared datatype map, with platform-provided types imported from their native packages; ports, topics, namespaces and the ``rosout`` rules are those of the C++ nodes; and micro-ROS and platform-provided threads are kept, so a Python model can mix all three.  The node package is ``<model>_py_pkg``, while the interfaces and bringup packages keep their names whatever the node language.  Each node has a base class and a runner, regenerated every time, and a user subclass in ``user_code/<node>_src.py`` that is generated once; ``package.xml`` and ``setup.py`` have preserved blocks, ``setup.py``'s for extra data files, install requirements and console scripts.  The nodes target ROS 2 Jazzy
+
+  * Every generated Python file parses and imports, and every node instantiates and runs: the base class no longer imports its user module, one ``enumToString`` handles every enum, and a model whose names would collide in the generated Python -- with a keyword, a module-level name, an rclpy ``Node`` member, or another node member -- is rejected with an error naming it
+
+  * Strict Python nodes keep the AADL dispatch contract under rclpy's multi-threaded executor: one dispatch thread per node rather than a thread per arrival, inputs frozen for the dispatch, outputs released when it ends, and values copied on ``put_``, ``get_`` and the freeze.  A periodic node's event and event data inputs are consumed by the dispatch that sees them, in strict and lax mode alike: ``get_<port>`` returns ``None`` when nothing arrived since the last dispatch.  An entry point that raises is logged with its traceback, what it put is discarded, and the node goes on; shutdown gives a running dispatch 5 s.  Periodic timers run on a steady clock with the exact integer period in nanoseconds
+
+  * The generated Python passes the package's own ``colcon test`` (ament_flake8 and pep257): imports are rendered from what the code uses, and long lines are wrapped as a formatter would, with ``# noqa: E501`` only on a line nothing could split
+
+  * Lax Python nodes busy-loop on Jazzy's default Fast DDS and drop most of their inputs ([ros2/rmw_fastrtps#929](https://github.com/ros2/rmw_fastrtps/issues/929); the Jazzy backport is pending), so the Makefile of a workspace with lax Python nodes exports ``RMW_IMPLEMENTATION ?= rmw_cyclonedds_cpp``, and its readme says why.  Strict Python nodes are not affected
+
+  * The workspace readme gains an Application Code section for both node languages: each node's user file, what regeneration rewrites and what it preserves (the rclcpp user headers' block, a micro-ROS base file's ``NODE OPTIONS``, ``USER DECLARATIONS`` and ``USER INIT`` blocks, and the package regions).  For Python nodes it also names Jazzy as the prerequisite and the package's ``colcon test``
+
+  * C++ fixes found along the way: a lax sporadic node with event ports but no data inputs or outputs, a lax periodic node with an event port, and a strict node with no ports (``std::variant<>``) each generated code that did not compile.  Generated message, field and constant names are now checked for every node language against rosidl's naming rules, Python, C and C++17 keywords, the fields rosidl's Python classes define, and names equal ignoring case (the event ports' ``Empty`` included); such models used to produce an interfaces package that failed to build or import, or ``.msg`` files that overwrote each other on case-insensitive file systems
+
+  * CI runs ``Ros2Tests`` in a Linux matrix row of its own with Cyclone DDS, turtlesim and the ament linters, building the Python cases and checking them in running graphs against their C++ twins: dispatch semantics, timer periods, topic parity, regeneration and ``colcon test``
+
+**Backward Incompatibilities**
+
+  * **ROS2**
+
+    * A model whose generated message, field or constant names break rosidl's rules, are keywords, or are equal ignoring case is now rejected, whatever the node language
 
 <details><summary>How to build</summary>
 
@@ -15,16 +39,282 @@ cd kekinian
 
 <details><summary>Commits</summary>
 
+* [b81fcdd](https://github.com/sireum/hamr-codegen/commit/b81fcdd) ROS 2 Python nodes, milestone 7: readme and Makefile
+
+* [326c249](https://github.com/sireum/hamr-codegen/commit/326c249) ROS 2 Python nodes, milestone 6: build, lint and run
+
+* [3bd2ea8](https://github.com/sireum/hamr-codegen/commit/3bd2ea8) ROS 2 Python nodes, milestone 5: regeneration
+
+* [8a3e780](https://github.com/sireum/hamr-codegen/commit/8a3e780) update codegen test
+
+* [7ad93fd](https://github.com/sireum/hamr-codegen/commit/7ad93fd) ROS 2 Python nodes, milestone 4: timing and topology
+
+* [62fdc6e](https://github.com/sireum/hamr-codegen/commit/62fdc6e) ROS 2 Python nodes, milestone 3: dispatch semantics
+
+* [8d8d093](https://github.com/sireum/hamr-codegen/commit/8d8d093) ROS 2 Python nodes, milestone 2: generated Python that parses, imports and starts
+
+* [8ffa1de](https://github.com/sireum/hamr-codegen/commit/8ffa1de) update codegen test
+
+* [cb7f691](https://github.com/sireum/hamr-codegen/commit/cb7f691) ROS 2 Python nodes, milestone 1: port GeneratorPy onto master and generate Python packages
+
+* [b088acb](https://github.com/sireum/hamr-codegen/commit/b088acb) Design ROS 2 Python nodes: port Cat's GeneratorPy onto master
 </details>
 <br>
 <!-- end pre-release -->
 
 <!-- begin dev -->
-# [dev](https://github.com/sireum/kekinian/releases/tag/dev)  <font size=3>as of 2026-10-08 (kekinian commit tip [b2359da0](https://github.com/sireum/kekinian/tree/b2359da06f72e226fef68c118603923dbbe0f43a))</font>
+# [dev](https://github.com/sireum/kekinian/releases/tag/dev)  <font size=3>as of 2026-12-03 (kekinian commit tip [7517b6b7](https://github.com/sireum/kekinian/tree/7517b6b7cc346046d2aa225ad5d3f2a8d4d24911))</font>
 
 **Microkit**
 
-  * Upgraded to the Microkit 2.3.1 SDK and the 2026.09 Verus toolchain: Verus ``0.2026.01.23`` -> ``0.2026.09.27.3cf1832`` with ``vstd``/``verus_builtin`` bumped to match, the Rust toolchain pinned to the release channel (1.98.1) that the Verus release was built against rather than to a nightly date, ``sel4``/``sel4-logging`` v2.0.0 -> v5.0.0, and the ``microkit-sdk`` (2.3.1), LionsOS (``7554a0f``) and ``sdfgen`` (0.35.0) tool versions recorded alongside the other pins.  The Verus API changes that upgrade requires are now emitted: post-state field references in an ``ensures`` on a ``&mut self`` method are written ``final(self).<field>`` (an in-ensures/is-guarantee-ensures flag is threaded through GUMBO spec rewriting so the expression emitter knows which half of the enclosing contract a spec lands in), and ghost tracking field updates are placed inside a ``proof { }`` block
+  * Generated crates follow Vest 0.2.3 (crates.io, 2026-10-28): Verus ``0.2026.10.26.d17fbd0`` with ``vstd``/``verus_builtin``/``verus_builtin_macros`` to match and the Rust 1.99.1 release channel it was built against, by way of Verus ``0.2026.10.04.426d8b0`` and Rust 1.98.1 for Vest 0.2.2 (Z3 stays 4.16.0)
+
+  * Microkit system testing is requested with the new ``--system-testing`` option, off by default like ``--runtime-monitoring``.  The ``ENABLE_TEST_SCHEDULER`` experimental option still works, with a deprecation warning; ``--system-testing`` on a non-Microkit platform or a domain-scheduled system is reported as ignored rather than silently generating nothing, and such option warnings are shown without ``--verbose``
+
+  * System tests can clear a pending event (``doc/TestScheduler-design.md`` D39): setup containers' event fields are ``Option<T>``, ``inspect::clear_<thread>_<port>`` clears an input, and setup batches are order-independent (``setup_some_``/``setup_none_`` setters, per-connection batch state, ended by a ``put_``, any command or the start of a test).  A setup field on a connection that several consumers share says so and names the others, since an injection goes into the producer's region they all read.  ``sys_check!``/``sys_check_eq!`` record a failure like ``sys_assert!``/``sys_assert_eq!`` but evaluate to whether the check held, so a helper that returns a value can check; ``observe::expect`` needs k occurrences for k identical expectations, where the first was met every time before; and a data-port test getter that finds no value names the port and, for an incoming one, its ``test_apis`` setter, instead of panicking with "Not expecting None"
+
+  * The generated ``bin/run-tests.cmd`` stops only on a line-anchored ``DONE``, takes ``QEMU_TIMEOUT=<seconds>`` for the bound on the QEMU run (default 300) and says when the bound was reached, and keeps QEMU's serial log at ``build/system-tests/serial.log`` (``SERIAL_LOG=<path>`` moves it) rather than deleting it, so component output and a failed run's console survive
+
+  * Runtime monitors check only what a run read in step with the schedule (D40).  A monitor that ran late or missed one of its slots went unnoticed -- overrun detection covers user threads only, and the timeslice index comes round every hyperperiod -- so it could check a thread's completion against the dispatch before, which surfaced as a false ``CEP_Post`` violation in INSPECTA-models CI.  The scheduler now publishes a slot sequence number at the start of every slot; after a run that is not in step, the checks keep their bookkeeping but report nothing until the monitor is back in step for a hyperperiod, and the system layer resumes only at a hyperperiod start with nothing outstanding.  The scheduler broadcast regions' layout comes from one set of constants in ``meta.py``, ``scheduler_config.h`` and the monitor's memory regions
+
+  * Codegen emits ``bin/coverage-report.cmd``, a cross-platform script that runs a crate's tests with branch-coverage instrumentation and reports with the toolchain's ``llvm-cov`` (grcov counts untaken branches as taken), as a grcov-style HTML report with branch, region and function figures.  It merges several crates, reuses a crate's last run only when nothing it was built from has changed, and on Windows keeps the coverage of a failing test run; crate Makefiles, the top-level Makefile and ``system.mk`` get ``coverage``/``coverage-report`` targets, and ``HAMR_NO_BROWSER`` keeps it from opening a browser
+
+  * Rust host tests: entry points are ``extern "C-unwind"``, so a panic in component code fails just that test instead of aborting the test process (nothing changes on the target, where the panic handler faults the thread); ``test_apis::dispatch_boundary()`` clears the outgoing event mocks between direct entry-point calls, as a dispatch boundary does on the target; the u8 proptest strategies for incoming pure event ports, which the GUMBOX harness calls, are generated; and a crate's ``generators.rs`` has strategies only for its own thread's types, so adding a type to one component no longer rewrites the others
+
+  * ``make verus`` re-verifies instead of finishing from cargo's cache, which printed no ``verification results::`` line and so could not be told from a crate with no verified code: each cargo-verus verify target first removes only that crate's dev-profile artifacts.  The system proof's per-property targets, which the pinned Verus had rejected, use ``cargo verus focus`` over the property's non-empty ``vc_*`` modules
+
+  * GUMBO library functions can be called from verified component code: each executable function gets an ``assume_specification`` tying it to its spec function, except one whose body uses arithmetic or a non-library call, directly or through another library function, where machine and mathematical integers can disagree (a comment lists those).  A library crate gets a path dependency on the library crates it calls, and libraries that call each other in a cycle are an error
+
+  * Generated Rust enums derive Verus's ``Structural`` again, so ``==`` on them is verifiable rather than opaque, and verified code no longer needs ``match`` or ``matches!`` to compare them
+
+  * A bare state variable in a ``compute_cases`` assume is read as its pre-state by the Rust GUMBOX case oracle and the system-VC proof crate, as GUMBO, the component's Verus contract and the JVM generator already read it.  They read it as the post-state, which made latch cases vacuous, rejected correct code in transition cases, and made a transition case a false premise in the system VCs
+
+  * A system-level GUMBO function that calls another one no longer halts codegen
+
+  * R2U2 monitors read the timestamp for clearing the verdict cache at the right point ([#14](https://github.com/sireum/hamr-codegen/pull/14))
+
+  * The ``AM_REPOS_ROOT`` provisioning notice, which printed on every Microkit run and read as a problem, prints only with ``--verbose``, and Makefile rules without dependencies no longer end in a space
+
+**GUMBO**
+
+  * In a composition property, ``NoSend``, ``MustSend`` and ``MustSend(alias, v)`` work on a port alias backed by an outgoing event or event data port, reading its channel as ``HasEvent`` does; on one backed by an incoming port they are rejected with a message pointing to ``HasEvent``
+
+  * A composition property that binds a place of its schedule twice under different names (``after a`` and ``before b`` when b follows a) is rejected by the resolver, so ``sysml tipe`` no longer reports a model well-formed that codegen then rejects
+
+  * Diagnostics say what to write: ``In(x)`` in a compute assume, where a bare ``x`` already denotes the pre-state, is reported as such instead of as ``In(In(x))``; a failed type check names the GUMBO predicates rather than their ``uif__`` functions; and ``MustSend(p, v)`` on an event port says it carries no value
+
+**General**
+
+  * ``--air-output <file>`` (with ``--air-output-format json``, the default, or ``msgpack``) writes the AIR model codegen receives -- after AIR decoding or SysML instantiation, before any check or transformation -- so it exists even when codegen then rejects the model.  Both ``hamr codegen`` and ``hamr sysml codegen`` take it, and a failed write stops generation.  The generated ``optionsToString`` writes a choice's command-line spelling (``seL4``, ``ros2``, ``json``) rather than its enum name, which the parser rejected, and the error for a model without exactly one root component is now printed
+
+  * ``bin/scripts/checkVersions.sc`` also checks the versions the HAMR installation page and sireum.org show, checks the Sireum that INSPECTA-models' ``provers-env`` pins by resolving it to its codegen and comparing that codegen's tool pins with ``versions.sh``, compares the Verus pin with the newest published ``vest_lib``'s, marks GitHub pre-releases (emailing again when one is promoted), and checks the SysML AADL libraries commit, now pinned in ``microkit_versions.properties``.  The version-alignment workflow fails on ``provers-env`` or documentation-site misalignment and emails upstream drift when it changes
+
+  * ``bin/build.cmd`` allows a project clone 5 minutes rather than 10 seconds and stops when a project has no usable checkout, rather than failing later on a missing file
+
+  * CI: a daily "Check CI Workflows" run checks every workflow of the listed repositories, failing on a run that was cancelled, timed out, stuck or never completed unless a later run got through; microROS runs weekly like the other CIs; the coursier cache is saved only once it holds sbt's artifacts, which ends the Maven Central rate limiting that failed ``CodegenTest_CASE``; and the coverage, GUMBO library and AIR output suites run on Linux, macOS and Windows
+
+  * New design documents: ``doc/TODO.md``, ``doc/SystemTestIsolation-design.md`` (exact test matching and a QEMU ``--isolate`` mode, milestone 1 ready to implement), ``doc/MicrokitPortSemantics-design.md`` and ``doc/RobustParsers-requirements.md``
+
+**Backward Incompatibilities**
+
+  * **Microkit**
+
+    * Generated systems now require Verus ``0.2026.10.26.d17fbd0`` with the 1.99.1 Rust release channel, and Vest 0.2.3
+
+    * ``ENABLE_TEST_SCHEDULER`` is deprecated in favor of ``--system-testing``
+
+    * System-test setup containers' event fields are ``Option<T>``, so tests that set them need ``Some(..)``
+
+    * A GUMBO library crate's ``Cargo.toml`` is never overwritten, so an existing project whose libraries call each other adds the path dependency by hand
+
+    * The system proof's ``warm-deps`` target is gone; ``cargo verus focus`` compiles the dependencies without verifying them
+
+  * **SysML**
+
+    * ``hamr sysml codegen`` no longer writes ``<workspace-root-dir>/.slang/<root>.json`` after every successful run; use ``--air-output``
+
+<details><summary>How to install</summary>
+
+Follow the [latest development version](https://sireum.org/getting-started/#latest-dev-bin) instructions.
+
+Note that this installs the dev binaries as they were last published, built from whichever commit the
+``dev`` tag pointed at when they were built -- not necessarily the commit tip recorded above.
+
+</details>
+
+<details><summary>How to build</summary>
+
+```
+git clone --rec --depth 1 --branch dev https://github.com/sireum/kekinian.git
+cd kekinian
+./bin/build.cmd
+```
+
+</details>
+
+<details><summary>Commits</summary>
+
+* [11c167e](https://github.com/sireum/hamr-codegen/commit/11c167e) CI repo check: a banner naming each repository and its Actions page [skip ci]
+
+* [c7c37fe](https://github.com/sireum/hamr-codegen/commit/c7c37fe) CI repo check: rename to "Check CI Workflows", run daily, list each workflow's triggers [skip ci]
+
+* [9e71331](https://github.com/sireum/hamr-codegen/commit/9e71331) CI repo check: say why a workflow has no recent run [skip ci]
+
+* [5ce7fbf](https://github.com/sireum/hamr-codegen/commit/5ce7fbf) CI: run microROS weekly [skip ci]
+
+* [2f6a156](https://github.com/sireum/hamr-codegen/commit/2f6a156) CI repo check: ignore gumbox-case-studies run 42648861008, which GitHub will not clear [skip ci]
+
+* [51cc43c](https://github.com/sireum/hamr-codegen/commit/51cc43c) CI repo check: discover every workflow, and fail on runs that did not complete [skip ci]
+
+* [597aaa9](https://github.com/sireum/hamr-codegen/commit/597aaa9) Runtime monitors: check only what a run read in step with the schedule (D40)
+
+* [ef633ba](https://github.com/sireum/hamr-codegen/commit/ef633ba) Design system-test isolation: exact matching and run-tests.cmd --isolate
+
+* [a85b3bc](https://github.com/sireum/hamr-codegen/commit/a85b3bc) TODO: proof_note tagging is blocked on verus-lang/verus#3583
+
+* [7e9420e](https://github.com/sireum/hamr-codegen/commit/7e9420e) CI: save the coursier cache only once it holds sbt's artifacts
+
+* [55a5e45](https://github.com/sireum/hamr-codegen/commit/55a5e45) CI: run AirOutputTest on Linux, macOS and Windows
+
+* [93dd206](https://github.com/sireum/hamr-codegen/commit/93dd206) Add --air-output / --air-output-format: export the AIR model codegen receives
+
+* [ec56216](https://github.com/sireum/hamr-codegen/commit/ec56216) update codegen test
+
+* [9f6e7f6](https://github.com/sireum/hamr-codegen/commit/9f6e7f6) CI: run GumboLibraryTests on Linux, macOS and Windows
+
+* [43b9ffc](https://github.com/sireum/hamr-codegen/commit/43b9ffc) update codegen test
+
+* [73d0816](https://github.com/sireum/hamr-codegen/commit/73d0816) Generated Rust enums derive Structural again, so executable == on them is verifiable
+
+* [65d3d90](https://github.com/sireum/hamr-codegen/commit/65d3d90) update codegen test
+
+* [94e1c03](https://github.com/sireum/hamr-codegen/commit/94e1c03) GUMBO library crates: callees by resolved owner, result names, cross-library dependencies
+
+* [8f27bb2](https://github.com/sireum/hamr-codegen/commit/8f27bb2) TODO: every notice the RASE runs flagged is accounted for; only upstream fixes remain
+
+* [056250a](https://github.com/sireum/hamr-codegen/commit/056250a) TODO: the sDDF and GIC notices are documented as expected; the sdfgen fix is upstream
+
+* [a4623cc](https://github.com/sireum/hamr-codegen/commit/a4623cc) System tests: a setup field on a shared connection names its other consumers
+
+* [1fe10a1](https://github.com/sireum/hamr-codegen/commit/1fe10a1) update codegen test
+
+* [a5a264a](https://github.com/sireum/hamr-codegen/commit/a5a264a) Rust host tests: test_apis::dispatch_boundary() between direct entry-point calls
+
+* [9cf7829](https://github.com/sireum/hamr-codegen/commit/9cf7829) update codegen test
+
+* [8188505](https://github.com/sireum/hamr-codegen/commit/8188505) Rust entry points: extern "C-unwind", so a host-test panic fails just that test
+
+* [2770ff5](https://github.com/sireum/hamr-codegen/commit/2770ff5) GclResolver: GUMBO diagnostics that say what to write
+
+* [74bd940](https://github.com/sireum/hamr-codegen/commit/74bd940) GclResolver: reject a composition property that binds a schedule place twice
+
+* [e117606](https://github.com/sireum/hamr-codegen/commit/e117606) update codegen test
+
+* [abd5de9](https://github.com/sireum/hamr-codegen/commit/abd5de9) Component test strategies: only the crate's own types
+
+* [e48bc71](https://github.com/sireum/hamr-codegen/commit/e48bc71) update codegen test
+
+* [0e29c45](https://github.com/sireum/hamr-codegen/commit/0e29c45) GUMBO library functions callable from verified code; quieter attestation notice
+
+* [798baff](https://github.com/sireum/hamr-codegen/commit/798baff) update codegen test
+
+* [dad81bb](https://github.com/sireum/hamr-codegen/commit/dad81bb) System tests and generated crates: four RASE toolchain fixes
+
+* [b0e03bb](https://github.com/sireum/hamr-codegen/commit/b0e03bb) GclResolver: NoSend and MustSend on composition port aliases
+
+* [e04db44](https://github.com/sireum/hamr-codegen/commit/e04db44) update codegen test
+
+* [5ca3938](https://github.com/sireum/hamr-codegen/commit/5ca3938) Verus make targets: re-verify instead of finishing from cargo's cache
+
+* [d75e319](https://github.com/sireum/hamr-codegen/commit/d75e319) doc: TODO entries for the toolchain findings from the RASE experiments [no ci]
+
+* [6376a33](https://github.com/sireum/hamr-codegen/commit/6376a33) update codegen test
+
+* [f77cd5b](https://github.com/sireum/hamr-codegen/commit/f77cd5b) doc: Verus proof_note and Rust enum TODOs, port-semantics design, robust parsers requirements [no ci]
+
+* [c6804e8](https://github.com/sireum/hamr-codegen/commit/c6804e8) UserLandMonitorPlugin: one source for the scheduler broadcast regions' layout
+
+* [de2ec81](https://github.com/sireum/hamr-codegen/commit/de2ec81) Rust GUMBOX and system VCs: a bare state variable in a case assume is pre-state
+
+* [1ae6f34](https://github.com/sireum/hamr-codegen/commit/1ae6f34) update hamr-codegen-test
+
+* [6c5b1c0](https://github.com/sireum/hamr-codegen/commit/6c5b1c0) Bump hamr-codegen-test: check out text files as LF
+
+* [34bd345](https://github.com/sireum/hamr-codegen/commit/34bd345) update codegen test
+
+* [71564ff](https://github.com/sireum/hamr-codegen/commit/71564ff) coverage-report.cmd: keep a failing test run's coverage on Windows [no ci]
+
+* [954bf4c](https://github.com/sireum/hamr-codegen/commit/954bf4c) Fix CI clone timeouts and stop tying sysml-aadl-libraries to SIREUM_V
+
+* [760fe1c](https://github.com/sireum/hamr-codegen/commit/760fe1c) update codegen test
+
+* [68e85a7](https://github.com/sireum/hamr-codegen/commit/68e85a7) Pin the SysML AADL libraries in microkit_versions.properties
+
+* [e11b231](https://github.com/sireum/hamr-codegen/commit/e11b231) SlangExpUtil: allow a system GUMBO function to call a sibling system function
+
+* [31d6104](https://github.com/sireum/hamr-codegen/commit/31d6104) run-tests.cmd: keep the serial log
+
+* [f8aecb2](https://github.com/sireum/hamr-codegen/commit/f8aecb2) Document system-test setup warnings and isolation options
+
+* [d68b762](https://github.com/sireum/hamr-codegen/commit/d68b762) CRustTestingPlugin: test for a pure event port with isInstanceOf, not a match
+
+* [54e35ae](https://github.com/sireum/hamr-codegen/commit/54e35ae) update hamr codegen
+
+* [09497a9](https://github.com/sireum/hamr-codegen/commit/09497a9) doc: ask whether --system-testing should gate the JVM/Slang system tests
+
+* [940acc2](https://github.com/sireum/hamr-codegen/commit/940acc2) Add the opt-in --system-testing option, replacing ENABLE_TEST_SCHEDULER
+
+* [04ae5b2](https://github.com/sireum/hamr-codegen/commit/04ae5b2) doc/TODO.md: make AIR export explicit and settle its open questions
+
+* [02dfff1](https://github.com/sireum/hamr-codegen/commit/02dfff1) Let run-tests.cmd's QEMU bound be set, and coverage-report.cmd skip the browser
+
+* [16b46ec](https://github.com/sireum/hamr-codegen/commit/16b46ec) checkVersions: check the Sireum provers-env installs against its toolchain
+
+* [ac2b173](https://github.com/sireum/hamr-codegen/commit/ac2b173) checkVersions: mark GitHub pre-releases; email when one is promoted
+
+* [fb6ff0e](https://github.com/sireum/hamr-codegen/commit/fb6ff0e) Emit a cross-platform coverage report for Rust component crates
+
+* [d651603](https://github.com/sireum/hamr-codegen/commit/d651603) Bump test submodule: cancel the run-tests.cmd verdict tests on Windows
+
+* [124e1e1](https://github.com/sireum/hamr-codegen/commit/124e1e1) Bump test submodule: remove the Microkit suites' scratch directories when they finish
+
+* [ca59090](https://github.com/sireum/hamr-codegen/commit/ca59090) Bump Verus to 0.2026.10.26.d17fbd0, Rust to 1.99.1, Vest to 0.2.3 and kekinian to c648a217c8
+
+* [a6d0565](https://github.com/sireum/hamr-codegen/commit/a6d0565) checkVersions: compare verus-release with the newest published vest_lib's Verus, not Vest main's [skip ci]
+
+* [f6f734a](https://github.com/sireum/hamr-codegen/commit/f6f734a) D39: the checks cursor follows the newest clear request within its window since its last read; size clear regions for more than 256 event inputs
+
+* [0791926](https://github.com/sireum/hamr-codegen/commit/0791926) Bump test submodule: R2U2 expected outputs for the timestamp fix (#6)
+
+* [ce61a40](https://github.com/sireum/hamr-codegen/commit/ce61a40) Fix when the R2U2 timestamp is read for clearing the verdict cache (#14)
+
+* [394ca25](https://github.com/sireum/hamr-codegen/commit/394ca25) Test scheduler: D39, clearing a pending event; line-anchored DONE in run-tests.cmd
+
+* [53c01d4](https://github.com/sireum/hamr-codegen/commit/53c01d4) Bump Verus to 0.2026.10.04.426d8b0 (the Verus Vest 0.2.2 builds against), Rust 1.98.1 and Vest 0.2.2
+
+* [ee2c6a4](https://github.com/sireum/hamr-codegen/commit/ee2c6a4) Version alignment workflow: fail on provers-env or documentation-site misalignment, email upstream drift when it changes
+
+* [3346e5e](https://github.com/sireum/hamr-codegen/commit/3346e5e) Bump test submodule: VersionCheck runs in IVE again
+
+* [575bc0d](https://github.com/sireum/hamr-codegen/commit/575bc0d) checkVersions: check the Sireum release the HAMR installation page and sireum.org show
+
+* [b08409f](https://github.com/sireum/hamr-codegen/commit/b08409f) checkVersions: warn when the HAMR installation page shows different versions than codegen pins
+
+* [c565639](https://github.com/sireum/hamr-codegen/commit/c565639) Added doc/TODO.md with the AIR output option as its first entry
+
+* [bc1cb42](https://github.com/sireum/hamr-codegen/commit/bc1cb42) Bump test submodule: SystemTestingTests clones INSPECTA-models when run alone
+</details>
+<br>
+<!-- end dev -->
+
+<!-- released -->
+
+<!-- begin 4.20261021.b1efad5d -->
+# [4.20261021.b1efad5d](https://github.com/sireum/kekinian/releases/tag/4.20261021.b1efad5d) 
+
+**Microkit**
+
+  * Upgraded to the Microkit 2.3.1 SDK and the 2026.09 Verus toolchain: Verus ``0.2026.01.23`` -> ``0.2026.09.06.8dea4a2``, the release Vest 0.2.1 builds against, so that a crate depending on ``vest_lib`` shares its ``vstd``/``verus_builtin`` and toolchain, with ``vstd``/``verus_builtin`` bumped to match, the Rust toolchain pinned to the release channel (1.98.0) that the Verus release was built against rather than to a nightly date, ``sel4``/``sel4-logging`` v2.0.0 -> v5.0.0, and the ``microkit-sdk`` (2.3.1), LionsOS (``7554a0f``) and ``sdfgen`` (0.35.0) tool versions recorded alongside the other pins.  The Verus API changes that upgrade requires are now emitted: post-state field references in an ``ensures`` on a ``&mut self`` method are written ``final(self).<field>`` (an in-ensures/is-guarantee-ensures flag is threaded through GUMBO spec rewriting so the expression emitter knows which half of the enclosing contract a spec lands in), and ghost tracking field updates are placed inside a ``proof { }`` block
 
   * Domain scheduling now emits the stock ``<domains>`` element -- deduped ``<domain name id>`` declarations followed by a ``<domain_schedule>`` holding a ``<schedule_entry domain duration>`` per slot and an explicit ``<schedule_end_marker />`` -- replacing the ``<domain name length>`` form of the patched 1.4.1-dev SDK, with slot durations given in microseconds.  Codegen now validates at generation time what the microkit tool would otherwise only reject at build time: non-positive durations, and protection domains that are missing or misreference a scheduling domain, are errors, while ``KernelNumDomains`` and ``KernelNumDomainSchedules`` are advisory warnings, since the real bounds belong to the kernel the SDK was built with and codegen is given neither the SDK path nor the target board
 
@@ -53,6 +343,14 @@ cd kekinian
   * The generated top-level Makefile exports ``AR := llvm-ar`` rather than ``ar``.  On macOS ``ar`` is Apple's, which drops non-Mach-O members without failing, leaving a VM component's ``libsddf_util_debug.a`` and ``libvmm.a`` empty
 
   * A parse failure in the Microkit codegen report no longer fails codegen: every artifact has already been written by then, so the report is suspended with a warning instead
+
+  * Generated Makefiles take ``CARGO_VERUS_OPTS ?=`` -- options for cargo-verus itself, empty by default -- on every cargo-verus target, beside ``SMT_OPTS``
+
+  * Added a ``DISABLE_SYSTEM_VERIFICATION`` experimental option, which skips the system-level verification crate (``crates/sys_nominal_proof``) otherwise generated whenever a model has GUMBO system compositions
+
+  * The test scheduler and runtime monitors were reviewed (``doc/TestScheduler-design.md`` D33-D38): the GUMBO monitor runs only for threads with contracts, and the system-assertion monitor no longer depends on it, so compositions over port-only contracts and contract-free threads get their monitors.  A monitor checks a dispatch only once the scheduler reports it, and every earlier one, completed; after an overrun the GUMBO layer drops its pre-states and the system layer waits for a hyperperiod with nothing outstanding.  A failed ``CEP_Pre`` is a violation, and system testing rejects the dispatch.  A faulted thread's ``_MON`` answers its dispatches, the generated Rust panic handler traps after logging so that a panic takes the fault path, and ``run-tests.cmd`` stops at a fault or panic before the schedule starts and quotes it.  HAMR's image stamp is ``.hamr_flags-*``: it shared sDDF's name, and the two deleted each other, so every ``make`` rebuilt everything.  Each run takes its own ``PROPTEST_SEED``, and the QEMU system tests run in CI
+
+  * Rust and Verus expressions rendered from GUMBO are parenthesized by Rust's precedence rather than Slang's, which left ``(a && b) | c`` unparenthesized (Rust reads it as ``a && (b | c)``); a Verus quantifier's body can no longer escape its range guard or capture the operator after it; and triggers are inferred per quantifier, so every quantifier in an expression gets one
 
 **Timing** ([#12](https://github.com/sireum/hamr-codegen/issues/12))
 
@@ -96,6 +394,10 @@ cd kekinian
 
   * ``bin/scripts/updateChangelog.cmd`` regenerates every release section from git, keeping only the hand-written notes, and adds install instructions to the releases that publish ``install.cmd``
 
+  * ``bin/scripts/checkVersions.sc`` also checks that the pinned Verus, its Rust channel and Z3 are the ones the pinned ``vest_lib`` release and that Verus release record, and keeps sbt, sbt-assembly and ART in step with kekinian and their upstreams (sbt 1.13.0, sbt-assembly 2.5.0, proptest 1.12.0).  Generated JVM projects' ``build.sbt`` sets ``prependShellScript`` with sbt-assembly 2.x's ``withPrependShellScript`` and uses slash syntax
+
+  * CI reads the ros-apt-source tag from GitHub's ``releases/latest`` redirect rather than the rate-limited API, whose exhausted limit failed the ROS 2 install; ``actions/setup-python`` is off Node 20, and the CAmkES runners are pinned to Ubuntu 24.04
+
 **Backward Incompatibilities**
 
   * **Timing** ([#12](https://github.com/sireum/hamr-codegen/issues/12))
@@ -110,7 +412,7 @@ cd kekinian
 
   * **Microkit**
 
-    * Generated systems now require the Microkit 2.3.1 SDK -- the ``<domains>``/``<domain_schedule>`` form emitted for domain scheduling is not accepted by the patched 1.4.1-dev SDK, and domain-scheduled VMs need 2.3.1's fix placing a VM's vCPU in its protection domain's scheduling domain ([seL4/microkit#586](https://github.com/seL4/microkit/pull/586)) -- along with LionsOS ``7554a0f``, sdfgen 0.35.0, and Verus ``0.2026.09.27.3cf1832`` with the 1.98.1 Rust release channel it was built against
+    * Generated systems now require the Microkit 2.3.1 SDK -- the ``<domains>``/``<domain_schedule>`` form emitted for domain scheduling is not accepted by the patched 1.4.1-dev SDK, and domain-scheduled VMs need 2.3.1's fix placing a VM's vCPU in its protection domain's scheduling domain ([seL4/microkit#586](https://github.com/seL4/microkit/pull/586)) -- along with LionsOS ``7554a0f``, sdfgen 0.35.0, and Verus ``0.2026.09.06.8dea4a2`` with the 1.98.0 Rust release channel it was built against
 
     * VM builds now take ``LIBVMM`` and ``SDDF`` from ``LIONSOS`` instead of ``VMM_DIR``, and target the current libvmm API; the guest addresses handed to ``guest_init`` are renamed ``*_GPA`` from ``*_VADDR``.  ``sdf-gen`` is referred to as ``sdfgen``, matching the package the generated metaprogram imports and asserts against
 
@@ -120,23 +422,27 @@ cd kekinian
 
     * The R2U2 Makefile marker is renamed (``MARKER FOR R2U2_BUILD_DEPS RULE``), so Makefiles generated with the old marker need regenerating rather than updating in place
 
+    * Threads with GUMBO contracts, and event ports a composition aliases, must have single-element queues: an error with system testing or runtime monitoring, a warning otherwise
+
   * **Linux (transpiled C)**
 
     * Shared memory IPC uses per-system keys rather than the port ids; set ``HAMR_IPC_KEY_BASE`` to choose the base, e.g. to run two copies of one system at once
 
 <details><summary>How to install</summary>
 
-Follow the [latest development version](https://sireum.org/getting-started/#latest-dev-bin) instructions.
+Follow the [latest release version](https://sireum.org/getting-started/#latest-release-bin) instructions,
+with ``SIREUM_V`` set to this release's tag:
 
-Note that this installs the dev binaries as they were last published, built from whichever commit the
-``dev`` tag pointed at when they were built -- not necessarily the commit tip recorded above.
+```
+export SIREUM_V=4.20261021.b1efad5d
+```
 
 </details>
 
 <details><summary>How to build</summary>
 
 ```
-git clone --rec --depth 1 --branch dev https://github.com/sireum/kekinian.git
+git clone --rec --depth 1 --branch 4.20261021.b1efad5d https://github.com/sireum/kekinian.git
 cd kekinian
 ./bin/build.cmd
 ```
@@ -144,6 +450,30 @@ cd kekinian
 </details>
 
 <details><summary>Commits</summary>
+
+* [40367b1](https://github.com/sireum/hamr-codegen/commit/40367b1) Bump test submodule: ExactTimeTests expectations for the stamp and _MON changes
+
+* [ffef97a](https://github.com/sireum/hamr-codegen/commit/ffef97a) Test scheduler and runtime monitors: review rounds 2-5
+
+* [8fefc06](https://github.com/sireum/hamr-codegen/commit/8fefc06) CI: read the ros-apt-source tag from the releases/latest redirect
+
+* [829cdf3](https://github.com/sireum/hamr-codegen/commit/829cdf3) Bump test submodule: expectations for kekinian 0be9f5b53b, sbt 1.13.0, sbt-assembly 2.5.0, proptest 1.12.0
+
+* [5883011](https://github.com/sireum/hamr-codegen/commit/5883011) checkVersions: align Verus with Vest, Rust/Z3 with Verus; sync sbt, sbt-assembly, ART
+
+* [e549b2d](https://github.com/sireum/hamr-codegen/commit/e549b2d) Bump test submodule: portable source URIs in the SysML test models' AIR
+
+* [2086fde](https://github.com/sireum/hamr-codegen/commit/2086fde) SlangExpUtil: fix Rust/Verus precedence and quantifier rendering
+
+* [e2732f9](https://github.com/sireum/hamr-codegen/commit/e2732f9) Bump test submodule: R2U2MonitorTests and ExactTimeTests expectations for Verus 0.2026.09.06
+
+* [b4941b2](https://github.com/sireum/hamr-codegen/commit/b4941b2) CI: move actions/setup-python off Node 20; pin CAmkES runners to Ubuntu 24.04
+
+* [1a0bb67](https://github.com/sireum/hamr-codegen/commit/1a0bb67) Add DISABLE_SYSTEM_VERIFICATION experimental option
+
+* [8229c31](https://github.com/sireum/hamr-codegen/commit/8229c31) Align Microkit Rust/Verus with the Verus release Vest uses; add CARGO_VERUS_OPTS
+
+* [728893a](https://github.com/sireum/hamr-codegen/commit/728893a) changelog: dev as of b2359da0, with notes for everything since the previous dev
 
 * [5a80e82](https://github.com/sireum/hamr-codegen/commit/5a80e82) CI: run the macOS tests as three jobs instead of four
 
@@ -276,9 +606,7 @@ cd kekinian
 * [1d717b0](https://github.com/sireum/hamr-codegen/commit/1d717b0) install turtlesim
 </details>
 <br>
-<!-- end dev -->
-
-<!-- released -->
+<!-- end 4.20261021.b1efad5d -->
 
 <!-- begin 4.20260810.80aad0c2 -->
 # [4.20260810.80aad0c2](https://github.com/sireum/kekinian/releases/tag/4.20260810.80aad0c2) 
