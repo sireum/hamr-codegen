@@ -107,8 +107,10 @@ object Ros2Codegen {
 
     files = files ++ Generator.genInterfacesPkg(modelName, datatypeMap)
 
-    files = files :+ Generator.genReadme(modelName, options.ros2NodesLanguage, ros2Threads, microRosThreads, systemComponents)
-    files = files :+ Generator.genMakefile(modelName, options.ros2NodesLanguage, ros2Threads, microRosThreads, systemComponents)
+    files = files :+ Generator.genReadme(modelName, options.ros2NodesLanguage, options.strictAadlMode, ros2Threads,
+                                         microRosThreads, systemComponents)
+    files = files :+ Generator.genMakefile(modelName, options.ros2NodesLanguage, options.strictAadlMode, ros2Threads,
+                                           microRosThreads, systemComponents)
 
     for (file <- files) {
       var filePath: String = ""

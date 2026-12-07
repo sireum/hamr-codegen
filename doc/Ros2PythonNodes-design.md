@@ -178,8 +178,9 @@ the multi-threaded executor that lax nodes run on busy-loops while a sample is u
 (ros2/rmw_fastrtps#929; Jazzy backport ros2/rmw_fastrtps#972 pending), and a busy lax node drops
 most of its depth-one inputs. The generated runtime is sound on a working middleware -- the same
 node handles every message on Cyclone DDS -- so it is kept; until the backport ships, lax Python
-nodes need `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`, and the build checks run on Cyclone DDS
-(doc/TODO.md).
+nodes need `RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`, which the generated Makefile of such a workspace
+sets (milestone 7), and the build checks run on Cyclone DDS (doc/TODO.md). Strict Python nodes, whose
+subscriptions only queue arrivals for the dispatch thread, are not affected.
 
 ## Defects in the generated Python
 
@@ -320,7 +321,13 @@ Executable correctness comes before any expected tree is accepted:
 6. **Build, lint and run.** `colcon build` and `colcon test` (inspecting the results, which include
    the generated flake8 and pep257 tests) in the `ros:jazzy` container, then exercise
    representative message paths in a running graph.
-7. **Documentation.** Readme generation, and the HAMR ROS 2 user documentation.
+7. **Documentation.** Readme generation, and the HAMR ROS 2 user documentation. The workspace
+   readme gains an Application Code section for both node languages (each node's user file, what
+   regeneration keeps and rewrites, the preserved package regions) and, for Python nodes, a Jazzy
+   prerequisite, the package's linters and, when lax, a Middleware section; a lax Python
+   workspace's Makefile exports `RMW_IMPLEMENTATION ?= rmw_cyclonedds_cpp`. The HAMR website's ROS 2
+   chapters describe Python nodes (component development: a Python Nodes section; build and run;
+   the overview and `/rosout` notes).
 
 ## Tests
 

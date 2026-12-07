@@ -6336,9 +6336,140 @@ object Generator {
   //  R E A D M E
   //================================================
 
+  // The middleware lax Python nodes run on.  On Jazzy's default Fast DDS (rmw_fastrtps 8.4.5) the
+  // multi-threaded executor of a lax rclpy node busy-loops while a sample is untaken
+  // (ros2/rmw_fastrtps#929; the Jazzy backport, #972, is pending) and the node drops most of its
+  // inputs, so the generated Makefile runs such workspaces on Cyclone DDS and the readme says why.
+  val laxPythonRmw: String = "rmw_cyclonedds_cpp"
+
+  @strictpure def isLaxPython(nodesLanguage: CodegenNodesCodeLanguage.Type, strictMode: B, ros2Threads: ISZ[AadlThread]): B =
+    nodesLanguage == CodegenNodesCodeLanguage.Python && !strictMode && ros2Threads.nonEmpty
+
+  // The readme's Application Code section: where each node's user code goes, what regeneration
+  // keeps, and for Python the package's linters and (lax) the middleware note.
+  def genReadmeApplicationCode(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, strictMode: B,
+                               ros2Threads: ISZ[AadlThread], microRosThreads: ISZ[AadlThread]): ST = {
+    val ros2PkgName: String = genNodePackageName(modelName, nodesLanguage)
+    val microrosPkgName: String = genMicroRosPackageName(modelName)
+    val isPython: B = nodesLanguage == CodegenNodesCodeLanguage.Python
+    val userDir: String = if (isPython) s"src/${ros2PkgName}/${ros2PkgName}/user_code" else s"src/${ros2PkgName}/src/user_code"
+    val userExt: String = if (isPython) "py" else "cpp"
+    val rows: ISZ[ST] =
+      (for (t <- ros2Threads) yield st"| `${genNodeName(t)}` | `${userDir}/${genNodeName(t)}_src.${userExt}` |") ++
+      (for (t <- microRosThreads) yield
+        st"| `${genNodeName(t)}` | `microros_apps/${microrosPkgName}/src/user_code/${genNodeName(t)}_src.c` |")
+    // which packages the workspace has: the generated ROS 2 node package (C++ or Python) only when
+    // there are ROS 2 threads, the micro-ROS package only when there are micro-ROS threads
+    val hasPyPkg: B = isPython && ros2Threads.nonEmpty
+    val hasCppPkg: B = !isPython && ros2Threads.nonEmpty
+    val hasMicroRos: B = microRosThreads.nonEmpty
+    var notes = ISZ[ST]()
+    if (hasCppPkg) {
+      notes = notes :+
+        st"""- Each rclcpp node's class is declared in
+            |  `src/${ros2PkgName}/include/${ros2PkgName}/user_headers/<node>_src.hpp`.  Regenerating
+            |  rewrites that header except the block between its markers, where your own declarations
+            |  (fields, helper methods) go."""
+    }
+    if (hasMicroRos) {
+      notes = notes :+
+        st"""- A micro-ROS node's header, `microros_apps/${microrosPkgName}/include/${microrosPkgName}/user_headers/<node>_src.h`,
+            |  is regenerated whole: keep your own declarations in the `.c` file."""
+    }
+    val baseDirs: String = if (hasCppPkg || hasMicroRos) "`base_code/` and `base_headers/`" else "`base_code/`"
+    notes = notes :+
+      st"""- Everything under $baseDirs -- the base classes, which hold the ports and
+          |  the dispatch, and the runners -- is regenerated on every run: do not edit it."""
+    if (hasMicroRos) {
+      notes = notes :+
+        st"""- The exceptions are the marked blocks in a micro-ROS node's `base_code/<node>_base_src.c`,
+            |  which codegen preserves: NODE OPTIONS (rcl arguments, such as remap rules), and USER
+            |  DECLARATIONS and USER INIT (storage for message fields codegen cannot size from the
+            |  model, and attaching it)."""
+    }
+    if (hasPyPkg) {
+      notes = notes :+ (
+        if (hasMicroRos)
+          st"""- What the Python package needs beyond the generated code goes between the markers of
+              |  its `package.xml` (`<depend>`, `<exec_depend>`) and `setup.py` (`extra_data_files`,
+              |  `extra_install_requires`, `extra_console_scripts`, which the generated `setup()` call
+              |  appends to its own), and what the micro-ROS package needs between those of its
+              |  `package.xml` and `CMakeLists.txt`; codegen preserves those blocks."""
+        else
+          st"""- What the package needs beyond the generated code goes between the markers of its
+              |  `package.xml` (`<depend>`, `<exec_depend>`) and `setup.py` (`extra_data_files`,
+              |  `extra_install_requires`, `extra_console_scripts`, which the generated `setup()` call
+              |  appends to its own); codegen preserves those blocks.""")
+    } else {
+      notes = notes :+
+        st"""- What a node package needs beyond the generated code goes between the markers of its
+            |  `package.xml` (`<depend>`) and `CMakeLists.txt` (`find_package`, extra sources and
+            |  libraries); codegen preserves those blocks."""
+    }
+    if (hasPyPkg) {
+      notes = notes :+
+        st"""- `colcon test --packages-select ${ros2PkgName}` runs the package's flake8 and pep257
+            |  tests, and `colcon test-result --verbose` lists what failed.  The generated code passes
+            |  them; keep your code passing them too."""
+    }
+    val middleware: ST =
+      if (isLaxPython(nodesLanguage, strictMode, ros2Threads))
+        st"""
+            |
+            |## Middleware
+            |
+            |The nodes are lax Python nodes, which run on rclpy's multi-threaded executor.  On Jazzy's
+            |default middleware, Fast DDS, that executor busy-loops while a message waits to be taken
+            |([ros2/rmw_fastrtps#929](https://github.com/ros2/rmw_fastrtps/issues/929); the fix's Jazzy
+            |backport is pending), and a busy node drops most of its inputs.  The Makefile therefore runs
+            |the ROS 2 nodes on Cyclone DDS (`RMW_IMPLEMENTATION ?= ${laxPythonRmw}`), which needs
+            |`ros-jazzy-rmw-cyclonedds-cpp`.  When starting them by hand, export it in each terminal:
+            |
+            |```bash
+            |export RMW_IMPLEMENTATION=${laxPythonRmw}
+            |```
+            |
+            |Strict Python nodes, whose subscriptions only hand an arrival to the node's dispatch
+            |thread, do not show the problem, and their workspaces keep the default.  Once the backport
+            |is released, `make launch RMW_IMPLEMENTATION=rmw_fastrtps_cpp` (or deleting the line from
+            |the Makefile) returns to the default here too."""
+      else st""
+    return (
+      st"""## Application Code
+          |
+          |Each node's behavior goes in its user file, which codegen creates once and never
+          |overwrites:
+          |
+          || Node | User code |
+          ||---|---|
+          |${(rows, "\n")}
+          |
+          |${(notes, "\n")}$middleware""")
+  }
+
+  // The readme's prerequisites for the generated ROS 2 nodes: Python nodes target Jazzy (and lax
+  // ones Cyclone DDS, see laxPythonRmw); the C++ nodes' readme, and one with no ROS 2 nodes to
+  // generate, keeps naming Humble.
+  def genReadmeRos2Prerequisites(nodesLanguage: CodegenNodesCodeLanguage.Type, strictMode: B,
+                                 ros2Threads: ISZ[AadlThread]): ST = {
+    if (nodesLanguage == CodegenNodesCodeLanguage.Cpp || ros2Threads.isEmpty) {
+      return st"- [ROS2 Humble](https://docs.ros.org/en/humble/Installation.html)"
+    }
+    val jazzy: ST = st"- [ROS2 Jazzy](https://docs.ros.org/en/jazzy/Installation.html) (the Python nodes target its Python 3.12)"
+    if (isLaxPython(nodesLanguage, strictMode, ros2Threads)) {
+      return (
+        st"""$jazzy
+            |- Cyclone DDS for the lax Python nodes (`sudo apt install ros-jazzy-rmw-cyclonedds-cpp`; see
+            |  [Middleware](#middleware))""")
+    }
+    return jazzy
+  }
+
   // nodesLanguage is the language of the generated ROS 2 nodes, whose package (genNodePackageName)
-  // the run instructions name.
-  def genReadme(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, ros2Threads: ISZ[AadlThread],
+  // the run instructions name; strictMode (--strict-aadl-mode) decides, for Python nodes, the
+  // middleware the readme and Makefile name (laxPythonRmw).
+  def genReadme(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, strictMode: B,
+                ros2Threads: ISZ[AadlThread],
                 microRosThreads: ISZ[AadlThread],
                 systemComponents: ISZ[AadlSystem]): (ISZ[String], ST, B, ISZ[Marker]) = {
     val ros2PkgName: String = genNodePackageName(modelName, nodesLanguage)
@@ -6346,6 +6477,18 @@ object Generator {
     val microrosPkgName: String = genMicroRosPackageName(modelName)
     val launchStem: String = defaultLaunchStem(systemComponents)
     val dollar: String = "$"
+    val appCode: ST = genReadmeApplicationCode(modelName, nodesLanguage, strictMode, ros2Threads, microRosThreads)
+    val laxPython: B = isLaxPython(nodesLanguage, strictMode, ros2Threads)
+    // optional lines are joined into whole-line blocks, each placed at the start of a template
+    // line: ST indents an argument's later lines to the column the argument starts at
+    val appCodeToc: ST =
+      if (laxPython) st"""- [Application Code](#application-code)
+                         |- [Middleware](#middleware)"""
+      else st"- [Application Code](#application-code)"
+    @strictpure def sourceBlock(sourceLine: String): ST =
+      if (laxPython) st"""$sourceLine
+                         |export RMW_IMPLEMENTATION=${laxPythonRmw}"""
+      else st"$sourceLine"
 
     val nodeTableRows: ISZ[ST] =
       (for (t <- ros2Threads) yield
@@ -6371,6 +6514,7 @@ object Generator {
             |
             |- [Prerequisites](#prerequisites)
             |- [Quick Start](#quick-start)
+            |$appCodeToc
             |- [Manual Steps](#manual-steps)
             |  - [Build](#build)
             |  - [Run](#run)
@@ -6383,7 +6527,7 @@ object Generator {
             |
             |## Prerequisites
             |
-            |- [ROS2 Humble](https://docs.ros.org/en/humble/Installation.html)
+            |${genReadmeRos2Prerequisites(nodesLanguage, strictMode, ros2Threads)}
             |- micro-ROS Firmware Workspace (one-time setup)
             |
             |  microROS nodes require a firmware workspace containing the micro-ROS client stack and agent.
@@ -6523,6 +6667,8 @@ object Generator {
             |as `rcl_logging_spdlog`, which suits a host build.  Embedded targets generally want
             |`rcl_logging_noop`.
             |
+            |$appCode
+            |
             |## Manual Steps
             |
             |The Makefile targets automate the following steps.
@@ -6555,7 +6701,7 @@ object Generator {
             |Terminals running ROS2 nodes also need:
             |
             |```bash
-            |source <path-to-this-workspace>/install/setup.bash
+            |${sourceBlock("source <path-to-this-workspace>/install/setup.bash")}
             |```
             |
             |Start the agent before the microROS node(s).
@@ -6572,13 +6718,28 @@ object Generator {
           st"""# ${genNodeName(t)}
               |ros2 run ${ros2PkgName} ${genExecutableFileName(genNodeName(t))}
               |"""
+        // a Prerequisites section for Python nodes only: the C++ readme has never had one
+        val isPython: B = nodesLanguage == CodegenNodesCodeLanguage.Python
+        val quickStartToc: ST =
+          if (isPython) st"""- [Prerequisites](#prerequisites)
+                             |- [Quick Start](#quick-start)"""
+          else st"- [Quick Start](#quick-start)"
+        val prereqSection: ST =
+          if (isPython)
+            st"""## Prerequisites
+                |
+                |${genReadmeRos2Prerequisites(nodesLanguage, strictMode, ros2Threads)}
+                |
+                |## Quick Start"""
+          else st"## Quick Start"
         st"""${safeToEdit}
             |
             |# ${modelName} — ROS2 Workspace
             |
             |## Table of Contents
             |
-            |- [Quick Start](#quick-start)
+            |$quickStartToc
+            |$appCodeToc
             |- [Manual Steps](#manual-steps)
             |  - [Build](#build)
             |  - [Run](#run)
@@ -6587,7 +6748,7 @@ object Generator {
             ||---|---|---|
             |${(for (t <- ros2Threads) yield st"| `${genExecutableFileName(genNodeName(t))}` | `${ros2PkgName}` | ${if (isSporadic(t)) "Sporadic" else "Periodic"} |", "\n")}
             |
-            |## Quick Start
+            |$prereqSection
             |
             || Target | Description |
             ||---|---|
@@ -6608,6 +6769,8 @@ object Generator {
             |make launch LAUNCH_ARGS="log_file:=run1.txt"
             |```
             |
+            |$appCode
+            |
             |## Manual Steps
             |
             |The Makefile targets automate the following steps.
@@ -6625,7 +6788,7 @@ object Generator {
             |Each terminal requires:
             |
             |```bash
-            |source /opt/ros/${dollar}ROS_DISTRO/setup.bash && source install/setup.bash
+            |${sourceBlock(s"source /opt/ros/${dollar}ROS_DISTRO/setup.bash && source install/setup.bash")}
             |```
             |
             |```bash
@@ -6694,8 +6857,10 @@ object Generator {
           |""")
   }
 
-  // nodesLanguage as for genReadme
-  def genMakefile(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, ros2Threads: ISZ[AadlThread],
+  // nodesLanguage and strictMode as for genReadme: a workspace of lax Python nodes runs on
+  // laxPythonRmw unless the environment or the make command line names another middleware
+  def genMakefile(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, strictMode: B,
+                  ros2Threads: ISZ[AadlThread],
                   microRosThreads: ISZ[AadlThread],
                   systemComponents: ISZ[AadlSystem]): (ISZ[String], ST, B, ISZ[Marker]) = {
     val ros2PkgName: String = genNodePackageName(modelName, nodesLanguage)
@@ -6705,6 +6870,27 @@ object Generator {
     val launchStem: String = defaultLaunchStem(systemComponents)
 
     val tab: String = "\t"
+
+    // ROS_ARGS's line, followed for lax Python nodes by the middleware they run on; one block, so
+    // ST does not indent its later lines (see genReadme)
+    val rosArgsBlock: ST =
+      if (isLaxPython(nodesLanguage, strictMode, ros2Threads)) {
+        val precedence: ST =
+          if (microRosThreads.nonEmpty)
+            st"""# command line takes precedence.  The micro-ROS nodes keep rmw_microxrcedds, set on their
+                |# own command lines."""
+          else st"# command line takes precedence."
+        st"""ROS_ARGS ?=
+            |
+            |# Lax Python nodes run on rclpy's multi-threaded executor, which busy-loops on Jazzy's
+            |# default Fast DDS (ros2/rmw_fastrtps#929; the fix's Jazzy backport is pending) and then
+            |# drops most of their inputs, so the nodes here run on Cyclone DDS
+            |# (ros-jazzy-rmw-cyclonedds-cpp).  An RMW_IMPLEMENTATION in the environment or on the make
+            |$precedence
+            |export RMW_IMPLEMENTATION ?= ${laxPythonRmw}"""
+      } else {
+        st"ROS_ARGS ?="
+      }
 
     val content: ST =
       if (microRosThreads.nonEmpty) {
@@ -6735,7 +6921,7 @@ object Generator {
             |# Extra rcl arguments appended to every `ros2 run` below, e.g.
             |#   make run ROS_ARGS="--ros-args -p log_file_name:=uros-demo.txt"
             |# Node parameters must be declared by the node before a value here takes effect.
-            |ROS_ARGS ?=
+            |$rosArgsBlock
             |
             |SOURCE_BASE  := source /opt/ros/$$$${ROS_DISTRO}/setup.bash && source $$(MICROROS_WS)/install/setup.bash
             |SOURCE_LOCAL := source $$(CURDIR)/install/setup.bash
@@ -6832,7 +7018,7 @@ object Generator {
             |# Extra rcl arguments appended to every `ros2 run` below, e.g.
             |#   make run ROS_ARGS="--ros-args -p log_file_name:=uros-demo.txt"
             |# Node parameters must be declared by the node before a value here takes effect.
-            |ROS_ARGS ?=
+            |$rosArgsBlock
             |
             |.PHONY: all build run launch launch-py launch-xml stop clean check-ros2
             |

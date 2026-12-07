@@ -104,9 +104,13 @@ then pins a core and drops most of its depth-one inputs: the datatype-examples c
 22-103 of 300 messages in 15 s, against 300 on Cyclone DDS or on a `SingleThreadedExecutor`
 (2026-12-03; archive `m4-lax-executor-*.log`). The generated runtime is kept, as it mirrors the
 C++ lax nodes and is sound on a working middleware; the build checks run the nodes on Cyclone DDS
-(`Ros2TestUtil.checkRmw`). Once the backport is released: run the checks on Fast DDS again, and
-drop the note in the design doc. Until then a lax Python user on Fast DDS needs
-`RMW_IMPLEMENTATION=rmw_cyclonedds_cpp`.
+(`Ros2TestUtil.checkRmw`). Strict Python nodes, on the same executor, are not affected: the strict
+consumer handled 281-300 of 300 at no load on Fast DDS (2026-12-07; archive `m7-strict-fastdds.log`).
+Until the backport is released, the generated Makefile of a workspace with lax Python nodes exports
+`RMW_IMPLEMENTATION ?= rmw_cyclonedds_cpp`, and its readme explains why (milestone 7,
+`Generator.laxPythonRmw`). Once it is released: run the checks on Fast DDS again, and drop the
+Makefile default, the readme's Middleware section, the note in the design doc and the notes in the
+HAMR website's ROS 2 chapters (component development and build and run).
 
 ## Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)
 
