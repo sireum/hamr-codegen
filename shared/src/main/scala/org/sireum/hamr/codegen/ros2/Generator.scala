@@ -672,11 +672,25 @@ object Generator {
       endPrefix = "#",
       optEndSuffix = None())
 
+    // The package exports its compile commands by default (Makefile and Ninja generators), which
+    // editors (the VS Code C/C++ extension, clangd) read for include paths: the interfaces package's
+    // generated message headers are only on the compiler's include path, under install/.  colcon
+    // also merges the packages' files into build/compile_commands.json.  On a fresh build tree,
+    // project() creates the CMAKE_EXPORT_COMPILE_COMMANDS cache entry, empty unless the environment
+    // variable of that name seeds it, so a non-FORCE cache default would never apply.  The guard
+    // instead sets the variable only while its value is empty, so an explicit ON or OFF (-D, a
+    // colcon mixin, a toolchain, or the environment variable on a fresh tree) still wins.
     val setupFileBody =
       st"""cmake_minimum_required(VERSION 3.8)
           |project(${top_level_package_nameT})
           |
           |${CommentTemplate.invertedMarkerComment_hash}
+          |
+          |# Export compile commands (build/${top_level_package_nameT}/compile_commands.json with colcon's default
+          |# layout) for editors' include paths, unless the build sets CMAKE_EXPORT_COMPILE_COMMANDS itself
+          |if("$${CMAKE_EXPORT_COMPILE_COMMANDS}" STREQUAL "")
+          |    set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+          |endif()
           |
           |if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
           |    add_compile_options(-Wall -Wextra -Wpedantic)
@@ -6395,6 +6409,15 @@ object Generator {
             |  `src/${ros2PkgName}/include/${ros2PkgName}/user_headers/<node>_src.hpp`.  Regenerating
             |  rewrites that header except the block between its markers, where your own declarations
             |  (fields, helper methods) go."""
+      notes = notes :+
+        st"""- Editors find the include paths, including those of the generated message headers under
+            |  `install/`, in the compile commands that the package exports by default and colcon
+            |  collects in `build/compile_commands.json` (with colcon's default build folder; build
+            |  once before opening the code).  clangd finds that file by itself.  For the VS Code
+            |  C/C++ extension, with this folder open, set
+            |  `"C_Cpp.default.compileCommands": "$${workspaceFolder}/build/compile_commands.json"`
+            |  in `.vscode/settings.json` (a folder above it opened instead: adjust the path).  To turn
+            |  the export off, build with `--cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=OFF`."""
     }
     if (hasMicroRos) {
       notes = notes :+

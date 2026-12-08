@@ -25,6 +25,8 @@
 
   * Makefile fixes: ``build`` and the launch targets chain their steps with ``&&``, so a failed ``colcon build`` stops the target instead of reporting success and launching stale binaries; the workspace paths (``$(CURDIR)``, ``MICROROS_WS``) are quoted, so a path with spaces works; ``microros-config`` no longer reports a backup of an existing ``colcon.meta`` and overwrites it when the backup copy failed; and the readme describes ``make stop`` as what it is, a ``pkill`` by command line
 
+  * The C++ node package's ``CMakeLists.txt`` turns on ``CMAKE_EXPORT_COMPILE_COMMANDS`` unless the build gave it a value (so ``-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF`` still wins), so that with the Makefile and Ninja generators the package's compile commands are exported, and colcon collects them in ``build/compile_commands.json``.  Editors read their include paths from that file: the generated message headers are only on the compiler's include path, under ``install/``, so the VS Code C/C++ extension used to report the user code's ``#include`` of them as unresolved.  The readme's Application Code section says how to point the C/C++ extension at the file (clangd finds it by itself).  The ``CMakeLists.txt`` is regenerated, so existing workspaces get the export on their next regeneration; the readme, generated once, does not change in them
+
   * CI runs ``Ros2Tests`` in a Linux matrix row of its own with Cyclone DDS, turtlesim and the ament linters, building the Python cases and checking them in running graphs against their C++ twins: dispatch semantics, timer periods, topic parity, regeneration and ``colcon test``
 
 **Backward Incompatibilities**
