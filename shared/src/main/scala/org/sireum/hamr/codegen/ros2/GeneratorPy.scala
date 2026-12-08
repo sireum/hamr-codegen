@@ -1656,6 +1656,21 @@ object GeneratorPy {
     return putMsgCode
   }
 
+  // The base __init__'s default for an incoming data port (indented 8 there), with the arguments on
+  // a line of their own when the call would pass pyMaxLineLength.  It calls the base class's own
+  // init_<port> (baseClassName.init_<port>(self, ...)) rather than self.init_<port>: an override in
+  // the user subclass must not run from super().__init__(), before the subclass's __init__ has set
+  // anything up.
+  def genPyDataPortDefault(baseClassName: String, inDataPort: AadlPort, portType: String): ST = {
+    val call = s"${baseClassName}.init_${inDataPort.identifier}(self, ${portType}())"
+    if (8 + call.size <= pyMaxLineLength) {
+      return st"$call"
+    }
+    return st"""${baseClassName}.init_${inDataPort.identifier}(
+               |    self, ${portType}()
+               |)"""
+  }
+
   def genPyDataPortInitializer(inDataPort: AadlPort): ST = {
     val portName = inDataPort.identifier
 
@@ -2263,6 +2278,8 @@ object GeneratorPy {
 
     var inMsgVars: ISZ[ST] = IS()
     var outMsgVars: ISZ[ST] = IS()
+    // The default value of each incoming data port, set at the end of the base __init__ (see below)
+    var dataPortDefaults: ISZ[ST] = IS()
 
     // Infrastructure-realized ports (an out rosout) get no data-plane code, as in C++
     val ports: ISZ[AadlPort] = Generator.generatedPorts(component)
@@ -2274,6 +2291,7 @@ object GeneratorPy {
         if (p.direction == Direction.In) {
           if (p.isInstanceOf[AadlDataPort]) {
             dataPortInitializers = dataPortInitializers :+ genPyDataPortInitializerStrict(p, nodeName, portDatatype)
+            dataPortDefaults = dataPortDefaults :+ genPyDataPortDefault(nodeName, p, portDatatype)
           }
 
           if (invertTopicBinding) {
@@ -2349,6 +2367,7 @@ object GeneratorPy {
         if (p.direction == Direction.In) {
           if (p.isInstanceOf[AadlDataPort]) {
             dataPortInitializers = dataPortInitializers :+ genPyDataPortInitializer(p)
+            dataPortDefaults = dataPortDefaults :+ genPyDataPortDefault(nodeName, p, portDatatype)
           }
 
           if (invertTopicBinding) {
@@ -2499,6 +2518,23 @@ object GeneratorPy {
         st"""${fileBody}
            |        # Used by sendOutputs
            |        ${genPyOutPortTupleVector(outPortNames)}"""
+    }
+
+    // Every incoming data port gets a default (value-initialized) message here, last in __init__ (after
+    // the holders and queues above exist), so a get_<port> in a compute entry point never returns
+    // None or reads an empty queue, including for a data port added to the model after the user code
+    // file was first written (that file is never overwritten, so it lacks an init_<port> call for such
+    // a port).  In strict mode the default is a fallback in the incoming queue: unless a user
+    // init_<port> call or an arriving message replaces it first, the first dispatch moves it to the
+    // application queue.  A get_<port> in initialize() still finds that queue empty, but reading
+    // inputs in the initialize entry point is outside HAMR's semantics.  The user's initialize(),
+    // which runs after this __init__, may still override a default through init_<port>.
+    if (dataPortDefaults.size > 0) {
+      fileBody =
+        st"""${fileBody}
+            |        # Default values for incoming data ports; initialize() may override them
+            |        ${(dataPortDefaults, "\n")}
+          """
     }
 
     if (dataPortInitializers.size > 0) {
@@ -2877,7 +2913,8 @@ object GeneratorPy {
 
     val initializeBody: ST =
       if (inDataPortInitializers.size != 0)
-        st"""# Initialize the node's incoming data port values here
+        st"""# Optional: override the default-constructed values of the node's incoming data ports.
+            |# The generated base __init__ already gives every incoming data port a default value.
             |${(inDataPortInitializers, "\n")}"""
       else st"# Initialize the node's incoming data port values here"
 

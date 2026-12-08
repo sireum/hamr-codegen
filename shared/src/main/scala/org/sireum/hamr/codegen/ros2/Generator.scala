@@ -3561,7 +3561,8 @@ object Generator {
     if (inDataPortInitializers.size != 0) {
       fileBody =
         st"""${fileBody}
-          |    // Initialize the node's incoming data port values here
+          |    // Optional: override the default-constructed values of the node's incoming data ports.
+          |    // The generated constructor already gives every incoming data port a default value.
           |    ${(inDataPortInitializers, "\n")}"""
     }
 
@@ -3598,9 +3599,33 @@ object Generator {
     return initializers
   }
 
-  def genCppNodeRunnerFile(packageName: String, component: AadlThread): (ISZ[String], ST, B, ISZ[Marker]) = {
+  // The node's constructor, regenerated on every run.  Before the initialize entry point it gives every
+  // incoming data port a default (value-initialized) message through init_<port>, so a get_<port> in
+  // a compute entry point never sees an empty holder or queue, including for a data port added to the
+  // model after the user code file was first written (that file is never overwritten, so it lacks an
+  // init_<port> call for such a port).  In strict mode the default is a fallback in the incoming
+  // queue: unless a user init_<port> call or an arriving message replaces it first, the first dispatch
+  // (receiveInputs) moves it to the application queue.  A get_<port> in initialize() still reads the
+  // empty application queue, but reading inputs in the initialize entry point is outside HAMR's
+  // semantics.  An
+  // init_<port> call in the user's initialize() still overrides the default: in lax mode it replaces
+  // the holder, and in strict mode enqueue keeps only the newest value.
+  def genCppNodeRunnerFile(packageName: String, component: AadlThread,
+                           datatypeMap: Map[AadlType, Ros2Datatype], reporter: Reporter): (ISZ[String], ST, B, ISZ[Marker]) = {
     val nodeName = genNodeName(component)
     val fileName = genCppNodeRunnerName(nodeName)
+
+    val defaultInits: ISZ[ST] =
+      for (p <- generatedPorts(component) if p.direction == Direction.In && p.isInstanceOf[AadlDataPort]) yield
+        st"init_${p.identifier}(${genPortDatatype(p, packageName, datatypeMap, reporter)}());"
+
+    val defaultInitsOpt: Option[ST] =
+      if (defaultInits.isEmpty) None()
+      else Some(
+        st"""// Default values for incoming data ports; initialize() may override them
+            |${(defaultInits, "\n")}
+            |
+            |""")
 
     val fileBody =
       st"""#include "${packageName}/user_headers/${nodeName}${cpp_src_node_header_name_suffix}"
@@ -3609,7 +3634,7 @@ object Generator {
           |
           |${nodeName}::${nodeName}() : ${nodeName}_base()
           |{
-          |    // Invoke initialize entry point
+          |    ${defaultInitsOpt}// Invoke initialize entry point
           |    initialize();
           |
           |    LOG_INFO("${nodeName} infrastructure set up");
@@ -3651,7 +3676,7 @@ object Generator {
       cpp_files =
         cpp_files :+ genCppUserNodeCppFile(top_level_package_nameT, comp, datatypeMap, hasConverterFiles, strictAADLMode, reporter)
       cpp_files =
-        cpp_files :+ genCppNodeRunnerFile(top_level_package_nameT, comp)
+        cpp_files :+ genCppNodeRunnerFile(top_level_package_nameT, comp, datatypeMap, reporter)
     }
 
     return cpp_files
@@ -6543,7 +6568,7 @@ object Generator {
             |  **Step 2 — build the firmware workspace** (copy-paste as-is once `MICROROS_WS` is set):
             |
             |  ```bash
-            |  mkdir -p ${dollar}MICROROS_WS && cd ${dollar}MICROROS_WS
+            |  mkdir -p "${dollar}MICROROS_WS" && cd "${dollar}MICROROS_WS"
             |  source /opt/ros/${dollar}ROS_DISTRO/setup.bash
             |
             |  # 1. Add micro_ros_setup and build it
@@ -6575,22 +6600,27 @@ object Generator {
             || Target | Description |
             ||---|---|
             || `make build` | Build the micro-ROS app in `MICROROS_WS` and the ROS2 packages here |
-            || `make launch` | Build, then bring the system up with `ros2 launch` (Python launch file) |
-            || `make launch-py` | Same as `make launch` |
-            || `make launch-xml` | Build, then bring the system up using the XML launch file instead |
-            || `make` | Build everything and launch all nodes in separate terminals |
-            || `make run` | Same as `make` |
-            || `make stop` | Kill all running nodes |
+            || `make` | Same as `make build` |
+            || `make launch` | Build, then bring the system up with `ros2 launch` (Python launch file) in this terminal |
+            || `make launch-xml` | Same as `make launch`, using the XML launch file |
+            || `make launch-terminals` | Build, then start the agent and each node in a terminal window of its own |
+            || `make stop` | Send SIGTERM to processes whose command line matches the micro-ROS agent (`micro_ros_agent udp4`) or the nodes' `ros2 run` commands; the match is not limited to this workspace or ROS domain |
             || `make clean` | Remove local build artifacts and copied packages from `MICROROS_WS` |
             || `make microros-config` | Apply `microros_apps/colcon.meta` to `MICROROS_WS` and rebuild the micro-ROS stack (see below) |
             |
-            |`make launch` and `make run` are alternatives: the launch targets start everything from
-            |one launch file in the foreground, `run` opens a terminal per node.  Set launch
-            |arguments with `LAUNCH_ARGS`, and pick a different launch file with `LAUNCH_FILE`:
+            |`make launch` and `make launch-terminals` both bring up the whole system.  `launch` runs
+            |one launch file in the foreground, with every node's output in this terminal; Ctrl-C
+            |stops it.  `launch-terminals` opens a window per node in `NODE_TERMINAL`
+            |(`gnome-terminal`, the default, or `terminator`); `make stop` sends SIGTERM to
+            |processes whose command line matches the agent or the nodes (see the table), and child
+            |processes whose own command line does not match can keep running.  `make run`, its
+            |former name, still works.  Set launch arguments with `LAUNCH_ARGS`, and pick a different
+            |launch file with `LAUNCH_FILE`:
             |
             |```bash
             |make launch LAUNCH_ARGS="log_file:=run1.txt"
             |make launch LAUNCH_FILE=${launchStem}_ros2
+            |make launch-terminals NODE_TERMINAL=terminator
             |```
             |
             |## Firmware Configuration
@@ -6635,13 +6665,13 @@ object Generator {
             |colcon passes `cmake-args` through in order and CMake takes the last occurrence.
             |
             |`create_firmware_ws.sh` seeds that same path with micro-ROS's stock profile, and
-            |`MICROROS_WS` is shared across projects, so `make microros-config` renames any
-            |`colcon.meta` already there to `colcon.meta.bak` rather than discarding it.  The stock
-            |profile it displaces sizes the `RMW_UXRCE_MAX_*` pools generously and enables
-            |`UCLIENT_PROFILE_MULTITHREAD`; the generated one sizes the pools from your model and
-            |turns multithreading off, since a generated node drives its XRCE session from a single
-            |thread.  If you maintain your own firmware configuration, merge the two rather than
-            |letting one replace the other.
+            |`MICROROS_WS` is shared across projects, so when a different `colcon.meta` is already
+            |there, `make microros-config` first copies it to `colcon.meta.bak` (and stops if that
+            |copy fails), then replaces it.  The stock profile it displaces sizes the
+            |`RMW_UXRCE_MAX_*` pools generously and enables `UCLIENT_PROFILE_MULTITHREAD`; the
+            |generated one sizes the pools from your model and turns multithreading off, since a
+            |generated node drives its XRCE session from a single thread.  If you maintain your own
+            |firmware configuration, merge the two rather than letting one replace the other.
             |
             |### On a host workspace the `rcl` entry is inert
             |
@@ -6678,12 +6708,12 @@ object Generator {
             |Run from this directory. Requires `MICROROS_WS` to be set to the firmware workspace above.
             |
             |```bash
-            |source /opt/ros/${dollar}ROS_DISTRO/setup.bash && source ${dollar}MICROROS_WS/install/setup.bash
+            |source /opt/ros/${dollar}ROS_DISTRO/setup.bash && source "${dollar}MICROROS_WS/install/setup.bash"
             |
             |# Copy the interfaces and microROS app into the firmware workspace and build them
-            |cp -r src/${interfacesPkgName} ${dollar}MICROROS_WS/src/
-            |cp -r microros_apps/${microrosPkgName} ${dollar}MICROROS_WS/src/
-            |cd ${dollar}MICROROS_WS && colcon build --packages-select ${interfacesPkgName} ${microrosPkgName}
+            |cp -r src/${interfacesPkgName} "${dollar}MICROROS_WS/src/"
+            |cp -r microros_apps/${microrosPkgName} "${dollar}MICROROS_WS/src/"
+            |cd "${dollar}MICROROS_WS" && colcon build --packages-select ${interfacesPkgName} ${microrosPkgName}
             |
             |# Build the ROS2 packages from this workspace
             |cd - && colcon build
@@ -6695,13 +6725,13 @@ object Generator {
             |Each terminal requires:
             |
             |```bash
-            |source /opt/ros/${dollar}ROS_DISTRO/setup.bash && source ${dollar}MICROROS_WS/install/setup.bash
+            |source /opt/ros/${dollar}ROS_DISTRO/setup.bash && source "${dollar}MICROROS_WS/install/setup.bash"
             |```
             |
             |Terminals running ROS2 nodes also need:
             |
             |```bash
-            |${sourceBlock("source <path-to-this-workspace>/install/setup.bash")}
+            |${sourceBlock("source \"<path-to-this-workspace>/install/setup.bash\"")}
             |```
             |
             |Start the agent before the microROS node(s).
@@ -6753,20 +6783,24 @@ object Generator {
             || Target | Description |
             ||---|---|
             || `make build` | Build the ROS2 packages |
-            || `make launch` | Build, then bring the system up with `ros2 launch` (Python launch file) |
-            || `make launch-py` | Same as `make launch` |
-            || `make launch-xml` | Build, then bring the system up using the XML launch file instead |
-            || `make` | Build and launch all nodes in separate terminals |
-            || `make run` | Same as `make` |
-            || `make stop` | Kill all running nodes |
+            || `make` | Same as `make build` |
+            || `make launch` | Build, then bring the system up with `ros2 launch` (Python launch file) in this terminal |
+            || `make launch-xml` | Same as `make launch`, using the XML launch file |
+            || `make launch-terminals` | Build, then start each node in a terminal window of its own |
+            || `make stop` | Send SIGTERM to processes whose command line matches the nodes' `ros2 run` commands; the match is not limited to this workspace or ROS domain |
             || `make clean` | Remove build artifacts |
             |
-            |`make launch` and `make run` are alternatives: the launch targets start everything from
-            |one launch file in the foreground, `run` opens a terminal per node.  Set launch
-            |arguments with `LAUNCH_ARGS`:
+            |`make launch` and `make launch-terminals` both bring up the whole system.  `launch` runs
+            |one launch file in the foreground, with every node's output in this terminal; Ctrl-C
+            |stops it.  `launch-terminals` opens a window per node in `NODE_TERMINAL`
+            |(`gnome-terminal`, the default, or `terminator`); `make stop` sends SIGTERM to
+            |processes whose command line matches the nodes (see the table), and child processes
+            |whose own command line does not match can keep running.  `make run`, its former name,
+            |still works.  Set launch arguments with `LAUNCH_ARGS`:
             |
             |```bash
             |make launch LAUNCH_ARGS="log_file:=run1.txt"
+            |make launch-terminals NODE_TERMINAL=terminator
             |```
             |
             |$appCode
@@ -6808,8 +6842,9 @@ object Generator {
   @strictpure def defaultLaunchStem(systemComponents: ISZ[AadlSystem]): String =
     if (systemComponents.isEmpty) "" else systemComponents(0).identifier
 
-  // launch-py and launch-xml run the same system through the two generated formats; `launch` is
-  // the one to reach for, and picks Python.  Both take LAUNCH_ARGS so parameters and remappings can
+  // launch and launch-xml run the same system through the two generated formats; `launch` is the
+  // one to reach for, and picks Python.  launch-py is kept as an alias of launch for scripts that
+  // name it.  Both take LAUNCH_ARGS so parameters and remappings can
   // be set without editing the launch file, and LAUNCH_FILE so the ROS2-only half (or another
   // system) can be started instead of the whole thing.
   //
@@ -6846,19 +6881,58 @@ object Generator {
           |BRINGUP_PKG := ${bringupPkgRef}
           |
           |# Both formats are generated from the same model and launch the same system; pick
-          |# whichever you prefer to hand-edit.
-          |launch: launch-py
+          |# whichever you prefer to hand-edit.  Either runs every node from one launch file in
+          |# this terminal, with all nodes' output here; Ctrl-C stops them.
+          |launch: build
+          |${tab}bash -c "${sourceLine} && ros2 launch $$(BRINGUP_PKG) $$(LAUNCH_FILE).launch.py $$(LAUNCH_ARGS)"
           |
-          |launch-py: build
-          |${tab}bash -c "${sourceLine}; ros2 launch $$(BRINGUP_PKG) $$(LAUNCH_FILE).launch.py $$(LAUNCH_ARGS)"
+          |# Alias of launch
+          |launch-py: launch
           |
           |launch-xml: build
-          |${tab}bash -c "${sourceLine}; ros2 launch $$(BRINGUP_PKG) $$(LAUNCH_FILE).launch.xml $$(LAUNCH_ARGS)"
+          |${tab}bash -c "${sourceLine} && ros2 launch $$(BRINGUP_PKG) $$(LAUNCH_FILE).launch.xml $$(LAUNCH_ARGS)"
           |""")
   }
 
+  // The terminal program launch-terminals opens one window per node in.  NODE_TERMINAL rather than
+  // TERMINAL, which some desktop setups already export for their own use.  The supported programs
+  // take --title alike but differ in the flag before the command (gnome-terminal --, terminator
+  // -x).  terminator gets --no-dbus: with D-Bus, a terminator already running receives the -x
+  // arguments joined into one string and runs that through a shell, which loses the quoting around
+  // the bash -c command.  A terminator without D-Bus stays in the foreground, so it is put in the
+  // background.  check-terminal
+  // reports an unsupported or missing program instead of letting every node fail to start.
+  def genMakefileTerminalVars(): ST = {
+    return (
+      st"""# The terminal program `make launch-terminals` opens one window per node in:
+          |# gnome-terminal (the default) or terminator, e.g.
+          |#   make launch-terminals NODE_TERMINAL=terminator
+          |# `make launch` needs no terminal program.
+          |NODE_TERMINAL ?= gnome-terminal
+          |TERMINAL_EXEC_gnome-terminal := --
+          |TERMINAL_EXEC_terminator     := --no-dbus -x
+          |TERMINAL_BG_terminator       := &
+          |TERMINAL_EXEC = $$(TERMINAL_EXEC_$$(NODE_TERMINAL))
+          |TERMINAL_BG   = $$(TERMINAL_BG_$$(NODE_TERMINAL))""")
+  }
+
+  def genMakefileCheckTerminal(tab: String): ST = {
+    return (
+      st"""check-terminal:
+          |${tab}@test -n "$$(TERMINAL_EXEC)" || { echo "ERROR: NODE_TERMINAL=$$(NODE_TERMINAL) is not supported; use gnome-terminal or terminator, or run 'make launch', which needs no terminal program."; exit 1; }
+          |${tab}@command -v $$(NODE_TERMINAL) >/dev/null 2>&1 || { echo "ERROR: $$(NODE_TERMINAL) is not installed.  Run 'make launch', which starts all nodes in this terminal, or set NODE_TERMINAL to gnome-terminal or terminator."; exit 1; }""")
+  }
+
+  // One node's window in launch-terminals
+  @strictpure def genMakefileTerminalLine(tab: String, title: String, command: String): ST =
+    st"""${tab}$$(NODE_TERMINAL) --title="$title" $$(TERMINAL_EXEC) bash -c "$command; exec bash" $$(TERMINAL_BG)"""
+
   // nodesLanguage and strictMode as for genReadme: a workspace of lax Python nodes runs on
-  // laxPythonRmw unless the environment or the make command line names another middleware
+  // laxPythonRmw unless the environment or the make command line names another middleware.
+  //
+  // Targets: `make` only builds.  launch (ros2 launch, one terminal) and launch-terminals (one
+  // window per node) are the two ways to bring the system up; run is a deprecated alias of
+  // launch-terminals, the name it had before.
   def genMakefile(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, strictMode: B,
                   ros2Threads: ISZ[AadlThread],
                   microRosThreads: ISZ[AadlThread],
@@ -6896,13 +6970,16 @@ object Generator {
       if (microRosThreads.nonEmpty) {
         val runLines: ISZ[ST] =
           ISZ[ST](
-            st"""${tab}gnome-terminal --title="[agent] micro-XRCE-DDS" -- bash -c "$$(SOURCE_BASE); ros2 run micro_ros_agent micro_ros_agent udp4 --port 8888; exec bash"""",
+            genMakefileTerminalLine(tab, "[agent] micro-XRCE-DDS",
+              "$(SOURCE_BASE) && ros2 run micro_ros_agent micro_ros_agent udp4 --port 8888"),
             st"${tab}sleep 2"
           ) ++
           (for (t <- microRosThreads) yield
-            st"""${tab}gnome-terminal --title="[microROS] ${genExecutableFileName(genNodeName(t))}" -- bash -c "$$(SOURCE_BASE); RMW_IMPLEMENTATION=rmw_microxrcedds ros2 run $$(MICROROS_PKG) ${genExecutableFileName(genNodeName(t))} $$(ROS_ARGS); exec bash"""") ++
+            genMakefileTerminalLine(tab, s"[microROS] ${genExecutableFileName(genNodeName(t))}",
+              s"$$(SOURCE_BASE) && RMW_IMPLEMENTATION=rmw_microxrcedds ros2 run $$(MICROROS_PKG) ${genExecutableFileName(genNodeName(t))} $$(ROS_ARGS)")) ++
           (for (t <- ros2Threads) yield
-            st"""${tab}gnome-terminal --title="[ROS2] ${genExecutableFileName(genNodeName(t))}" -- bash -c "$$(SOURCE_BASE); $$(SOURCE_LOCAL); ros2 run $$(ROS2_PKG) ${genExecutableFileName(genNodeName(t))} $$(ROS_ARGS); exec bash"""")
+            genMakefileTerminalLine(tab, s"[ROS2] ${genExecutableFileName(genNodeName(t))}",
+              s"$$(SOURCE_BASE) && $$(SOURCE_LOCAL) && ros2 run $$(ROS2_PKG) ${genExecutableFileName(genNodeName(t))} $$(ROS_ARGS)"))
 
         val stopLines: ISZ[ST] =
           ISZ[ST](st"${tab}-pkill -f 'micro_ros_agent udp4' 2>/dev/null || true") ++
@@ -6918,17 +6995,22 @@ object Generator {
             |INTERFACES_PKG := ${genInterfacesPackageName(modelName)}
             |MICROROS_PKG   := ${microrosPkgName}
             |
-            |# Extra rcl arguments appended to every `ros2 run` below, e.g.
-            |#   make run ROS_ARGS="--ros-args -p log_file_name:=uros-demo.txt"
+            |# Extra rcl arguments appended to every `ros2 run` of launch-terminals, e.g.
+            |#   make launch-terminals ROS_ARGS="--ros-args -p log_file_name:=uros-demo.txt"
             |# Node parameters must be declared by the node before a value here takes effect.
             |$rosArgsBlock
             |
-            |SOURCE_BASE  := source /opt/ros/$$$${ROS_DISTRO}/setup.bash && source $$(MICROROS_WS)/install/setup.bash
-            |SOURCE_LOCAL := source $$(CURDIR)/install/setup.bash
+            |# The workspace paths are single-quoted, since these lines run inside bash -c "...": a path
+            |# with spaces must reach the inner shell as one word.
+            |SOURCE_BASE  := source /opt/ros/$$$${ROS_DISTRO}/setup.bash && source '$$(MICROROS_WS)/install/setup.bash'
+            |SOURCE_LOCAL := source '$$(CURDIR)/install/setup.bash'
             |
-            |.PHONY: all build build-microros build-ros2 microros-config run launch launch-py launch-xml stop clean check-ros2
+            |${genMakefileTerminalVars()}
             |
-            |all: run
+            |.PHONY: all build build-microros build-ros2 microros-config launch launch-py launch-xml launch-terminals run stop clean check-ros2 check-terminal
+            |
+            |# `make` only builds; `make launch` or `make launch-terminals` brings the system up
+            |all: build
             |
             |build: check-ros2 build-microros build-ros2
             |
@@ -6963,11 +7045,11 @@ object Generator {
             |# getopts rejects --cmake-force-configure as an illegal option.
             |microros-config: check-ros2
             |	@if [ -f "$$(MICROROS_WS)/src/colcon.meta" ] && ! cmp -s "$$(MICROROS_WS)/src/colcon.meta" microros_apps/colcon.meta; then \
-            |	  cp "$$(MICROROS_WS)/src/colcon.meta" "$$(MICROROS_WS)/src/colcon.meta.bak"; \
+            |	  cp "$$(MICROROS_WS)/src/colcon.meta" "$$(MICROROS_WS)/src/colcon.meta.bak" && \
             |	  echo "Backed up existing src/colcon.meta to src/colcon.meta.bak"; \
             |	fi
-            |	cp microros_apps/colcon.meta $$(MICROROS_WS)/src/colcon.meta
-            |	cd $$(MICROROS_WS) && bash -c "$$(SOURCE_BASE); ros2 run micro_ros_setup build_firmware.sh -- -- --cmake-force-configure"
+            |	cp microros_apps/colcon.meta "$$(MICROROS_WS)/src/colcon.meta"
+            |	cd "$$(MICROROS_WS)" && bash -c "$$(SOURCE_BASE) && ros2 run micro_ros_setup build_firmware.sh -- -- --cmake-force-configure"
             |	@echo "Firmware rebuilt with microros_apps/colcon.meta. Re-run 'make build' to rebuild the app packages against it."
             |
             |check-ros2:
@@ -6981,30 +7063,39 @@ object Generator {
             |# that workspace chained into MICROROS_WS permanently, for every project that uses it
             |# afterwards.  Clearing just one of the two variables is not enough; both seed the chain.
             |build-microros:
-            |	cp -r src/$$(INTERFACES_PKG) $$(MICROROS_WS)/src/
-            |	cp -r microros_apps/$$(MICROROS_PKG) $$(MICROROS_WS)/src/
-            |	cd $$(MICROROS_WS) && env -i HOME="$$$$HOME" PATH="$$$$PATH" ROS_DISTRO="$$$${ROS_DISTRO}" \
-            |	  bash --noprofile --norc -c "$$(SOURCE_BASE); colcon build --packages-select $$(INTERFACES_PKG) $$(MICROROS_PKG)"
+            |	cp -r src/$$(INTERFACES_PKG) "$$(MICROROS_WS)/src/"
+            |	cp -r microros_apps/$$(MICROROS_PKG) "$$(MICROROS_WS)/src/"
+            |	cd "$$(MICROROS_WS)" && env -i HOME="$$$$HOME" PATH="$$$$PATH" ROS_DISTRO="$$$${ROS_DISTRO}" \
+            |	  bash --noprofile --norc -c "$$(SOURCE_BASE) && colcon build --packages-select $$(INTERFACES_PKG) $$(MICROROS_PKG)"
             |
             |build-ros2:
-            |	bash -c "$$(SOURCE_BASE); colcon build; $$(SOURCE_LOCAL)"
+            |	bash -c "$$(SOURCE_BASE) && colcon build && $$(SOURCE_LOCAL)"
             |
-            |run: build
+            |${genMakefileCheckTerminal(tab)}
+            |
+            |# Starts the agent and every node in a terminal window of its own; `make stop` sends SIGTERM to
+            |# processes matching their command lines (see the readme)
+            |launch-terminals: check-terminal build
             |${(runLines, "\n")}
-            |	@echo "Nodes launched. Run 'make stop' to kill them."
-            |${genMakefileLaunchTargets(launchStem, ros2PkgName, bringupPkgName, "$(SOURCE_BASE); $(SOURCE_LOCAL)", tab)}
+            |	@echo "Nodes launched. 'make stop' sends SIGTERM to processes matching their command lines."
+            |
+            |# Deprecated: the former name of launch-terminals
+            |run: launch-terminals
+            |	@echo "Note: 'make run' is deprecated; use 'make launch-terminals'."
+            |${genMakefileLaunchTargets(launchStem, ros2PkgName, bringupPkgName, "$(SOURCE_BASE) && $(SOURCE_LOCAL)", tab)}
             |stop:
             |${(stopLines, "\n")}
             |
             |clean:
             |	rm -rf build install log
-            |	rm -rf $$(MICROROS_WS)/src/$$(INTERFACES_PKG) $$(MICROROS_WS)/src/$$(MICROROS_PKG)
-            |	rm -rf $$(MICROROS_WS)/build/$$(INTERFACES_PKG) $$(MICROROS_WS)/build/$$(MICROROS_PKG)
-            |	rm -rf $$(MICROROS_WS)/install/$$(INTERFACES_PKG) $$(MICROROS_WS)/install/$$(MICROROS_PKG)
+            |	rm -rf "$$(MICROROS_WS)/src/$$(INTERFACES_PKG)" "$$(MICROROS_WS)/src/$$(MICROROS_PKG)"
+            |	rm -rf "$$(MICROROS_WS)/build/$$(INTERFACES_PKG)" "$$(MICROROS_WS)/build/$$(MICROROS_PKG)"
+            |	rm -rf "$$(MICROROS_WS)/install/$$(INTERFACES_PKG)" "$$(MICROROS_WS)/install/$$(MICROROS_PKG)"
             """
       } else {
         val runLines: ISZ[ST] = for (t <- ros2Threads) yield
-          st"""${tab}gnome-terminal --title="[ROS2] ${genExecutableFileName(genNodeName(t))}" -- bash -c "source /opt/ros/$$$${ROS_DISTRO}/setup.bash && source $$(CURDIR)/install/setup.bash && ros2 run $$(ROS2_PKG) ${genExecutableFileName(genNodeName(t))} $$(ROS_ARGS); exec bash""""
+          genMakefileTerminalLine(tab, s"[ROS2] ${genExecutableFileName(genNodeName(t))}",
+            s"$$(SOURCE_ROS) && $$(SOURCE_LOCAL) && ros2 run $$(ROS2_PKG) ${genExecutableFileName(genNodeName(t))} $$(ROS_ARGS)")
 
         val stopLines: ISZ[ST] = for (t <- ros2Threads) yield
           st"${tab}-pkill -f 'ros2 run $$(ROS2_PKG) ${genExecutableFileName(genNodeName(t))}' 2>/dev/null || true"
@@ -7013,28 +7104,41 @@ object Generator {
             |
             |ROS2_PKG     := ${ros2PkgName}
             |SOURCE_ROS   := source /opt/ros/$$$${ROS_DISTRO}/setup.bash
-            |SOURCE_LOCAL := source $$(CURDIR)/install/setup.bash
+            |# The workspace path is single-quoted, since this line runs inside bash -c "...": a path with
+            |# spaces must reach the inner shell as one word.
+            |SOURCE_LOCAL := source '$$(CURDIR)/install/setup.bash'
             |
-            |# Extra rcl arguments appended to every `ros2 run` below, e.g.
-            |#   make run ROS_ARGS="--ros-args -p log_file_name:=uros-demo.txt"
+            |# Extra rcl arguments appended to every `ros2 run` of launch-terminals, e.g.
+            |#   make launch-terminals ROS_ARGS="--ros-args -p log_file_name:=uros-demo.txt"
             |# Node parameters must be declared by the node before a value here takes effect.
             |$rosArgsBlock
             |
-            |.PHONY: all build run launch launch-py launch-xml stop clean check-ros2
+            |${genMakefileTerminalVars()}
             |
-            |all: run
+            |.PHONY: all build launch launch-py launch-xml launch-terminals run stop clean check-ros2 check-terminal
+            |
+            |# `make` only builds; `make launch` or `make launch-terminals` brings the system up
+            |all: build
             |
             |check-ros2:
             |	@test -n "$$$${ROS_DISTRO}" || { echo "ERROR: ROS_DISTRO is not set. Source a ROS2 installation first (e.g., source /opt/ros/jazzy/setup.bash)."; exit 1; }
             |	@test -f "/opt/ros/$$$${ROS_DISTRO}/setup.bash" || { echo "ERROR: /opt/ros/$$$${ROS_DISTRO}/setup.bash not found."; exit 1; }
             |
             |build: check-ros2
-            |	bash -c "$$(SOURCE_ROS); colcon build; $$(SOURCE_LOCAL)"
+            |	bash -c "$$(SOURCE_ROS) && colcon build && $$(SOURCE_LOCAL)"
             |
-            |run: build
+            |${genMakefileCheckTerminal(tab)}
+            |
+            |# Starts every node in a terminal window of its own; `make stop` sends SIGTERM to processes
+            |# matching their command lines (see the readme)
+            |launch-terminals: check-terminal build
             |${(runLines, "\n")}
-            |	@echo "Nodes launched. Run 'make stop' to kill them."
-            |${genMakefileLaunchTargets(launchStem, ros2PkgName, bringupPkgName, "$(SOURCE_ROS); $(SOURCE_LOCAL)", tab)}
+            |	@echo "Nodes launched. 'make stop' sends SIGTERM to processes matching their command lines."
+            |
+            |# Deprecated: the former name of launch-terminals
+            |run: launch-terminals
+            |	@echo "Note: 'make run' is deprecated; use 'make launch-terminals'."
+            |${genMakefileLaunchTargets(launchStem, ros2PkgName, bringupPkgName, "$(SOURCE_ROS) && $(SOURCE_LOCAL)", tab)}
             |stop:
             |${(stopLines, "\n")}
             |

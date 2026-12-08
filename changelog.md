@@ -1,4 +1,4 @@
-*Last Updated 2026-12-07*
+*Last Updated 2026-12-08*
 
 <!-- begin pre-release -->
 # Pre-Release
@@ -19,6 +19,12 @@
 
   * C++ fixes found along the way: a lax sporadic node with event ports but no data inputs or outputs, a lax periodic node with an event port, and a strict node with no ports (``std::variant<>``) each generated code that did not compile.  Generated message, field and constant names are now checked for every node language against rosidl's naming rules, Python, C and C++17 keywords, the fields rosidl's Python classes define, and names equal ignoring case (the event ports' ``Empty`` included); such models used to produce an interfaces package that failed to build or import, or ``.msg`` files that overwrote each other on case-insensitive file systems
 
+  * Every incoming data port of a C++ or Python node now starts with a default-constructed message, set by regenerated code before the initialize entry point runs: in the C++ node's constructor (``<node>_runner.cpp``) and at the end of the Python base class's ``__init__``, in lax and strict mode alike.  ``get_<port>`` used to return a null ``SharedPtr`` or ``None`` (lax), or read an empty queue (strict), until the first message arrived, unless the user's ``initialize`` called ``init_<port>``; that call is generated once into the user file, so a data port added to the model later never got one.  In strict mode the default is the fallback a compute entry point sees from the first dispatch on, unless a user ``init_<port>`` call or an arriving message replaced it; reading inputs in the initialize entry point remains outside HAMR's semantics.  An ``init_<port>`` call in ``initialize`` still overrides the default.  The Python default calls the base class's ``init_<port>`` directly, so an override in the user subclass does not run before the subclass is set up.  micro-ROS nodes already started from a zeroed message buffer and are unchanged
+
+  * The Makefile's two ways of bringing the system up are named alike: ``make launch`` runs one launch file in the current terminal, and ``make launch-terminals`` (formerly ``make run``) opens a window per node.  The terminal program is ``NODE_TERMINAL``, ``gnome-terminal`` by default or ``terminator``, and ``launch-terminals`` stops with a clear error when it is unsupported or not installed, instead of every node failing to start.  ``make`` on its own now only builds.  ``make run`` (with a deprecation note) and ``make launch-py`` remain as aliases for existing scripts; the readme's target table lists only the new names, and its text mentions ``make run`` only as the former name.  ``terminator`` is started with ``--no-dbus``: through D-Bus, a terminator already running would receive the command as one string and lose its quoting.  The Makefile and readme are generated once, so existing workspaces keep theirs
+
+  * Makefile fixes: ``build`` and the launch targets chain their steps with ``&&``, so a failed ``colcon build`` stops the target instead of reporting success and launching stale binaries; the workspace paths (``$(CURDIR)``, ``MICROROS_WS``) are quoted, so a path with spaces works; ``microros-config`` no longer reports a backup of an existing ``colcon.meta`` and overwrites it when the backup copy failed; and the readme describes ``make stop`` as what it is, a ``pkill`` by command line
+
   * CI runs ``Ros2Tests`` in a Linux matrix row of its own with Cyclone DDS, turtlesim and the ament linters, building the Python cases and checking them in running graphs against their C++ twins: dispatch semantics, timer periods, topic parity, regeneration and ``colcon test``
 
 **Backward Incompatibilities**
@@ -26,6 +32,8 @@
   * **ROS2**
 
     * A model whose generated message, field or constant names break rosidl's rules, are keywords, or are equal ignoring case is now rejected, whatever the node language
+
+    * In a newly generated workspace, ``make`` with no target only builds; it used to build and open a terminal per node, which is now ``make launch-terminals`` (``make run`` still works, with a deprecation note)
 
 <details><summary>How to build</summary>
 
