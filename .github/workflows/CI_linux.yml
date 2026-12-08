@@ -101,10 +101,13 @@ jobs:
           dpkg -i /tmp/ros2-apt-source.deb
           apt-get update -y
           # Cyclone DDS: the Ros2Tests checks run the nodes on it (Ros2TestUtil.checkRmw; on Jazzy's
-          # Fast DDS lax Python nodes busy-loop, ros2/rmw_fastrtps#929).  turtlesim: the native-names
+          # Fast DDS lax Python nodes busy-loop, ros2/rmw_fastrtps#929).  Fast DDS itself, named
+          # explicitly: topic_parity_test.py's publisher census always runs on it (Cyclone DDS reports
+          # no publisher GUID), and with Cyclone requested apt satisfies ros-base's RMW dependency
+          # with Cyclone alone, leaving librmw_fastrtps_cpp.so out.  turtlesim: the native-names
           # and turtle-control models use its message types.  The ament linters and pytest: the
           # generated Python packages' colcon tests.
-          apt-get install ros-dev-tools ros-jazzy-ros-base ros-jazzy-rmw-cyclonedds-cpp ros-jazzy-turtlesim \
+          apt-get install ros-dev-tools ros-jazzy-ros-base ros-jazzy-rmw-cyclonedds-cpp ros-jazzy-rmw-fastrtps-cpp ros-jazzy-turtlesim \
             ros-jazzy-ament-flake8 ros-jazzy-ament-pep257 ros-jazzy-ament-copyright python3-pytest -y
       - name: Test
         env:
