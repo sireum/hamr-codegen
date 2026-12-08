@@ -78,6 +78,10 @@ jobs:
           # add verbose flag if workflow is restarted with "enable debug logging" checked or if requested
           # via workflow dispatch
           VERBOSE_DEBUG: ${{ ( runner.debug == '1' || inputs.verbose == '1' ) && ',verbose' || '' }}
+          # Sireum's GitHub client (GitHub_Ext.connectRepo) falls back to anonymous API
+          # access without it, and the ive test mode's IVE setup then hits the shared
+          # runner IP's rate limit ("Ran out of retries for URL: .../repos/sireum/kekinian").
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           export COURSIER_CACHE=$GITHUB_WORKSPACE/cache/coursier
           cd $GITHUB_WORKSPACE
