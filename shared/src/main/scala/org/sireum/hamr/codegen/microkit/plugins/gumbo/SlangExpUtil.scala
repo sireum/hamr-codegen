@@ -647,7 +647,7 @@ object SlangExpUtil {
 
         case exp: Exp.BinaryTemporal =>
           val op = convertBinaryTemporalOp(exp.op)
-          return st"(${nestedRewriteExp(exp.left, sep)} $op${exp.intvl} ${nestedRewriteExp(exp.right, sep)})"
+          return st"((${nestedRewriteExp(exp.left, sep)}) $op${exp.intvl} (${nestedRewriteExp(exp.right, sep)}))"
 
         case exp: Exp.QuantRange =>
           assert (exp.fun.params.size == 1 && exp.fun.params(0).idOpt.nonEmpty, "only expecting a single named quantified variable")
