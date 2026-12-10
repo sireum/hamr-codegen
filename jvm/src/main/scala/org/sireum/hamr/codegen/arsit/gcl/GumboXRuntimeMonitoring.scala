@@ -453,6 +453,27 @@ object GumboXRuntimeMonitoring {
 
     rm_Container = rm_Container(testSuiteCases = rm_Container.testSuiteCases :+ testSuiteCase)
 
+    // A sporadic dispatch runs several handlers and releases their outputs once, after the last
+    // one, but the monitor observes each handler separately.  So that a handler's post-state shows
+    // only the event outputs it put itself, pre_compute records each outgoing event port's put count
+    // (Art.outPortPutCount) and the post-state shows an event output only if its count has changed.
+    // Nothing staged for release is moved or re-stamped, so a handler that throws loses nothing.
+    val ownEventPorts: ISZ[GumboXGenUtil.GGPortParam] =
+      if (component.isSporadic()) containers.outEventPorts else ISZ()
+    val putCountPrefix: String = "putCountAtPre_"
+    val putCountDecls: Option[ST] =
+      if (ownEventPorts.isEmpty) None()
+      else Some(st"""// put counts of the outgoing event ports when the current handler started (see ${postComputeMethodName})
+                     |${(for (p <- ownEventPorts) yield st"var ${putCountPrefix}${p.name}: Z = 0", "\n")}""")
+    val recordPutCounts: Option[ST] =
+      if (ownEventPorts.isEmpty) None()
+      else Some(st"""// record the outgoing event ports' put counts, so ${postComputeMethodName} shows only this handler's events
+                     |${(for (p <- ownEventPorts) yield st"${putCountPrefix}${p.name} = Art.outPortPutCount(${p.archPortId})", "\n")}
+                     |""")
+    val observeComputePost: ST =
+      if (ownEventPorts.isEmpty) containers.observePostState_wL()
+      else containers.observePostState_wL_ownEvents(putCountPrefix)
+
     val epCompanionExt =
       st"""// #Sireum
           |
@@ -468,6 +489,7 @@ object GumboXRuntimeMonitoring {
           |
           |  ${containers.lastDataPortVars}
           |  var $preContainer: Option[${GumboXGenUtil.genContainerName(componentNames.componentSingletonType, T, T)}] = None()
+          |  $putCountDecls
           |
           |  def ${preInitMethodName}(): Unit = {
           |    // assume/require contracts cannot refer to incoming ports or
@@ -484,6 +506,7 @@ object GumboXRuntimeMonitoring {
           |  }
           |
           |  def ${preComputeMethodName}(${if (component.isSporadic()) s"${GumboXGenUtil.sporadicDispatchedEventPortParamName}: Art.PortId" else ""}): Unit = {
+          |    $recordPutCounts
           |    // block the component while its pre-state values are retrieved
           |    $preContainer = Some(
           |      ${containers.observePreState_wL()})
@@ -495,7 +518,7 @@ object GumboXRuntimeMonitoring {
           |  def ${postComputeMethodName}(): Unit = {
           |    // block the component while its post-state values are retrieved
           |    val $postContainer =
-          |      ${containers.observePostState_wL()}
+          |      $observeComputePost
           |
           |    // the rest can now be performed via a different thread
           |    ${runtimePackage}.RuntimeMonitor.observeComputePrePostState(${componentNames.archInstanceName}.id, $postComputeKindFQ, ${preContainer}.asInstanceOf[Option[art.DataContent]], $postContainer)

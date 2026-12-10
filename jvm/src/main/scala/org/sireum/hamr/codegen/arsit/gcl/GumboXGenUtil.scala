@@ -240,6 +240,43 @@ object GumboXGenUtil {
       return observePostStateH(postStateContainerName_PS, outPorts ++ outStateVars)
     }
 
+    /** The outgoing event ports, for which the runtime monitor tracks put counts around each handler */
+    def outEventPorts: ISZ[GGPortParam] = {
+      var r: ISZ[GGPortParam] = ISZ()
+      for (p <- sortParam(outPorts)) {
+        p match {
+          case pp: GGPortParam if pp.isEvent => r = r :+ pp
+          case _ =>
+        }
+      }
+      return r
+    }
+
+    /** As observePostState_wL, but an outgoing event port shows a value only if it was put since
+      * its put count was recorded in the variable named countVarPrefix + the port's parameter name.
+      * A sporadic dispatch runs several handlers and releases their outputs once, after the last
+      * one; the runtime monitor uses this so that each handler's post-state shows only the event
+      * outputs that handler put, without touching what is staged for release.
+      */
+    def observePostState_wL_ownEvents(countVarPrefix: String): ST = {
+      var entries: ISZ[ST] = ISZ()
+      for (outPort <- sortParam(outPorts ++ outStateVars)) {
+        outPort match {
+          case pp: GGPortParam if pp.isEvent =>
+            entries = entries :+
+              st"""${outPort.name} =
+                  |  if (Art.outPortPutCount(${pp.archPortId}) == ${countVarPrefix}${outPort.name}) None()
+                  |  else ${outPort.postFetch}"""
+          case _ =>
+            entries = entries :+ st"${outPort.name} = ${outPort.postFetch}"
+        }
+      }
+      return if (entries.isEmpty) st"$postStateContainerName_PS()"
+      else
+        st"""${postStateContainerName_PS}(
+            |  ${(entries, ",\n")})"""
+    }
+
     def lastDataPortVars: Option[ST] = {
       var entries: ISZ[ST] = ISZ()
       for (outPort <- outPorts if outPort.kind == SymbolKind.ApiVarOutData) {

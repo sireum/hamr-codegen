@@ -975,7 +975,9 @@ object GumboXGen {
         D_Inv_Guards = D_Inv_Guards :+ st"${(nameToUse, ".")}(${sortedParam.name})"
       }
 
-      if (I_Guar_Guard.nonEmpty || CEP_T_Guar.nonEmpty || CEP_T_Case.nonEmpty || D_Inv_Guards.nonEmpty) {
+      // Handler guarantees count too: a sporadic thread whose only compute contracts are handler
+      // guarantees still needs a CEP-Post, or its harness reports a vacuous pass
+      if (I_Guar_Guard.nonEmpty || CEP_T_Guar.nonEmpty || CEP_T_Case.nonEmpty || CEP_T_Handlers.nonEmpty || D_Inv_Guards.nonEmpty) {
         // CREATE CEP-Post
 
         //var CEP_Post_Params: Set[GGParam] = I_Guar_Guard_Params
@@ -1318,7 +1320,9 @@ object GumboXGen {
 
       val step2: Option[ST] = {
         if (!isInitialize) {
-          if (preParams.nonEmpty) {
+          // keyed on the predicate's existence, not its parameter count: a predicate over no ports
+          // or state variables (e.g. a constant clause of a portless, stateless thread) is still checked
+          if (preMethodName.nonEmpty) {
             val sortedPreParams = sortParam(preParams)
             Some(
               st"""// [CheckPre]: check/filter based on pre-condition.
@@ -1445,7 +1449,8 @@ object GumboXGen {
               |//   ${component.identifier} does not have outgoing ports or state variables"""
 
       val step6: ST = {
-        if (postParams.nonEmpty) {
+        // keyed on the predicate's existence, not its parameter count (see [CheckPre])
+        if (postMethodName.nonEmpty) {
           val sortedCepPostParams = sortParam(postParams)
           st"""// [CheckPost]: invoke the oracle function
               |val postResult = ${postMethodName.get}(${(for (p <- sortedCepPostParams) yield p.name, ", ")})
