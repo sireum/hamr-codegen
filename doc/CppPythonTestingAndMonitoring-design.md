@@ -190,7 +190,8 @@ written the subscription buffer (~4529). `sendOutputs` calls `rcl_publish` and c
 releasing initialization outputs. Bounded sequence fields of subscription messages point at
 **static receive buffers** attached at setup, with capacities from the model's mirror dimensions
 (~5165–5225). Buffer discovery walks only top-level fields with primitive elements (Character as
-`signed char`); nested messages, strings and opaque mirrors get no generated storage (~350–380).
+`signed char`, although rosidl gives a `.msg` `char` sequence `uint8` elements); nested messages,
+strings and opaque mirrors get no generated storage (~350–380).
 For those, users attach storage in two preserved blocks, `USER DECLARATIONS` and `USER INIT`,
 which run after the generated attachments and before the executor starts (~5095). `put_<port>` copies the message struct shallowly (~5019), so an output's sequence
 pointers still point at the caller's storage when `sendOutputs` publishes it. Port API functions
@@ -318,11 +319,12 @@ threads have a Slang oracle.
 **Adapters.** No platform type appears in a predicate's signature.
 
 - **ROS C++:** unwrap wrapper messages such as `api_p.data`; map enums and arrays; Character to
-  and from the message's `char` (one byte); String to and from the message's `string` (UTF-8
+  and from the message's `char` field, which is a `uint8_t` (a `.msg` `char` is the legacy alias
+  of `uint8`); String to and from the message's `string` (UTF-8
   bytes).
-- **micro-ROS C:** rosidl C structs, including nested messages, bounded sequences and strings
-  (size ≤ capacity), through the generated storage functions of section 2; Character to and from
-  `signed char`.
+- **micro-ROS C:** rosidl C structs (by-value fields: nested messages, fixed arrays of
+  messages, enums), through the generated storage functions of section 2; Character to and from
+  the field's `uint8_t`.
 - **Microkit C:** the identity only for types whose representations coincide (booleans, the
   fixed-width integers, floats, and records built only of those). Raw array typedefs, `char`
   characters, unqualified enumerators and terminated strings get generated conversions.
@@ -403,14 +405,15 @@ In test mode a dispatch request does nothing; the test API or the system harness
 operations. Milestone 0 includes differential tests showing that production dispatch behaves as
 before the refactoring: pending A and B, and two arrivals on one port with one event left.
 
-**Python's getters during a dispatch.** Python pops the triggering event before the handler and
-passes it as the argument, so inside the handler `get_<p>()` for its own port returns `None`. In
-the ART sporadic composition, where one dispatch invokes several handlers, the same happens to
-every port **already invoked**: if A's handler runs before B's, B's `get_A()` returns `None` too.
-Ports not yet invoked, and all data ports, stay readable. ART keeps every frozen event readable
-for the whole handler loop. The design keeps Python's behaviour, in production and test mode
-alike, rather than adding snapshot getters that production does not have, and lists it as a
-departure (section 9). Milestone 0 tests it with two handlers that each read both ports.
+**Sporadic event inputs have no getters.** In both C++ and Python, a strict sporadic node's event
+and event-data ports have no `get_` method: the handler receives its event as its argument, and
+only data ports have getters (`GeneratorPy.scala` ~2318; the C++ base likewise declares only
+`get_<data port>`). Getters for event ports exist only on periodic nodes. ART's API lets a
+sporadic handler also read other ports' frozen events, so in the ART sporadic composition the
+generated nodes can read less than an ART component could: B's handler cannot see A's event at
+all. This is an API difference shared by both languages (section 9), not a behaviour the harness
+emulates. (Python pops each event before its handler, which would matter only if getters for
+event ports were added later.) Milestone 0 checked the generated code for this.
 
 **Observation points.**
 
@@ -418,9 +421,9 @@ departure (section 9). Milestone 0 tests it with two handlers that each read bot
 - *Post:* after the handler, before `clearEvents` and `sendOutputs()`, so the snapshot can still
   read the inputs (Python included, through the taken event). The post-state includes staged
   outputs.
-- The **application inputs** (the frozen inputs the handler can read through its getters: all of
-  them in C++ and micro-ROS; in Python, all but the events already taken, per the getter rule
-  above) and the **predicate inputs** (what the container holds) are distinct. For a sporadic handler, the predicate inputs
+- The **application inputs** (what the handler can read: its own event as its argument and every
+  data port through its getter; on a periodic node, every frozen input) and the **predicate
+  inputs** (what the container holds) are distinct. For a sporadic handler, the predicate inputs
   mask the events of other ports, as arsit's containers do.
 - Data outputs keep their last value in the containers; event outputs are per dispatch (as the
   JVM).
@@ -450,32 +453,47 @@ test mode the test API constructs the node, takes the initialization post-observ
 `completeInitialization()` into the capture sink. In lax nodes `put_` publishes at once, so there
 is nothing to release.
 
-**Three runtime fixes, made first and called out as production changes:**
+**Runtime fixes, made first and called out as production changes:**
 
 1. **Event lifecycle** (C++ strict): clear application event queues after each dispatch, as
-   Python does. Then add `has_<port>()`. `get_<port>()` on an empty event queue logs an error and
+   Python does. Milestone 0 measured the defect on generated code: one event was seen by two
+   consecutive periodic dispatches, and `get_` on an event that never arrived calls `front()` on
+   an empty queue (undefined behaviour; a libstdc++ assertion with `_GLIBCXX_ASSERTIONS`). Then add `has_<port>()`. `get_<port>()` on an empty event queue logs an error and
    returns a default in production; in test mode it also records a component failure that fails
    the test (D3).
 2. **Initialization release** (C++ strict, Python strict, micro-ROS): `completeInitialization()`
-   in the runners, as ART releases initialization outputs (D16).
-3. **micro-ROS output ownership:** `put_<port>` copies every field covered by the generated
-   **storage plan** (below) into static **output storage** owned by the component, with the
-   generated bounded copy. A value longer than a capacity is a reported error, never silently
-   truncated, and nothing is staged. A published message then never points at the caller's
-   storage. Port types that are not fully described (below) keep today's shallow copy, and the
-   caller's storage must outlive `sendOutputs()`; the generated comment says so.
+   in the runners, as ART releases initialization outputs (D16). Today an initialization output
+   waits for the first dispatch and is lost when that dispatch writes the same port (depth-1
+   replacement): milestone 0 saw `[8,8]` published instead of `[100,8]`.
+3. **micro-ROS pointer fields (diagnostic):** a micro-ROS port whose model-defined type contains a
+   `String` or an unbounded array has pointer fields (an unbounded `string`, a `__Sequence`) with
+   no receive storage, and `put_`'s struct assignment copies only the pointer, so the published
+   message points at the caller's storage. Codegen gives such ports a warning naming the port and
+   field, as it already warns for platform-provided types (`validateMicroRosCapacities`, ~5262).
+   No ownership change is made: for every other model-defined type the message holds no pointer
+   and today's struct assignment is already a complete, owned copy (milestone 0). Platform-provided
+   types keep today's shallow copy, and the caller's storage must outlive `sendOutputs()`; the
+   generated comment says so.
 
 **C++ specifics.** A static library `<node>_lib` per thread holds everything except `main`; the
-executable and the tests link it. Nodes stay `rclcpp::Node`s, so tests call `rclcpp::init` once,
-use unique node names, and run on an isolated domain (`ament_add_ros_isolated_gtest` on Jazzy, to
-confirm in the binary package).
+executable and the tests link it. Today's regenerated runner (`<node>_runner.cpp`) defines the
+user class's constructor as well as `main`, so the split moves the constructor into its own
+regenerated source and leaves only `main` in the runner (milestone 0). Nodes stay
+`rclcpp::Node`s, so tests call `rclcpp::init` once, use unique node names, and run on an isolated
+domain (`ament_add_ros_isolated_gtest` on Jazzy, to confirm in the binary package). Today's base constructor hardcodes `Node("<name>")`, so the regenerated constructor takes
+its `NodeOptions` from the scoped construction guard (a node-name remap, and the test's context),
+unchanged in production; milestone 0 saw two live instances share a name and its rosout
+publisher.
 
 **micro-ROS specifics.**
 
 - **Symbols.** Each component's test build is one relocatable object, with every symbol hidden
   except a generated `<n>_test_api` function table (`ld -r` plus symbol localization: GNU
   `objcopy --localize-hidden`, since ELF hidden visibility alone does not localize, or
-  `-exported_symbols_list` on macOS). Harnesses include only the generated
+  `-exported_symbols_list` on macOS), compiled with `-fno-common` on every platform: Apple clang
+  still emits tentative definitions such as `char _MESSAGE_TO_STRING_buf[512];` as common
+  symbols, which survive `ld -r` and merge across components at the final link (milestone 0
+  found three components sharing one buffer without it). Harnesses include only the generated
   `<n>_test_api.h`, which declares the table under component-qualified names; they never include
   a component's own headers, with their unqualified names and `LOG_*` macros. User code does not
   change (D15).
@@ -497,7 +515,18 @@ confirm in the binary package).
   section 4. (C++ and Python nodes still get test builds; see transport in section 4.) Admitting
   platform-provided types later needs the native schema, read from the installed rosidl type
   description and checked recursively against the mirror (D19).
-- **Storage plan.** For fully described types, codegen derives a recursive plan of every
+- **By-value storage.** Strings stay unbounded (user decision after milestone 0). Under today's
+  model→ROS mapping (`Ros2Codegen.scala` ~269), a model-defined type's message is by value
+  (primitives, enums, nested messages, fixed arrays of messages), except a `String` (an unbounded
+  `string`) and an unbounded array (`T[]`), which are pointers. A micro-ROS port whose type
+  contains either gets **no test build** (with the diagnostic of runtime fix 3). For every other
+  fully described type the generated storage functions are by value: `fill` (portable value →
+  message, with representability checks), `read` (message → portable value) and `clear` (zero
+  every field); messages are copied by assignment, which is complete because they hold no
+  pointer. Nothing is attached and nothing can be allocated or freed.
+- **Deferred: recursive storage plan.** When bounded strings or sequences enter fully described
+  types (a bounded-string mapping, or native schemas for platform-provided types, D19), the plan
+  below applies. For such types, codegen derives a recursive plan of every
   pointer-bearing field: nested messages, fixed arrays of messages and bounded sequences of
   messages (each element with its own nested storage, attached for **every** element up to the
   capacity, not only the active ones), bounded sequences of primitives, and bounded strings.
@@ -517,13 +546,13 @@ confirm in the binary package).
   pointers are checked against the **source's** own capacity before its elements are traversed or
   `data[size]` is read, then against the destination's capacity. `clear` leaves every string
   empty and terminated (`size == 0`, `data[0] == 0`) as well as attached.
-- **Never** are the rosidl `__copy`, `__fini`, `__init` or string assignment functions applied to
+  **Never** are the rosidl `__copy`, `__fini`, `__init` or string assignment functions applied to
   attached storage, because they free or reallocate it.
 - **`USER INIT` stays where it is.** The preserved block runs inside the production init
   function, after node setup, with its locals (`logger_name`) in scope and with `RCL_CHECK`
   returning from that function; moving it could break existing user code. Fully described types
   need no user attachments, so the test build does not run `USER INIT`: the host init and reset
-  call only the generated `attach`. If a user's `USER INIT` attaches different storage in
+  run only generated code (no attachment at all while types are by value). If a user's `USER INIT` attaches different storage in
   production (larger buffers, say), tests use the model's capacities instead; the generated test
   documents this.
 - **Dispatch realization.** micro-ROS has no queues: the executor writes data straight into the
@@ -534,7 +563,7 @@ confirm in the binary package).
   clears them.
 - **Reset.** A generated `<n>_test_reset()` runs `clear` on every message, clears every
   `_hasValue`, `_out_hasValue`, `pending` and `hasEvent` flag and the captured outputs, runs the
-  generated `attach`, and binds `g_self` to the test instance. It runs before every trial (section
+  generated `attach` once there is storage to attach, and binds `g_self` to the test instance. It runs before every trial (section
   3) and every system test.
 - **One live instance per component.** Storage and `g_self` are static, so a test holds at most
   one instance of each micro-ROS component; a fresh instance means a reset.
@@ -721,8 +750,12 @@ event callbacks of sporadic lax nodes and timer callbacks of periodic lax nodes 
 - **Event delivery to a lax periodic node** is held as production holds it (C++ holder, Python
   holder with hand-over), latest arrival winning. At the node's slot: the language's existing take
   (Python hands the held events over to the dispatch; C++ reads the holder), pre-observation, one
-  `timeTriggered`, post-observation, event cleanup. Whether lax C++ periodic nodes share the strict
-  event-lifecycle defect is checked in milestone 0; if they do, the fix covers them too.
+  `timeTriggered`, post-observation, event cleanup. Lax C++ periodic nodes share the strict event-lifecycle
+  defect (milestone 0, by inspection of the generated code): the timer calls `timeTriggered`
+  directly, an event's `_msg_holder` is set by its subscription callback and never cleared, so
+  after the first arrival `get_<event>()` returns the same event every period (before it,
+  `nullptr`). The event-lifecycle fix covers them: the event holders are cleared after each
+  `timeTriggered`.
 - **Event delivery to a lax sporadic node** joins that port's pending list, bounded by the
   subscription's QoS depth (oldest dropped, as keep-last). At the node's slot the harness
   snapshots the pending messages and runs one callback per message, in arrival order, each a
@@ -832,8 +865,14 @@ Microkit C components keep the Microkit test scheduler for system testing.
   path. It is a **test** dependency only: unmonitored production node modules never import it,
   and the node package stays `ament_python`. A node generated with runtime monitoring (section 8)
   imports the extension in production, so for those nodes the binding package (core and
-  extension) is an `<exec_depend>` and is built with `BUILD_TESTING=OFF` too. The extension is chosen for ownership, error reporting and
-  packaging (D9); generated ctypes/cffi could also handle nested types.
+  extension) is an `<exec_depend>` and is built with `BUILD_TESTING=OFF` too. The extension is
+  chosen for ownership, error reporting and packaging (D9); generated ctypes/cffi could also
+  handle nested types.
+- The extension initializes rclcpp with `SignalHandlerOptions::None`, so rclpy keeps its signal
+  handling, and it **owns teardown**: every native node it created is destroyed and rclcpp is
+  shut down before the interpreter finalizes (an `atexit` hook registered after `rclpy.init()`,
+  plus explicit teardown in test fixtures). Milestone 0 showed that a native node still alive at
+  interpreter exit crashes the process, while explicit or `atexit` teardown exits cleanly.
 - rclpy messages are converted field by field to the portable containers. They are not ABI
   compatible with C structs.
 - Generation is Hypothesis, with strategies from the same profiles and intervals, its shrinking,
@@ -867,10 +906,9 @@ Microkit C components keep the Microkit test scheduler for system testing.
   conforming fixtures pass, deliberate violations fail with the expected clause, and expected
   rejections are rejected.
 - Slang conformance and codec round trips (section 1, section 3), from milestone 1.
-- All three runtime fixes get dispatch tests: an event is not seen twice, initialization outputs
-  arrive (C++, Python, micro-ROS), production sporadic dispatch is unchanged, and a published
-  micro-ROS message's strings and sequences, nested ones included, survive the caller's storage
-  going away.
+- The runtime fixes get tests: an event is not seen twice, initialization outputs arrive (C++,
+  Python, micro-ROS), production sporadic dispatch is unchanged, and a micro-ROS port whose type
+  contains a `String` or an unbounded array gets the diagnostic.
 - Expected trees with `--runtime-monitoring` for the pilot models, and monitored runs of fixture
   user code with seeded violations (section 8).
 
@@ -1078,10 +1116,8 @@ and feasibility check.
 - `Z` in expressions is 64-bit, with an error beyond that range.
 - Replay JSON carries NaN bits beside sergen's container (`floatBits`), which the JVM ignores.
 - RapidCheck's global discard budget stands in for per-case retries, and shrinking is added.
-- In Python, a sporadic handler's `get_` returns `None` for its own port and, in a dispatch with
-  several handlers, for every port whose handler already ran, because Python pops each triggering
-  event before its handler (ART keeps all frozen events readable); the event is the handler's
-  argument.
+- A sporadic handler cannot read other ports' frozen events, in C++ or Python: event ports have
+  no getters, and the handler gets its own event as its argument (ART's API can read them all).
 - Crashes, and failures found by the plain-C runner, get unminimized replay.
 - Lax nodes (which ART does not have) run their callbacks at their slots, not on arrival.
 - A composed sporadic thread's skipped slot fires no transition, and a completion whose
@@ -1091,38 +1127,22 @@ and feasibility check.
 
 ## Milestones
 
-0. **Feasibility slice** (no expected-tree changes):
-   - link two micro-ROS components with the same port names into one test binary, on Linux and
-     macOS, and inspect the final symbol tables;
-   - stage an input and `put_` an output that contain a primitive sequence, a bounded string, a
-     nested message, a fixed array of messages and a sequence of messages; run two or more
-     reset/stage/put/destroy cycles and check that attached storage is never freed or
-     reallocated (AddressSanitizer); an oversize value stages and publishes nothing; a source
-     whose size exceeds its own capacity is rejected without reading past it; after a reset
-     every string is empty and terminated;
-   - components with a platform-provided port, one with an empty mirror and one with a
-     **non-empty mirror that omits a native field**, each get the diagnostic and no micro-ROS
-     test build, and their production builds, `USER INIT` included, are unchanged;
-   - construct a C++ and a Python node in test mode, with capture installed before `initialize()`;
-     observe and release initialization outputs for strict C++ and strict Python;
-   - run two consecutive periodic dispatches and check event absence and output release;
-   - a sporadic node with two pending trigger ports: under the harness, one freeze, both handlers,
-     one release; under the refactored production path, A's dispatch leaves B pending, and two
-     arrivals on one port with one event left produce one invocation and one early exit
-     (differential tests against the current generated code, C++ and Python);
-   - a C++ node and a Python node exchanging a platform-provided message with a non-empty
-     partial mirror through the harness, with an undisclosed field preserved;
-   - a Python sporadic node with two pending trigger ports A and B whose handlers each read both
-     ports: under the harness, A's handler sees B's event, B's handler sees `None` for A;
-   - an initialization phase where an earlier node's initialization output reaches a later node
-     and survives its default seeding;
-   - a cyclic pair of lax sporadic nodes under slot-scheduled callbacks, and a lax periodic node
-     with data and event inputs (latching, hand-over, consumption; C++ event persistence);
-   - a composition `A then B` with sporadic A skipping its slot and B completing
-     (`Composition_Out_Of_Order`), and two compositions with overlapping frames, where ending one
-     does not expire the other's event aliases;
-   - construct an rclcpp node inside a Python process alongside rclpy, and call a native
-     component and tear it down through a real extension module.
+0. **Feasibility slice** (no expected-tree changes; done 2026-12-10 on Jazzy, results and
+   scripts archived outside the repository). On generated code, with hand-written prototypes:
+   - two micro-ROS components with the same port names linked into one test binary, Linux and
+     macOS, symbol tables inspected (found: `-fno-common` is required);
+   - the rosidl C structs of model-defined types: by value except `String` and unbounded arrays;
+     a Character field is `uint8_t` (led to the unbounded-strings decision and by-value storage);
+   - by-value stage/invoke/`put_` cycles for a micro-ROS component under AddressSanitizer;
+   - strict C++ and Python nodes constructed in test mode with capture installed before
+     `initialize()`, initialization outputs observed and released; today's loss of
+     initialization outputs and C++ event persistence measured (found: hardcoded node names);
+   - the ART sporadic composition from existing pieces (one freeze, both handlers, one release),
+     and production sporadic dispatch in Python (one dispatch per port, arrivals collapsed);
+   - a native message across C++ and Python by CDR with undisclosed fields preserved;
+   - strict sporadic nodes have no getters for event ports, in C++ and Python;
+   - an rclcpp node inside a Python process alongside rclpy, driven and torn down through a real
+     extension module (found: teardown before interpreter exit is required).
 1. **Contract core.** arsit CEP-Post fix. Type profile, semantics and the operation table,
    generalized `C` target, C GUMBOX + C++ facade (invariants and handler guarantees included;
    the handler-scope warning),
@@ -1132,13 +1152,23 @@ and feasibility check.
    range), `z8`/`n8`/`u1` literals and a non-wrapped `u9` with their range checks, a wrapped
    `u8`/`u16` beside them, and signed Character intermediates such as `(~x) < x`.
 2. **C++ test mode** and the event and initialization fixes; dispatch operations; library split;
-   test API.
+   test API. It starts by recording today's C++ sporadic dispatch (pending A and B; two arrivals
+   on one port giving one invocation and one early exit), so the refactored production path is
+   tested differentially against it, in C++ and Python.
 3. **C++ unit testing.** Adapters, harness, generators, profiles and configurations, RapidCheck,
    supervisor, replay. Pilot: the temp-control model's C++ threads and the tutorial's Simple
    Isolette.
-4. **C++ system testing.** Architecture description, scheduler, transport, `SystemTestAPI`,
+4. **C++ system testing.** Acceptance includes: an initialization phase where an earlier node's
+   initialization output reaches a later node and survives its default seeding; a cyclic pair of
+   lax sporadic nodes under slot-scheduled callbacks and a lax periodic node with data and event
+   inputs (latching, hand-over, consumption); a composition `A then B` with sporadic A skipping
+   its slot and B completing (`Composition_Out_Of_Order`), and two compositions with overlapping
+   frames, where ending one does not expire the other's event aliases. Architecture description,
+   scheduler, transport, `SystemTestAPI`,
    thread and composition checks, property-based system tests, replay.
-5. **micro-ROS.** Output-ownership fix, host build, symbol localization, staging and reset, unit
+5. **micro-ROS.** Pointer-field diagnostic, and the platform-provided diagnostic (an empty mirror
+   and a non-empty mirror that omits a native field: no micro-ROS test build, production builds
+   and `USER INIT` unchanged), host build, symbol localization, staging and reset, unit
    tests, inclusion in the C++ harness.
 6. **Python.** Binding package, test mode, Hypothesis unit tests, Python system harness (incl.
    micro-ROS and C++ components; the mixed-model Python variants as acceptance fixtures).
@@ -1184,7 +1214,9 @@ Each milestone ends with expected-tree regeneration (with OK), CI green, and a C
 - Coverage (gcov/lcov, coverage.py), as `bin/coverage-report.cmd` gives Rust.
 - Shrinking crashes in fresh child processes.
 
-**Related, outside this design:** lax C++ nodes keep each data input in a `shared_ptr` holder
+**Related, outside this design:** codegen's micro-ROS buffer discovery gives Character mirror
+sequences `signed char` buffers (`Generator.scala` ~356), but a `.msg` `char[<=N]` field is a
+`uint8` sequence in rosidl C; the buffer type should be `uint8_t`. Lax C++ nodes keep each data input in a `shared_ptr` holder
 that a subscription callback assigns and `get_` reads with no lock (`Generator.scala` ~2346,
 ~2557), while the multi-threaded executor and Reentrant callback group let those callbacks run
 concurrently: a data race on the `shared_ptr` object, to fix separately (an atomic or a lock).
@@ -1219,7 +1251,7 @@ Also two discrepancies in the Microkit runtime monitor generated by
 | D16 | Release of initialization outputs | `completeInitialization()` in the regenerated runners (C++, Python, micro-ROS; production change), after the initialization post-observation in tests; observe only | release, as ART |
 | D17 | Isolation contract | fresh nodes + generated reset + user `test_reset()` hook; process per trial | fresh nodes + reset + hook |
 | D18 | Composed thread that does not dispatch at its slot, or completes when none of its transitions is enabled | skipped slot: no transition, the frame continues. Out-of-order completion: no transition and no checks, reported as `Composition_Out_Of_Order` (failing by default, or a warning); ignored silently; restrict compositions to periodic threads | no transition; out of order reported and failing by default |
-| D19 | micro-ROS message ownership and platform-provided types | recursive generated storage plan for fully described (model-defined) types, `USER INIT` untouched, every platform-provided type treated as not fully described, so no micro-ROS test build; read the native schema from the installed rosidl type description and validate the mirror against it recursively; user adapter hooks for undisclosed fields | storage plan; all platform-provided types disable the micro-ROS test build (C++/Python transport native messages instead); native schema later |
+| D19 | micro-ROS message ownership and platform-provided types | by-value storage for fully described (model-defined) types, strings and unbounded arrays excluded with a diagnostic (strings stay unbounded, user decision), the recursive storage plan deferred until bounded fields exist; `USER INIT` untouched, every platform-provided type treated as not fully described, so no micro-ROS test build; read the native schema from the installed rosidl type description and validate the mirror against it recursively; user adapter hooks for undisclosed fields | storage plan; all platform-provided types disable the micro-ROS test build (C++/Python transport native messages instead); native schema later |
 | D20 | Exact float replay | `floatBits` beside sergen's container; narrow the replay guarantee to canonical NaNs | `floatBits` |
 | D21 | Non-wrapped integer types | checked `int64_t` with mathematical arithmetic and range checks, bitwise/shift rejected; reject all non-wrapped types (breaks array indexing) | checked, as stated |
 | D22 | Runtime monitoring shape | codegen option + latched node parameter (micro-ROS: compile-time default + runner argument), output capture with a last-value history, records queued to an in-process monitor thread (inline on micro-ROS), report only, obligation reported apart from inferred responsibility, log + JSON report topic (oversized micro-ROS reports as non-replayable notifications), predicate replay for replayable reports and execution replay with restored output history where eligible; inline checks everywhere; a separate monitor node receiving records | as stated |
