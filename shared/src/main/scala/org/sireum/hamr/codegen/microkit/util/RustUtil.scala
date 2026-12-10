@@ -143,12 +143,14 @@ object RustUtil {
           |sel4-logging = { git = "https://github.com/seL4/rust-sel4", optional = true$sel4LoggingOpt}""")
   }
 
+  // r2u2_core is pinned exactly ("=") because a caret requirement picks up newer releases that
+  // fail cargo-verus builds (see doc/TODO.md, "Microkit dependency updates held back by upstream")
   @pure def r2u2CargoDependencies(store: Store) : ST = {
     val versions = MicrokitUtil.getMicrokitVersions(store)
     return (
       st"""# -----------------------------------------------------------------------------
           |# R2U2 crate dependencies
           |# -----------------------------------------------------------------------------
-          |r2u2_core = { version = "${versions.get("r2u2").get}" }""")
+          |r2u2_core = { version = "=${versions.get("r2u2").get}" }""")
   }
 }

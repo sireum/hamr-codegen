@@ -16,7 +16,7 @@ once it is done; the changelog records it. Add each new entry to the contents be
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
   (proposed 2026-11-10; verus-lang/verus#3583 fixed upstream, waits on the Verus bump below)
 - [Microkit dependency updates held back by upstream](#microkit-dependency-updates-held-back-by-upstream)
-  (2026-12-07)
+  (2026-12-07; R2U2 added 2026-12-10)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
   - [Notices on successful runs that look like problems](#notices-on-successful-runs-that-look-like-problems)
   - [System tests: injecting a data port for one consumer of a fan-out](#system-tests-injecting-a-data-port-for-one-consumer-of-a-fan-out)
@@ -119,7 +119,9 @@ HAMR website's ROS 2 chapters (component development and build and run).
 **Status (2026-12-07).** `bin/scripts/checkVersions.sc no-update` reports these pins in
 `jvm/src/main/resources/microkit_versions.properties` as behind upstream. The first two groups
 are held back on purpose, the last is not; this entry says why, what each holds back, and what to
-watch for. Update it, or delete it, when one moves.
+watch for. Update it, or delete it, when one moves. R2U2 was added on 2026-12-10. It is held back
+too, and `checkVersions` does not check it, because the crates are not published under the `r2u2`
+key.
 
 ### Verus, its crates, the Rust channel and Vest
 
@@ -222,6 +224,34 @@ Then move together, in `microkit_versions.properties`: `microkit-sdk`, `lionsos`
 `sel4-logging`, and `sdfgen` or what replaces it; and in provers-env's `versions.sh`:
 `MICROKIT_SDK_VER`, `LIONSOS_VER` and `SDFGEN_VER` (or its replacement). Check the VM examples'
 libvmm API and the domain-scheduling `<domains>` element against 2.4.0.
+
+### R2U2 (`r2u2_core`)
+
+| Pin | Pinned | Latest |
+|---|---|---|
+| `r2u2` (`r2u2_core`, `r2u2_cli`) | 4.2.4 | 4.2.6 (2026-12-09) |
+
+**Why blocked.** r2u2_core 4.2.5 and 4.2.6 (both 2026-12-09) add `[package.metadata.verus]
+verify = true`, so `cargo-verus` now verifies the crate when it builds as a dependency of a
+generated monitor crate. That verification rejects the crate's own array lengths: `src/memory/scq.rs`
+sizes `SCQ` with `R2U2_MAX_TL_INSTRUCTIONS` and `R2U2_MAX_QUEUE_SLOTS`, which `internals/bounds.rs`
+declares with `const_env`'s `#[env_item]` outside `verus!`, so the build stops with "cannot use
+function `r2u2_core::internals::bounds::R2U2_MAX_TL_INSTRUCTIONS` which is ignored because it is
+either declared outside the verus! macro or it is marked as `external`". This is a defect in the
+upstream crate, not in the generated code. Both releases also pin `vstd` exactly to
+`0.0.0-2026-08-09-0044`, which is older than our `vstd` pin. The generated `Cargo.toml` said
+`version = "4.2.4"`, a caret requirement, and no `Cargo.lock` is committed, so every INSPECTA-models
+R2U2 build picked up 4.2.6 and failed on 2026-12-10. Codegen now emits `"=4.2.4"`
+(`RustUtil.r2u2CargoDependencies`). `r2u2_cli` is not affected, because `cargo install --version`
+already matches exactly.
+
+**What it holds back.** Nothing yet. 4.2.5 and 4.2.6 otherwise change only the MLTL and
+booleanizer engines.
+
+**Unblocked when** an r2u2_core release builds with `cargo-verus` as a dependency: the bounds
+constants are made visible to Verus (or `verify` is dropped), and its `vstd` pin agrees with ours.
+Check that `make verus` passes on INSPECTA-models' `micro-examples/microkit/r2u2_monitor` models
+with it. Then bump `r2u2` in `microkit_versions.properties` and regenerate those models.
 
 ### Not blocked
 
