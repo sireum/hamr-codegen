@@ -567,21 +567,58 @@ def lionsosSdfgenVersion(ref: String): Option[String] = {
 }
 
 // The release an artifact's Maven Central metadata names as its newest.  None()/Some("")
-// carry the same meanings as latestGitHubRelease's.
+// carry the same meanings as latestGitHubRelease's.  CI runners have intermittently
+// (12-08, 12-10) received metadata naming no release that names one when refetched,
+// so a failed fetch or a release-less answer is retried once.
 def latestMavenRelease(group: String, artifact: String): Option[String] = {
+  val groupPath = ops.StringOps(group).replaceAllChars('.', '/')
+  val metadataUrl = s"https://repo1.maven.org/maven2/$groupPath/$artifact/maven-metadata.xml"
+  var r: Option[String] = None()
+  for (attempt <- 0 to 1) {
+    r = readMavenRelease(metadataUrl, attempt == 1)
+    r match {
+      case Some(release) if release != "" =>
+        if (attempt > 0) {
+          println(s"Note: $metadataUrl named release $release only when refetched")
+        }
+        return r
+      case _ =>
+    }
+  }
+  return r
+}
+
+// One fetch of the Maven metadata at metadataUrl: its <release>, Some("") if it has
+// none, or None() if the download failed.  Os.Path.downloadFrom's curl does not fail on
+// an HTTP error status, so an error page also arrives as Some("").  When last, what was
+// received is printed, so the cause of a release-less answer shows in the log.
+def readMavenRelease(metadataUrl: String, last: B): Option[String] = {
   val temp = Os.tempFix("maven-metadata-", ".xml")
   temp.removeOnExit()
-  val groupPath = ops.StringOps(group).replaceAllChars('.', '/')
-  if (!temp.downloadFrom(s"https://repo1.maven.org/maven2/$groupPath/$artifact/maven-metadata.xml")) {
+  if (!temp.downloadFrom(metadataUrl)) {
+    if (last) {
+      println(s"Could not download $metadataUrl")
+    }
     return None()
   }
   // <versioning><latest>..</latest><release>2.5.0</release>..., where release excludes
   // snapshots and latest does not
+  val lines = temp.readLines
   var release: String = ""
-  for (l <- temp.readLines if release == "") {
+  for (l <- lines if release == "") {
     val o = ops.StringOps(ops.StringOps(l).trim)
     if (o.startsWith("<release>") && o.endsWith("</release>")) {
       release = o.substring(9, o.size - 10)
+    }
+  }
+  if (release == "" && last) {
+    // at most the first 10 non-blank lines, each cut at 160 characters
+    val nonBlank: ISZ[String] = for (l <- lines if ops.StringOps(l).trim != "") yield l
+    val shown: ISZ[String] = for (l <- ops.ISZOps(nonBlank).take(10)) yield
+      if (l.size > 160) st"${ops.StringOps(l).substring(0, 160)}...".render else l
+    println(s"$metadataUrl named no release; received ${temp.size} bytes in ${lines.size} lines, beginning:")
+    for (l <- shown) {
+      println(s"  | $l")
     }
   }
   temp.remove()
