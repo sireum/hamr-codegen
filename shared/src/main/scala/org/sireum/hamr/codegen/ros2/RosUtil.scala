@@ -432,9 +432,13 @@ object RosUtil {
   // specification-level mirrors rather than a layout claim, so codegen never emits them
   // (nor anything they reference).  They carry no dependencies and are therefore appended
   // after the ordered generated types.
-  def getTouchedTypes(aadlTypes: AadlTypes, symbolTable: SymbolTable, reporter: Reporter): ISZ[AadlType] = {
+  //
+  // Returns None, after reporting an error, when a generated type has a platform-provided
+  // field: that field is outside the generated set, so the types cannot be ordered.
+  def getTouchedTypes(aadlTypes: AadlTypes, symbolTable: SymbolTable, reporter: Reporter): Option[ISZ[AadlType]] = {
     var generated: Set[AadlType] = Set.empty
     var platformProvided: Set[AadlType] = Set.empty
+    var hasPlatformProvidedField: B = F
 
     def add(posOpt: Option[Position], aadlType: AadlType): Unit = {
       if (isPlatformProvided(aadlType)) {
@@ -450,6 +454,7 @@ object RosUtil {
             if (isPlatformProvided(f)) {
               reporter.error(posOpt, toolName,
                 s"Platform-provided type ${f.name} is used as a field of the generated type ${t.name}, which is not currently supported")
+              hasPlatformProvidedField = T
             }
             add(posOpt, f)
           }
@@ -467,10 +472,14 @@ object RosUtil {
       }
     }
 
+    if (hasPlatformProvidedField) {
+      return None()
+    }
+
     val orderedGenerated: ISZ[AadlType] =
       if (generated.isEmpty) ISZ()
       else for (typeName <- TypeUtil.orderTypeDependencies(generated.elements)) yield aadlTypes.typeMap.get(typeName).get
 
-    return orderedGenerated ++ platformProvided.elements
+    return Some(orderedGenerated ++ platformProvided.elements)
   }
 }

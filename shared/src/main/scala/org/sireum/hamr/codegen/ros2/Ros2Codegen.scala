@@ -42,7 +42,10 @@ object Ros2Codegen {
 
     mapConnections(symbolTable.rootSystem, symbolTable, options.invertTopicBinding, reporter)
 
-    mapDatatypes(aadlTypes, symbolTable, reporter)
+    if (!mapDatatypes(aadlTypes, symbolTable, reporter)) {
+      // the datatypes the remaining checks run against could not be determined
+      return (Ros2Results(ISZ()), store)
+    }
 
     // the reserved `rosout` port name must agree with the platform built-in it denotes
     RosUtil.validateRosoutPorts(threadComponents, reporter)
@@ -217,10 +220,16 @@ object Ros2Codegen {
     return T
   }
 
-  def mapDatatypes(aadlTypes: AadlTypes, symbolTable: SymbolTable, reporter: Reporter): Unit = {
-    val touchedTypes = RosUtil.getTouchedTypes(aadlTypes, symbolTable, reporter)
-    for (t <- touchedTypes) {
-      resolveDatatype(t, reporter)
+  // Returns F, after reporting an error, when the touched types cannot be determined
+  def mapDatatypes(aadlTypes: AadlTypes, symbolTable: SymbolTable, reporter: Reporter): B = {
+    RosUtil.getTouchedTypes(aadlTypes, symbolTable, reporter) match {
+      case Some(touchedTypes) =>
+        for (t <- touchedTypes) {
+          resolveDatatype(t, reporter)
+        }
+        return T
+      case _ =>
+        return F
     }
   }
 
