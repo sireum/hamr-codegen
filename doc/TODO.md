@@ -16,7 +16,7 @@ once it is done; the changelog records it. Add each new entry to the contents be
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
   (proposed 2026-11-10; verus-lang/verus#3583 fixed upstream, waits on the Verus bump below)
 - [Microkit dependency updates held back by upstream](#microkit-dependency-updates-held-back-by-upstream)
-  (2026-12-07; R2U2 added 2026-12-10)
+  (2026-12-07; R2U2 added and every blocker rechecked 2026-12-10, none has moved)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
   - [Notices on successful runs that look like problems](#notices-on-successful-runs-that-look-like-problems)
   - [System tests: injecting a data port for one consumer of a fan-out](#system-tests-injecting-a-data-port-for-one-consumer-of-a-fan-out)
@@ -69,8 +69,11 @@ to 7 are done and on master (2026-12-07); the follow-ups below remain.
 an event or event-data input in the dispatch that sees it, so `get_<port>` returns `None` when
 nothing arrived since the last dispatch (decided 2026-12-01). The C++ periodic nodes, lax and
 strict, still show the last value at every dispatch, so absence cannot be detected, and a strict
-`get_<port>` before the first arrival reads the front of an empty queue. The C++ needs the same
-semantics, with an empty getter expressed as `std::optional` or a separate has-event check.
+`get_<port>` on an event-data port before its first arrival reads the front of an empty queue
+(`Generator.genCppGetApplicationInValue`). Incoming data ports no longer have that problem: since
+2026-12-08 every node gives them a default value before `initialize()` (codegen `c7717255`). The
+C++ needs the Python semantics for event and event-data ports, with an empty getter expressed as
+`std::optional` or a separate has-event check.
 
 **Follow-up from milestone 4: arrival order in lax Python nodes.** Lax handlers run on the
 multi-threaded executor in one reentrant callback group, in both languages, so neither promises
@@ -101,7 +104,7 @@ last bracket instead.
 Fast DDS (`rmw_fastrtps` 8.4.5), rclpy's `MultiThreadedExecutor` busy-loops while a subscription
 has an untaken sample: a subscription's QoS-event waitables share the DataReader's status
 condition, so `rmw_wait` keeps returning (ros2/rmw_fastrtps#929, fixed upstream; the Jazzy
-backport, ros2/rmw_fastrtps#972, is pending). A lax Python node, which runs on that executor,
+backport, ros2/rmw_fastrtps#972, is still open as of 2026-12-10). A lax Python node, which runs on that executor,
 then pins a core and drops most of its depth-one inputs: the datatype-examples consumer handled
 22-103 of 300 messages in 15 s, against 300 on Cyclone DDS or on a `SingleThreadedExecutor`
 (2026-12-03; archive `m4-lax-executor-*.log`). The generated runtime is kept, as it mirrors the
@@ -116,7 +119,7 @@ HAMR website's ROS 2 chapters (component development and build and run).
 
 ## Microkit dependency updates held back by upstream
 
-**Status (2026-12-07).** `bin/scripts/checkVersions.sc no-update` reports these pins in
+**Status (2026-12-07; rechecked 2026-12-10, nothing has moved).** `bin/scripts/checkVersions.sc no-update` reports these pins in
 `jvm/src/main/resources/microkit_versions.properties` as behind upstream. The first two groups
 are held back on purpose, the last is not; this entry says why, what each holds back, and what to
 watch for. Update it, or delete it, when one moves. R2U2 was added on 2026-12-10. It is held back
@@ -138,7 +141,8 @@ monitor and test-controller crate's `#[panic_handler]` fails `make verus` ("Veru
 defining lang items (found `panic_impl`)"). The bump was tried and reverted on 2026-12-01. Gating
 the handler on `cfg(not(verus_keep_ghost_body))` does not work: the staticlib then has no panic
 handler. verus-lang/verus#3622 allows the handler again; it is in Verus `0.2026.11.29.f823b28` and
-later, but no Vest release builds on one of those yet (Vest `main` still pins `1ce6a59`).
+later, but no Vest release builds on one of those yet (Vest `main`, `ed481bb`, still pins `1ce6a59` as
+of 2026-12-10).
 
 **What it holds back.**
 
@@ -175,8 +179,8 @@ it, in `microkit_versions.properties`: `verus-release`, `rust-channel`, `vstd`, 
 
 - *Policy.* provers-env installs LionsOS as one bundle (`LIONSOS_VER`), and generated VM and ARINC
   builds take `SDDF` and `LIBVMM` from it by default. We move Microkit, sDDF and libvmm only to a
-  LionsOS commit that builds them together on Microkit 2.4.0, and LionsOS `main` still builds
-  with Microkit 2.3.1 (`flake.nix`, `.github/workflows/examples.yaml`). The generated Makefiles do
+  LionsOS commit that builds them together on Microkit 2.4.0, and LionsOS `main` (`3a36765`, as of
+  2026-12-10) still builds with Microkit 2.3.1 (`flake.nix`, `.github/workflows/examples.yaml`). The generated Makefiles do
   accept separate `SDDF` and `LIBVMM` checkouts, so this is a packaging choice, not a hard limit:
   libvmm's own 2.4.0 update (au-ts/libvmm#426, `2ad84e9`) runs Microkit 2.4.0 with the older sDDF.
   seL4 17.0.0, which Microkit 2.4.0 ships, has breaking changes for virtual machines, so VMs need
@@ -255,7 +259,7 @@ with it. Then bump `r2u2` in `microkit_versions.properties` and regenerate those
 
 ### Not blocked
 
-- `log` 0.4.34 to 0.4.35 and `env_logger` 0.11.11 to 0.11.12 are patch releases with nothing
+- `log` 0.4.34 to 0.4.35 and `env_logger` 0.11.11 to 0.11.13 are patch releases with nothing
   holding them back. Bumping them changes every generated `Cargo.toml` and its expected output, so
   they are best taken with one of the bumps above rather than on their own.
 - LionsOS's own commits since our pin (`7554a0f` to `3a36765`: build fixes, a firewall-example
