@@ -264,8 +264,11 @@ wide; IEEE binary32 and binary64 `float`/`double` in the integer byte order; no 
 (`FLT_EVAL_METHOD == 0`); no `-ffast-math`. Two requirements cannot be checked when compiling and
 are build and target obligations: `-ffp-contract=off`, and a float environment that rounds to
 nearest, does not trap and keeps subnormals (no flush-to-zero or denormals-are-zero mode). Float
-`%` calls `fmodf`/`fmod`, so a program whose contracts use it links the target's C math library
-(on Microkit, the C library its build provides). Integer overflow detection uses the GCC/Clang
+`%` calls `fmodf`/`fmod`: hosted targets (ROS 2, micro-ROS on Linux) link the C math library;
+Microkit builds are freestanding and link no math library (`MakefileTemplate.scala` ~148, ~306;
+the R2U2 support stubs math functions for the same reason, `R2U2Util.scala` ~199), so the runtime
+gains its own exact `fmod`/`fmodf` for them, selected by a macro and tested by the conformance test
+against the JVM (milestone 7). Integer overflow detection uses the GCC/Clang
 overflow builtins where available and portable checks elsewhere (CompCert, MSVC, classic ICC).
 
 **Predicates.** The set `GumboXRustPlugin` generates, in C: integration constraints and their
@@ -339,7 +342,23 @@ shift counts, `MIN / -1`, checked conversions at their limits, `Z` at its limits
 error in a later clause behind a false earlier one, NaN with several payloads, signed zero, subnormals, infinities, empty
 ranges, absent events, eager-implication errors. The predicates are compared without running any
 component. The documented exceptions are the `Z` representation limit and the bits of NaNs that
-arithmetic produces (compared as "a NaN", not by bits). Step 1 tests the runtime itself the same
+arithmetic or widening produces. A float result is compared as "a NaN" when it is one; a vector
+whose predicate observes the bits of such a computed NaN (through `==`, a raw conversion, or a
+negation of it), and whose outcome can therefore differ, is not compared strictly. Detection is
+conservative and cheap: the generator marks every site that observes float bits on a value that is
+not read directly from an input, a state variable or a literal (a possibly computed value), and
+each evaluator reports when such a site sees a NaN. Every evaluator follows the same path up to
+the first observation of computed NaN bits, the only source of divergence the semantics allows, so
+an evaluator that diverges has passed a flagged site, and so has every other evaluator, at the same
+site with a NaN. A vector that any evaluator flags is reported as skipped, with the site. NaN bits
+that come in as inputs are compared exactly for **quiet** NaNs only. A signalling NaN may be
+quieted merely by being copied, passed or returned as a float (C leaves signalling NaNs to the
+implementation, and Java allows `intBitsToFloat` to quiet one), so a site that observes the bits
+of a signalling NaN is flagged whatever the value's origin. Vectors in which a native evaluator
+reports a `Z` range error are classified apart (the `Z` exception): the C and the Rust results
+must agree with each other, on clause and error kind, and the vector is reported in its own
+category, without comparing it to the JVM, which has no such error. Every other vector is compared
+strictly on verdict, failing clause and error kind. Step 1 tests the runtime itself the same
 way (`GumboxCSemanticsTest`): every operation and every one of the 555 conversions between
 profile types, on boundary values, expected values from the Slang runtime, built with UBSan, with
 UBSan and the portable overflow checks, and with `-O2`, float operations both at run time and as
@@ -1172,8 +1191,8 @@ and feasibility check.
   only its own structures).
 - `Evaluation_Error` is a distinct harness result (Slang throws).
 - `Z` in expressions is 64-bit, with an error beyond that range.
-- The bits of a NaN produced by float arithmetic or widening are unspecified (section 1), so `==`
-  on such a NaN can differ from the JVM's.
+- The bits of a NaN produced by float arithmetic or widening are unspecified (section 1), so any
+  observation of them (`==`, a raw conversion, the sign after negation) can differ from the JVM's.
 - Replay JSON carries NaN bits beside sergen's container (`floatBits`), which the JVM ignores.
 - RapidCheck's global discard budget stands in for per-case retries, and shrinking is added.
 - A sporadic handler cannot read other ports' frozen events, in C++ or Python: event ports have
@@ -1300,37 +1319,73 @@ contracts (`pre`/`post`) generated from GUMBO, which are another runtime check r
 
 **Runtime errors first: Eva.** Frama-C's abstract-interpretation plugin, Eva, checks a whole
 component for runtime errors (overflow, division by zero, invalid memory access, uninitialized
-reads) with no contracts and little user effort: it needs the entry points and stubs for the
-platform calls, whose `assigns` and value ranges it uses. That is a stage of its own (milestone
-11a): it gives every C component a result before any contract is translated, and its stubs carry
-over to the WP stage (11b), whose contracts replace them. An alarm Eva cannot discharge is a
-candidate, as a WP counterexample is (below).
+reads) without translating any GUMBO contract. It still needs an **analysis context**, which is
+generated:
 
-**Microkit C threads.** Microkit fits WP's model closely. A protection domain is single-threaded,
-and its entry points (`initialize`, `timeTriggered`, the event handlers the bridge calls) run to
-completion, so each entry point is proved on its own against its contract. The generated port API
-is the component's only view of other components: a `get_` reads the input frozen at dispatch
-(the region contents the bridge latched), a `put_` writes the output region, and their contracts
-say exactly that and `assigns` nothing else. The Microkit calls a component can make
-(`microkit_notify`, logging, `microkit_dbg_puts`) get stub contracts that assign nothing the
-contracts observe. Outside the proof: the generated bridge and queue code (unless annotated
-separately), seL4 and Microkit themselves (seL4 has its own proofs), timing, and properties
-between components, which stay with system testing, the compositions and the observers
-(section 11). In a mixed system, Verus proves the Rust components and WP the C ones, against the
-same GUMBO contracts.
+- a harness that calls the initialization entry point and then any sequence of dispatch entry
+  points, so that the analysis covers every reachable state of the component's globals, not only
+  the initial one (an analysis starting at `timeTriggered` with the globals' initial values covers
+  only the first dispatch);
+- the inputs' value ranges, from the port types only, and the validity of the memory the
+  component may touch. Restricting inputs by the integration assumes would exclude executions,
+  some with runtime errors, and make the result conditional on contracts that would then have to
+  be translated; that is an optional second run, reported as conditional on the assumes;
+- specifications for every external function the component calls (the port API's
+  implementation where it is analysed, otherwise its specification, and the Microkit calls it
+  reaches, logging wrappers included), each with `assigns … \from` clauses so that Eva knows what
+  they write and from what.
+
+That is a stage of its own (milestone 11a): it gives every C component a result before any contract
+is translated. Its external specifications are reused by the WP stage (11b); they remain
+assumptions in both, unless the implementations they describe are analysed too. An alarm Eva
+cannot discharge is a candidate, as a WP counterexample is (below).
+
+**Microkit C threads.** A protection domain is single-threaded and its entry points
+(`initialize`, `timeTriggered`, the handlers the bridge calls) run to completion, so each entry
+point can be proved on its own against its contract. The generated port API is the component's
+only view of other components, but it is not a read of an input frozen at dispatch: a data
+getter dequeues on every call, updates the cached `last_<port>_payload` when a fresh value
+arrived and copies the retained value to the caller; an event getter dequeues too
+(`QueueTemplate.scala` ~279, ~329); a put writes the output region. Their ACSL contracts must
+state those effects (the queue cursor and the cache they update, the destination they write, the
+return status, the treatment of an invalid message) or rest on an explicit abstraction of the
+queue whose own proof or test justifies it. The Microkit calls a component makes
+(`microkit_notify`, `microkit_dbg_puts`, and whatever the component's own logging reaches) get
+specifications that assign nothing the contracts observe. Outside the proof: the generated bridge
+and queue code (unless annotated separately), seL4 and Microkit themselves (seL4 has its own
+proofs), timing, and properties between components, which stay with system testing, the
+compositions and the observers (section 11). In a mixed system, Verus proves the Rust components
+and WP the C ones, against the same GUMBO contracts, once D30 makes their arithmetic agree.
 
 **Source and binary.** WP and Eva reason about the C source as the C standard defines it. Microkit
 and micro-ROS builds compile it with GCC or Clang, so a proof says nothing about miscompilation.
-CompCert, a formally verified C compiler, closes that gap for the code it compiles (the Slang C
-transpiler already supports it, `StaticTemplate.scala` ~349; the C core works with it through its
-portable overflow checks). Whether verified components are offered a CompCert build is D29.
+CompCert, a formally verified C compiler, closes that gap for the code it compiles: the Slang C
+transpiler already supports it (`StaticTemplate.scala` ~349), and the C core has a portable branch
+for compilers without the GCC/Clang overflow builtins, but building the core and the generated
+code with CompCert has not been tested; a versioned CompCert compile, link and run of the
+conformance test and a generated component is needed before claiming it. CompCert's theorem
+covers the compiled C only: it assumes the external libraries, the assembler and the linker, so
+it does not establish the correctness of a whole Microkit image. Whether verified components are
+offered a CompCert build is D29.
 
-**Semantics across Verus and ACSL.** D28 aligns the executable Rust GUMBOX with Slang's semantics
-but leaves the Verus specifications (`GumboRustPlugin`) as they are. If the Verus translation
-models fixed-width arithmetic differently from Slang's wrapping (mathematical integers, or Rust's
-overflow rules), a mixed system's Rust and C proofs would rest on different readings of the same
-contract. How the GUMBO → Verus translation models each operation of the table is to be checked
-before milestone 11b, and aligned with the ACSL translation if it differs (D30).
+**Semantics across Verus and ACSL (D30).** The GUMBO → Verus translation does not follow Slang's
+semantics today. `SlangExpUtil` emits ordinary Rust operators inside specification expressions,
+with casts at selected function arguments and returns only (`SlangExpUtil.scala` ~164, ~225;
+`GumboRustUtil.scala` ~328). In Verus specification code, arithmetic on fixed-width integers is
+mathematical (`int`), so `x + 1 > x` on a `u8` is always true where Slang wraps at 255; division
+and remainder are Euclidean, so `-3 / 2` is `-2` and `-3 % 2` is `1` where Slang gives `-1` and
+`-1`; division by zero is unspecified rather than an evaluation error; a boundary cast truncates
+but does not restore the semantics of each operation. Numeric `&` and `|` are rendered as
+Boolean conjunction and disjunction on the Verus path, and `>>>` halts generation
+(`SlangExpUtil.scala` ~1008). The ACSL translation models Slang's operations (wrap functions per
+width, the shift rules, truncating division, definedness conditions), so until D30 is done a
+mixed system's Rust and C proofs rest on different readings of the same contract. D30 aligns the
+Verus translation: per-operation wrapping in specifications, truncating division and remainder,
+explicit definedness, numeric bitwise operators. It must keep the existing Verus integration
+sound: arithmetic-bearing library function bodies are excluded from trusted executable
+specifications, and eligible functions are bound with `assume_specification`
+(`GumboRustPlugin.scala` ~114); a developer-supplied executable implementation of a
+specification function must equal its Verus counterpart (`GumboRustUtil.scala` ~464).
 
 **Relationship to testing and monitoring.** A failed proof's counterexample is a **candidate**:
 WP's models describe a failing proof obligation, which may come from an insufficient loop
@@ -1342,23 +1397,28 @@ GUMBOX core on the same test vectors (D26).
 
 ### 11. Microkit: C contracts in mixed Rust and C systems
 
-A Microkit system can mix Rust and C components today. Every contract check is Rust: a C
-thread's GUMBO contracts become Rust predicates (`GumboXRustPlugin`), which the component layer
+A Microkit system can mix Rust and C components today. Contract checks are Rust, except the
+R2U2 `monitor` clauses, which are native C (`GumboCPlugin`, Background): a C thread's ordinary
+GUMBO contracts become Rust predicates (`GumboXRustPlugin.scala` ~344), which the component layer
 of `crates/observers` evaluates (`ContractObserverPlugin`). Those layers do not run in the
 components: the system-test controller hosts them, and so do the gumbo and system-assertion
-monitor PDs under `--runtime-monitoring`. They read ports and GUMBO state variables through shared
-regions (`TestScheduler-design.md`, "Contract observation in the controller"). A C thread's state
-variables cannot be set by a system test (`TestSchedulerPlugin.scala` ~813; only Rust threads
-ingest), and there is no host harness for C threads.
+monitor PDs under `--runtime-monitoring` (`TestScheduler-design.md`, "Contract observation in the
+controller"). They read ports and GUMBO state variables through `SystemView`, which hands them
+typed values; the component layer saves a thread's pre-state at its dispatch and combines it with
+the values at completion (`ContractObserverPlugin.scala` ~741), and the controller's view applies
+per-receiver cursors, cached values and pending injections (`TestSchedulerPlugin.scala` ~3271).
+A violation is reported per entry point (IEP or CEP), without a clause or an evaluation-error
+detail (`ContractObserverPlugin.scala` ~1446). A C thread's state variables cannot be set by a
+system test (`TestSchedulerPlugin.scala` ~813), and there is no host harness for C threads.
 
 The C GUMBOX of section 1 serves Microkit C threads as well, so a mixed system checks each
-component's contracts in that component's language, and both languages follow Slang's semantics.
+component's contracts in that component's language, and both languages follow Slang's semantics
+(D28).
 
 **C contracts for Microkit C threads (D27).** For a Microkit C thread, codegen generates the C
 GUMBOX core (section 1) with the Microkit C adapter, which converts the thread's `CTypePlugin`
-values into the portable types with the representability checks of section 1 (`char` Character
-to `uint32_t`, terminated strings to byte arrays with a length), and these C predicates replace
-the Rust ones for the thread's component-level contracts. Uses:
+values into the portable types with the representability checks of section 1, and these C
+predicates replace the Rust ones for the thread's component-level contracts. Uses:
 
 - host unit tests of C threads (milestone 7), on the same core and generators as C++ and
   micro-ROS;
@@ -1367,48 +1427,176 @@ the Rust ones for the thread's component-level contracts. Uses:
   gain state-variable injection, so a test can set their GUMBO state as it can a Rust thread's;
 - runtime monitoring under `--runtime-monitoring`, reporting as the Rust checks do.
 
-**Where the checks run** (user decision, 2026-12-11). Where they run today: in the system-test
+**Where the checks run** (user decision, 2026-12-11): where they run today, in the system-test
 controller and in the monitor PDs, never in the components. The Microkit design keeps checks out
 of the components on purpose: they add no PD and no work to the schedule under test, and a fault
-in a component cannot corrupt or skip its own checks. Only the language changes. Each C thread's
+in a component cannot corrupt or skip its own checks. Only the language changes: each C thread's
 C GUMBOX is compiled into `crates/observers` as a C component layer and called from the Rust
-layers over FFI, on the thread's region contents, which are in the thread's own C layout. The
-Rust side passes the region bytes, as the C thread wrote them, to a generated C entry point per
-thread and entry point, which converts them through the Microkit C adapter and returns the
-verdict. The verdict, failure attribution and enable/disable rules are the Rust layers', so a C
-thread's violation is reported exactly as a Rust thread's. The controller and the monitor PDs
-then link C code: the C core and the adapter, and `fmod`/`fmodf` from the C library the Microkit
-build provides, when a contract uses float `%`.
+layers over FFI.
+
+**The FFI interface** (user decision, 2026-12-14). The Rust side keeps doing what it does today and
+C sees only validated snapshots:
+
+- The Rust layer obtains the values through `SystemView`, as for a Rust thread: the controller's
+  cursors, caches and injections apply unchanged, and only payload bytes reach C, never queue
+  metadata. It saves the pre-state at dispatch, as it does now.
+- **An injected value is validated before it becomes pending.** Today the controller records an
+  injected state value as the thread's pending pre-state (`TestSchedulerPlugin.scala` ~3037) and
+  returns it to the thread's checks before any validating read (~3532), while the thread adopts it
+  only through the queue's validating dequeue (~955). An injection the thread would reject (a
+  String with no NUL in bounds) therefore becomes the checks' pre-state while the thread keeps its
+  old state. Port injections have the same gap: the controller enqueues and then records the
+  supplied value in the system frame (`TestSchedulerPlugin.scala` ~2998, ~3308, ~3335), so a
+  rejected event-data value can look present to system assertions while consumers see no event.
+  These are defects of today's controller, for Rust threads as well. The fix: every injection,
+  into a state variable or a port, is checked first with the full generated validator the
+  receiving dequeue applies (`CTypePlugin.scala` ~88, ~201, ~249: a NUL in bounds for Strings,
+  valid enum discriminants and Boolean encodings, recursively through records and arrays), and a
+  value that fails is a test error at the injection, before any side effect: no enqueue, no
+  pending value, no observer cursor or frame change, no setup-batch change, whether checks are
+  enabled or not. Validity is exactly the dequeue's: a String that is terminated but not valid
+  UTF-8 passes, as it passes the queue, and is an evaluation error when a check reads it
+  (condition 2 below). Negative tests of Boolean and enum encodings inject raw bytes, since an
+  invalid value cannot be built as a typed Rust value. `TestScheduler-design.md` states the
+  guarantees this fix restores (the pending value is the pre-state the thread starts from; an
+  injected output is what consumers receive) and notes that they hold for valid values only until
+  then.
+- For each entry point it fills a C-compatible snapshot struct, generated per thread: every port
+  and state variable in the thread's own `CTypePlugin` layout (which the Rust types mirror), a
+  presence flag per event and event-data port, and for compute entry points the saved pre-state
+  beside the post-state. The structs live in the observer's memory, are owned by the Rust caller
+  and are only borrowed for the call; C keeps no pointer to them.
+- C converts the snapshot through the Microkit C adapter and evaluates the predicates. It returns
+  one of **holds**, **fails** (with the failing clause's identifier) or **evaluation error** (with
+  the clause and the error kind); a conversion the adapter rejects is an evaluation error too.
+- The Rust layer turns the result into the existing verdict, attribution and enable/disable
+  handling. Reports gain the clause and the error kind, for C and Rust threads alike, so the two
+  cannot be told apart by what they report.
+
+**Building it.** The controller and the monitor PDs link C into a Rust `no_std` crate. These PDs
+already combine C objects and a Rust static library, but `crates/observers` needs new build rules
+for the C core, the adapter and the generated predicates, the target headers they include, and no
+dependency on a C library beyond what the PD already links. Float `%` uses the runtime's own
+`fmod`/`fmodf` (section 1), since Microkit builds link no math library. The section-1 float
+requirements (no flush-to-zero, `-ffp-contract=off`, no `-ffast-math`) become build settings of
+those PDs.
 
 The **system layer** (compositions, `SysAssert_<id>`) stays in Rust: its assertions span threads,
 Rust and C alike, so Rust code still evaluates predicates over C threads' values. That is one
 reason for the next item.
 
-**Rust GUMBOX with Slang semantics (D28).** The Rust GUMBOX uses Rust's ordinary operators
-("What Microkit components get today"), which differ from Slang's, and so from the C core's:
+**Rust GUMBOX with Slang semantics (D28).** The Rust GUMBOX (`SlangExpUtil`'s Rust target) uses
+Rust's own semantics throughout, which differ from Slang's, and so from the C core's:
 
-| | Slang (the C core) | Rust operators |
+| | Slang (the C core) | Rust GUMBOX today |
 |---|---|---|
-| Fixed-width overflow (`+`, `-`, `*`, unary `-`) | wraps | panics in a debug build, wraps in a release build |
-| Shift count at or above the width, or negative | masked as in section 1 (`S8`/`S16` shift as 32-bit ints, then narrow) | panics in a debug build |
-| `MIN / -1`, `MIN % -1` | `MIN`, `0` | always panic |
-| `Z` | checked `int64_t` | as generated today |
+| Fixed-width overflow (`+`, `-`, `*`, unary `-`) | wraps | panics in a debug build, wraps in a release build (the default profiles; `overflow-checks` can change either) |
+| Shift count at or above the width, or negative | masked as in section 1 (`S8`/`S16` shift as 32-bit ints, then narrow) | an overflow check: panics in a debug build |
+| `MIN / -1`, `MIN % -1` | `MIN`, `0` | always panic, whatever the profile |
+| Conversions | each as the runtime implements it; a checked one out of range is an evaluation error | `as` casts (`SlangExpUtil.scala` ~374): 256 to `u8` is silently 0 in every profile |
+| Float `==` | raw bits: NaN equals the same NaN, `+0 != -0` | IEEE value comparison (`SlangExpUtil.scala` ~987) |
+| Record and array `==` | recursively, each field by its type's `==` | the derived `PartialEq` (`CRustTypePlugin.scala` ~333), so float fields compare by value |
+| Float to Boolean | raw bits (`-0.0` is true) | not supported: the conversion is emitted as `as bool` (`SlangExpUtil.scala` ~374, `MicrokitTypeUtil.scala` ~182), which Rust rejects (E0054) |
+| `Z` | checked 64-bit integer | no consistent representation: `Base_Types::Integer` maps to `usize`, touched unbounded types are rejected, bare `Z` literals are unsuffixed, and conversions to `Z` are rejected (`MicrokitTypeUtil.scala` ~184, ~333; `SlangExpUtil.scala` ~630) |
 
-So a contract can hold in one language and fail, or panic, in the other, and a Rust result can
-depend on the build profile. The Rust GUMBOX is changed to Slang's semantics: the `wrapping_*`
-operations where they coincide with Slang's (`wrapping_div` gives `MIN / -1 = MIN` and
-`wrapping_rem` gives `MIN % -1 = 0`; `U8`..`U64`, `S32` and `S64` shifts mask the count to the
-width, as Slang does), generated helpers where they do not (`S8`/`S16` shifts, which Slang
-performs as 32-bit ints, and `>>>` on signed types, which Rust lacks), checked `i64`
-for `Z`, and an evaluation error, not a panic, wherever the C core fails (division by zero, a
-range-checked conversion or construction out of range, `Z` overflow). Only the executable
-GUMBOX changes; the Verus specifications (`GumboRustPlugin`) are outside this item.
+The Rust GUMBOX is changed to Slang's semantics in all of these: `wrapping_add`/`sub`/`mul`/`neg`;
+`wrapping_div` and `wrapping_rem` for `MIN / -1 = MIN` and `MIN % -1 = 0`, after a zero-divisor
+check (they still panic on zero); `wrapping_shl`/`wrapping_shr` where they match Slang (unsigned
+8 to 64 bits, signed 32 and 64 bits); generated helpers where they do not (`S8`/`S16` shifts,
+performed on the value sign-extended to 32 bits and then narrowed, and `>>>` on signed types, by
+reinterpretation as unsigned at the promoted width); each conversion as the runtime implements it;
+float `==` and float-to-Boolean on raw bits; generated structural equality for records and arrays
+that applies each field's `==`; Character values computed as section 1 defines them, on signed
+32-bit intermediates (`i32`, wrapping), not on the stored `u8`: a stored Character byte is widened
+to its code point when read, and narrowed back, with the representability check, only when a
+value is stored (with `x = 255`, `(x + 1) > x` is true, as in Slang, where `u8` wrapping would make
+it false); a checked `i64` for `Z`; and an evaluation error, not a panic,
+wherever the C core fails (division by zero, a range-checked conversion or construction out of
+range, `Z` overflow). The Character and String representations are defined in the equivalence
+section below.
+
+**This changes behaviour without any panic**, so it is a semantic change for existing models:
+conversions that silently truncated become evaluation errors, float `==` on signed zeros and on
+NaNs gives the other answer, and record equality with float fields changes with it. Expected trees
+change and are regenerated with OK, and the release notes list the change. It also touches the
+Verus integration, whose constraints D30 lists. The bindings cover selected GUMBO **library
+functions** (`GumboRustPlugin.scala` ~114), arithmetic-bearing bodies excluded, and developer-supplied
+executable implementations of specification functions; ordinary component predicates are plain
+Boolean-returning functions with no Verus contract (`GumboXRustPlugin.scala` ~999). For the bound
+library functions and the developer-function interface, a change of signature (a result that can
+be an evaluation error) or body is made together with the specification side, not apart from it.
 
 It is tested as the C core is: a Rust conformance test, with expected values from the Slang
 runtime on the JVM and a generated self-checking Rust program built in both the debug and the
-release profile. A model changes behaviour only where Rust panicked or the two profiles
-disagreed; expected trees change, regenerated with OK. The change does not depend on the rest of
-this design and can be made at any time after milestone 1.
+release profile. It does not depend on milestones 2-6 and can be made at any time after
+milestone 1, together with the parts of D30 that the Verus bindings require.
+
+**Are a mixed system's contracts equivalent?** The C and the Rust GUMBOX are each tested against
+the same reference, the Slang runtime on the JVM, not against each other; if both conform, they
+agree on the operations of the table. Tests give evidence of that, not a proof. It holds only
+under further conditions:
+
+1. **Errors map to one verdict.** A C helper reports an evaluation error by returning false; the
+   Rust GUMBOX reports one as an evaluation error, not a panic (D28); both come back through the
+   FFI interface's three results or the Rust layer's equivalent, and the observers turn them into
+   the same verdict.
+2. **Both read the same values.** The observer layers deliberately see different views
+   (`TestScheduler-design.md` ~2013, ~2023): a thread's own checks see its pending injected state,
+   while system assertions see published state, and an injected producer event is visible to
+   consumers and to system assertions but hidden from the producer's own checks. Equivalence is
+   therefore about **the same logical check, in the same reader context and phase, on the same
+   values**: a C and a Rust evaluation of one check given one snapshot must agree, which holds if
+   the Microkit C adapter and the Rust types decode its bytes the same way. Two cases need a
+   definition, and get one here:
+   - **Character.** A Microkit Character is one byte: C `char`, Rust `u8`, not Rust `char`
+     (`MicrokitTypeUtil.scala` ~170, ~199). It is read as an unsigned byte on both sides, never
+     sign-extended through a signed `char`, and converts to the portable `uint32_t` code point
+     0-255. A portable Character above 255 cannot be stored in a Microkit port: that is checked
+     when a portable value is narrowed into a platform value, before any region is written.
+   - **String.** A Microkit String is a fixed array of Characters with a NUL terminator inside its
+     bound (`CTypePlugin.scala` ~235). Its value is the bytes before the first NUL; the bytes after
+     it are not part of the value, so two arrays with the same prefix and different trailing bytes
+     are equal strings. The value must be valid UTF-8; an array with no NUL in bounds, or with
+     invalid UTF-8, is not a String and its conversion is an evaluation error. Neither side
+     enforces this today. The queue validator drops a message with no NUL in bounds
+     (`QueueTemplate.scala` ~766), but the String validator only looks for that NUL and accepts
+     anything before it (`CTypePlugin.scala` ~235; bytes `ff 00` pass), and the Rust String type is
+     an array with no UTF-8 invariant (`CRustTypePlugin.scala` ~361). So both evaluation paths, the
+     Microkit C adapter and the Rust GUMBOX, check UTF-8 when they read a String value.
+3. **Proofs agree as well (D30).** Runtime agreement says nothing about the Verus and ACSL
+   translations, which must model the operations the same way.
+
+Even then, the bits of a NaN that float arithmetic or widening produces are unspecified on both
+sides (LLVM folds and reorders as C compilers do; Rust restricts which NaNs arithmetic can produce
+and keeps one computed NaN's bits stable, but does not fix them), so any
+observation of them can differ between a C and a Rust check; both depend on the target keeping
+subnormals (no flush-to-zero), a build obligation; and `Z` agrees only because both sides use
+checked 64-bit integers, both differing from the JVM beyond that range.
+
+**Cross-language conformance test.** Conditions 1 and 2 are tested, not assumed, extending
+milestone 1's model conformance (section 1) to three evaluators. For mixed test models, a JVM
+driver evaluates the Slang GumboX, the C GUMBOX (through a native runner) and the Rust GUMBOX
+(through a native runner) on identical pre/post containers. The runners take and return a wire
+format that keeps float bits and unsigned values exact and reports the verdict, the failing
+clause (from clause instrumentation in both GUMBOX generators) and an evaluation error with its
+clause and kind; a JVM exception counts as an evaluation error. All three must agree on the
+verdict, the clause and the error kind, with section 1's two exceptions: a vector where an
+evaluator reports observing the bits of a computed or signalling NaN is skipped and reported with
+the site, and a vector where a native evaluator reports a `Z` range error is compared C against
+Rust only and reported apart. Vectors are
+generated, plus edge cases: every width's wrap points and shift counts, `MIN / -1`, checked
+conversions at their limits, `Z` at its limits, inputs that raise an evaluation error in each
+kind of operation, signed zeros and NaNs given as inputs, and records with float fields. For C
+threads, a separate set of region tests feeds the same snapshot bytes to the Microkit C adapter
+and to the Rust types: Character bytes `0x00`-`0xff` (the upper half in particular), Strings with
+the same value and different bytes after the terminator, a String with invalid UTF-8 before its
+terminator (through the ordinary queue and view path, which accepts it today, and through the
+adapter directly), and a String with no terminator in bounds (through the adapter directly, since
+the queue validator drops it); plus injections, into state variables and into ports, of each
+kind the dequeue rejects (a String with no NUL in bounds, an invalid enum discriminant or Boolean
+encoding, as raw bytes), which must be rejected at the injection with no side effect, and of a
+terminated String with invalid UTF-8, which must be accepted and then be an evaluation error in
+the checks that read it.
 
 ## Milestones
 
@@ -1459,11 +1647,16 @@ this design and can be made at any time after milestone 1.
 6. **Python.** Binding package, test mode, Hypothesis unit tests, Python system harness (incl.
    micro-ROS and C++ components; the mixed-model Python variants as acceptance fixtures).
 7. **Microkit C** (section 11). Host unit harness on the same core and generators, with type
-   conversions; C GUMBOX for Microkit C threads in place of their Rust predicates, called from
-   the controller's and the monitor PDs' Rust layers (D27); state-variable injection for C threads; acceptance: a mixed Rust and C system whose
-   system tests and runtime monitoring check every thread's contracts, and a composition over a
-   Rust and a C thread. The Rust GUMBOX's change to Slang semantics (D28) is independent of
-   milestones 2-6 and can come earlier.
+   conversions; C GUMBOX for Microkit C threads in place of their Rust predicates, called over FFI
+   from the controller's and the monitor PDs' Rust layers on validated snapshots, with the
+   three-valued result and clause-level reports (D27); the observers' build rules for C (no C
+   library beyond the PD's, the runtime's own `fmod`/`fmodf`, the float build settings); state-
+   variable injection for C threads. Acceptance: a mixed Rust and C system whose system tests and
+   runtime monitoring check every thread's contracts; a composition over a Rust and a C thread;
+   the cross-language conformance test of section 11 (Slang GumboX, C GUMBOX and Rust GUMBOX with
+   the same verdict and clause on the same containers, the region tests included), which needs
+   D28. The Rust GUMBOX's change to Slang semantics (D28) is independent of milestones 2-6 and can
+   come earlier.
 8. **Runtime monitoring** (section 8) for strict C++ and micro-ROS, then Python, then lax nodes:
    hooks under `--runtime-monitoring`, production output capture and the last-value history, the
    monitor thread and queue, reports and the replay tool. Acceptance:
@@ -1493,10 +1686,12 @@ this design and can be made at any time after milestone 1.
 11. **GUMBO → ACSL (future, after milestone 7)** (section 10). It starts with a **feasibility
     spike**, as milestone 0 did for testing: Eva over the temp-control model's Microkit C sensor
     with hand-written stub contracts for its port API and Microkit calls, and one hand-written WP
-    proof of a simple guarantee of it; and the Verus arithmetic check of D30. Then:
-    - **11a. Runtime errors with Eva** on the pilot C components (micro-ROS and Microkit C), with
-      generated stubs for the port API and platform calls; unproved alarms reported as
-      candidates.
+    proof of a simple guarantee of it, with the port API's queue effects specified or abstracted;
+    and, if not done with D28, the Verus alignment of D30. Then:
+    - **11a. Runtime errors with Eva** on the pilot C components (micro-ROS and Microkit C), with a
+      generated analysis context: an initialize-then-any-dispatch harness, input ranges and memory
+      validity, and `assigns … \from` specifications for the port API and platform calls;
+      unproved alarms reported as candidates.
     - **11b. Contracts with WP.** ACSL generator from the resolved
     predicate set, with the wrapping and port models; contracts for the generated port API and
     platform stubs; Frama-C WP on the pilot C components (the temp-control model's micro-ROS
@@ -1564,7 +1759,7 @@ Also two discrepancies in the Microkit runtime monitor generated by
 | D24 | Compositions at run time | not monitored (harness only); causal compositions from consumed/produced message identities, with harness frames redefined to match | not monitored now; causal design later |
 | D25 | Handler-local assumes and cases | warn that they are unchecked, and add them to arsit's GumboX and the C core together later; add them to the C core only (no Slang oracle); reject threads that use them | warn now, arsit + C together later |
 | D26 | GUMBO → ACSL modelling (future) | arithmetic: generated logic wrap functions per width and operation, or restrict to code whose RTE obligations prove no overflow and use mathematical integers; floats: explicit rounded-operation and bit-equality logic, or a profile rejecting float arithmetic and equality recursively; `Z`: the C core's range checks, or mathematical integers with an explicitly scoped divergence; ports: fields of the component's base struct, or ghost state; cross-check: E-ACSL against the C GUMBOX core, or none; C++ threads: opt-in C kernel over the portable containers with a generated shell, ESBMC bounded checking of the C++ logic, C++26 contracts as runtime checks, or no static verification | wrap functions, the C core's `Z` range checks, floats rejected until rounded-operation and bit-equality logic exist, base-struct fields, E-ACSL cross-check, opt-in C kernel for C++ with write flags and output history (ESBMC where C++ is kept) |
-| D27 | Where a Microkit C thread's C contract checks run | in the controller and the monitor PDs, each C thread's C GUMBOX linked into the Rust layers and called over FFI on the thread's region contents; in the thread's own partition (adds work to the schedule under test, shares the thread's fault domain, needs a verdict channel per thread); keep Rust predicates for C threads | **decided (user, 2026-12-11):** in the controller and the monitor PDs, over FFI |
+| D27 | Where a Microkit C thread's C contract checks run | in the controller and the monitor PDs, each C thread's C GUMBOX linked into the Rust layers and called over FFI on the thread's region contents; in the thread's own partition (adds work to the schedule under test, shares the thread's fault domain, needs a verdict channel per thread); keep Rust predicates for C threads | **decided (user, 2026-12-11):** in the controller and the monitor PDs, over FFI; the interface (user, 2026-12-14): the Rust layer builds a validated snapshot from `SystemView` (pre-state saved at dispatch, payload only), C returns holds / fails with clause / evaluation error with clause and kind |
 | D28 | Rust GUMBOX arithmetic | Slang semantics (`wrapping_*`, helpers, checked `i64` `Z`, evaluation errors instead of panics); Rust's operators as today | **decided (user, 2026-12-11):** Slang semantics, tested by a Rust conformance test |
 | D29 | Binary-level assurance for verified C components | source-level proofs only (documented); a CompCert build offered for verified components; translation validation of the GCC/Clang output | source-level first; CompCert as an option once 11b works |
-| D30 | Arithmetic in the GUMBO → Verus specifications | check how the Verus translation models each operation of the table, and align it with Slang (and so with the ACSL translation) if it differs; leave it | check before 11b, align if it differs |
+| D30 | Arithmetic in the GUMBO → Verus specifications | align with Slang (per-operation wrapping, truncating division and remainder, explicit definedness, numeric bitwise operators), keeping the executable/specification bindings sound; leave it, documenting that Verus proves a mathematical reading | **known mismatch (2026-12-14), to fix:** align, with D28 where the bindings require it, at the latest before 11b |

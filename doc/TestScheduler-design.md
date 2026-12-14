@@ -2020,6 +2020,15 @@ everyone else, the system layer included, reads the thread's actual state -- and
 cleared when `<thread>`'s completion is accounted for (or, after an overrun or unobserved
 dispatches, when the controller learns the thread has run).
 
+*Known defect (2026-12-14):* the pending value is the pre-state the thread starts from only if the
+thread's dequeue accepts it. The controller records it before any validation, so an injected value
+the dequeue rejects (a String with no NUL in bounds, an invalid enum or Boolean encoding) becomes
+the checks' pre-state while the thread keeps its old state. The same holds for port injections:
+the supplied value enters the frame even when the consumers' dequeue drops it. The fix validates
+every injection first, with the receiving dequeue's validator, and rejects a failing one as a test
+error before any side effect (`CppPythonTestingAndMonitoring-design.md`, section 11, "The FFI
+interface").
+
 Port injections need care too.  An injection into a producer's *output* region is what its
 consumers receive, but it is not the producer's own output: `put_<producer>_<port>` also
 consumes the element from the producer's own cursor, so its next completion check does not take
