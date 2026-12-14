@@ -12,7 +12,7 @@ import org.sireum.hamr.codegen.microkit.plugins.linters.{MicrokitLinterPlugin, T
 import org.sireum.hamr.codegen.microkit.plugins.rust.component.CRustComponentPlugin
 import org.sireum.hamr.codegen.microkit.plugins.rust.types.{CRustTypePlugin, CRustTypeProvider}
 import org.sireum.hamr.codegen.microkit.plugins.{MicrokitFinalizePlugin, MicrokitPlugin, StoreUtil}
-import org.sireum.hamr.codegen.microkit.types.MicrokitTypeUtil
+import org.sireum.hamr.codegen.microkit.types.{MicrokitLayout, MicrokitTypeUtil}
 import org.sireum.hamr.codegen.microkit.util.MicrokitUtil
 import org.sireum.hamr.codegen.microkit.{MicrokitCodegen, rust => RAST}
 import org.sireum.hamr.ir.{Aadl, Direction}
@@ -464,6 +464,20 @@ object CRustTestingPlugin {
         case a: ArrayType =>
           val baseRep = cRustTypeProvider.getRepresentativeType(a.baseType)
           val baseNp = cRustTypeProvider.getTypeNameProvider(baseRep)
+          val dim = st"${(np.packageRustNames, "::")}::${CRustTypePlugin.getArrayDimName(np, 0)}"
+
+          // A String is valid only when terminated within its bounds: its dequeue drops it
+          // otherwise (SharedMemorySafety-design.md, D6), so a generated one always has a NUL at
+          // some position before its end -- through shrinking too, as the map applies to every
+          // candidate.  The _cust strategy stays unrestricted, for tests that want invalid values.
+          val isString: B = o.name == MicrokitLayout.stringTypeName || a.name == MicrokitLayout.stringTypeName
+          val defaultBody: ST =
+            if (isString)
+              st"""($custName(${getDefaultGenerator("base_strategy", baseRep)}), 0..$dim).prop_map(|(mut s, n)| {
+                  |  s[n] = 0;
+                  |  s
+                  |})"""
+            else st"""$custName(${getDefaultGenerator("base_strategy", baseRep)})"""
 
           val defaultStrategy = RAST.FnImpl(
             visibility = RAST.Visibility.Public,
@@ -473,8 +487,7 @@ object CRustTestingPlugin {
                 inputs = ISZ(),
                 outputs = RAST.FnRetTyImpl(RAST.TyFixMe(st"impl Strategy<Value = ${np.qualifiedRustName}>"))),
               fnHeader = RAST.FnHeader(F), generics = None(), verusHeader = None()),
-            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
-              st"""$custName(${getDefaultGenerator("base_strategy", baseRep)})""")))),
+            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(defaultBody)))),
             meta = ISZ(), comments = ISZ(), attributes = ISZ(),
             verusAttributeSyntax = options.verusAttributeSyntax, contract = None())
 
@@ -486,8 +499,6 @@ object CRustTestingPlugin {
               ident = RAST.IdentString(baseStrategyName),
               attributes = ISZ(),
               bounds = RAST.GenericBoundFixMe(st"Strategy<Value = ${baseNp.qualifiedRustName}>"))
-
-          val dim = st"${(np.packageRustNames, "::")}::${CRustTypePlugin.getArrayDimName(np, 0)}"
 
           val paramName = "base_strategy"
           val param = RAST.ParamImpl(

@@ -103,7 +103,7 @@ object MicrokitTypeUtil {
   @pure def getCRustTypeDefaultVerusValue(a: AadlType, cRustTypeProvider: CRustTypeProvider): ST = {
     cRustTypeProvider.getRepresentativeType(a) match {
       case b: BaseType => return st"${MicrokitTypeUtil.getRustPrimitiveDefaultValue(a.name)}"
-      case _ if a.name == "Base_Types::String" => return st"[0; Base_Types::String::Base_Types_String_DIM_0]"
+      case _ if a.name == "Base_Types::String" => return st"[0; Base_Types::Base_Types_String_DIM_0]"
       case at: ArrayType =>
         assert(at.dimensions.size == 1, "Need to handle multi-dim arrays")
         val np = cRustTypeProvider.getTypeNameProvider(at)

@@ -10,11 +10,12 @@ import org.sireum.hamr.codegen.common.util.{HamrCli, HamrTimeUnit, ModelUtil, Re
 import org.sireum.hamr.codegen.common.plugin.ModelTransformerPlugin
 import org.sireum.hamr.codegen.microkit.MicrokitCodegen.toolName
 import org.sireum.hamr.codegen.microkit.plugins.{ComponentGenProfile, MicrokitFinalizePlugin, MicrokitPlugin, StoreUtil}
+import org.sireum.hamr.codegen.microkit.plugins.linters.MicrokitLinterPlugin
 import org.sireum.hamr.codegen.microkit.plugins.c.connections.CConnectionProviderPlugin
 import org.sireum.hamr.codegen.microkit.plugins.rust.apis.{ComponentApiContributions, CRustApiPlugin}
 import org.sireum.hamr.codegen.microkit.plugins.rust.component.CRustComponentPlugin
 import org.sireum.hamr.codegen.microkit.connections.{ConnectionStore, DefaultConnectionStore, DefaultSystemContributions, UberConnectionContributions, cConnectionContributions}
-import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, TypeUtil}
+import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, EnumType, TypeUtil}
 import org.sireum.hamr.codegen.microkit.plugins.c.types.CTypePlugin
 import org.sireum.hamr.codegen.microkit.plugins.rust.types.CRustTypePlugin
 import org.sireum.hamr.codegen.microkit.types.{MicrokitLayout, MicrokitTypeUtil, QueueTemplate}
@@ -171,7 +172,8 @@ object TestSchedulerPlugin {
             isEvent = isEventPort || isEventDataPort,
             isPureEvent = isEventPort,
             isProducerOutput = isProducerOutput,
-            readers = readersOf(p.outgoingPortPath))
+            readers = readersOf(p.outgoingPortPath),
+            validated = MicrokitLayout.hasInvalidBitPatterns(cc.aadlType, cTypeProvider.substitutions))
         case _ =>
       }
     }
@@ -219,6 +221,53 @@ object TestSchedulerPlugin {
   /** One injectable GUMBO state variable: the thread that owns it, its type, and the names
     * of the plugin-declared region that carries an injected value to that thread.
     */
+  /** The first statement of a controller `test_put_*`: refuse, before enqueueing, a value the
+    * receiving dequeue would drop (it validates with the same `<T>_is_valid`).  A type with no
+    * invalid bit patterns is not checked there either. */
+  @pure def injectionGuard(cTypeName: String, validated: B): ST = {
+    if (validated) {
+      return (
+        st"""if (!${CTypePlugin.validatorName(cTypeName)}(value)) {
+            |  return false;
+            |}""")
+    } else {
+      return st"// every bit pattern is a $cTypeName, as the receiving dequeue assumes"
+    }
+  }
+
+  /** The controller's exported wrapper over the static inline `<T>_is_valid`, which Rust
+    * cannot call: one per C type a test can inject. */
+  @strictpure def validatorWrapperSig(cTypeName: String): ST =
+    st"bool ${validatorWrapperName(cTypeName)}(const $cTypeName *value)"
+
+  @strictpure def validatorWrapperName(cTypeName: String): String = s"test_valid_$cTypeName"
+
+  /** The function name of a generated C signature `ret name(params)`. */
+  @pure def functionName(sig: ST): String = {
+    val str = sig.render
+    val sops = ops.StringOps(str)
+    val paren = sops.indexOf('(')
+    val space = sops.lastIndexOfFrom(' ', paren)
+    return sops.substring(space + 1, paren)
+  }
+
+  /** Model enum labels are C enumerators in the ordinary identifier namespace the controller's
+    * generated functions also use; a label equal to one of their names would break the build.
+    * Only the enums whose C definitions are emitted (the touched types CTypePlugin generates)
+    * can collide. */
+  def reportEnumLabelCollisions(functionNames: ISZ[String], types: AadlTypes, store: Store, reporter: Reporter): Unit = {
+    for (name <- MicrokitLinterPlugin.getTouchedTypes(store).orderedDependencies) {
+      types.typeMap.get(name).get match {
+        case e: EnumType =>
+          for (label <- e.values if ops.ISZOps(functionNames).contains(label)) {
+            reporter.error(None(), toolName,
+              s"The enum ${e.name} has a value named '$label', which is also the name of a function the system-test controller generates; rename the value")
+          }
+        case _ =>
+      }
+    }
+  }
+
   @pure def injectableStateVars(symbolTable: SymbolTable, types: AadlTypes, store: Store): ISZ[InjectableStateVar] = {
     val cTypeProvider = CTypePlugin.getCTypeProvider(store).get
     val rustTypeProvider = CRustTypePlugin.getCRustTypeProvider(store).get
@@ -242,7 +291,8 @@ object TestSchedulerPlugin {
                 rustTypeProvider.getRepresentativeType(aadlType)).qualifiedRustName,
               // the whole injection queue (queue size 1), from HAMR's layout -- not a fixed
               // page, which a large state variable outgrew (SharedMemorySafety-design.md, D4)
-              sizeInKiBytes = MicrokitLayout.queueRegionKiBytes(aadlType, cTypeProvider.substitutions, 1))
+              sizeInKiBytes = MicrokitLayout.queueRegionKiBytes(aadlType, cTypeProvider.substitutions, 1),
+              validated = MicrokitLayout.hasInvalidBitPatterns(aadlType, cTypeProvider.substitutions))
           case _ =>
         }
       }
@@ -481,7 +531,11 @@ object TestSchedulerPlugin {
                                    val regionName: String,
                                    val cTypeName: String,
                                    val rustTypeName: String,
-                                   val sizeInKiBytes: Z) {
+                                   val sizeInKiBytes: Z,
+                                   // the type has invalid bit patterns, so the thread's dequeue
+                                   // validates what it reads, and an injection must be checked
+                                   // the same way first (MicrokitLayout.hasInvalidBitPatterns)
+                                   val validated: B) {
   /** The C global microkit patches with this region's address via setvar_vaddr. */
   @strictpure def queueVar: String = s"inj_sv_${varName}_queue"
 }
@@ -522,7 +576,11 @@ object TestSchedulerPlugin {
                                  val isProducerOutput: B,
                                  // thread ids whose contracts can read it: the producer and
                                  // every consumer
-                                 val readers: ISZ[String]) {
+                                 val readers: ISZ[String],
+                                 // the type has invalid bit patterns, so its consumers' dequeues
+                                 // validate what they read, and an injection must be checked the
+                                 // same way first (MicrokitLayout.hasInvalidBitPatterns)
+                                 val validated: B) {
   /** A test's `put_` into this region is not the producer's own output: the producer's
     * check must not read it back as such (see `observe::injected_port_*`). */
   @strictpure def injectionHidesFromProducer: B = isEvent && isProducerOutput
@@ -718,7 +776,7 @@ object TestSchedulerPlugin {
       val qn = QueueTemplate.getTypeQueueName(r.cTypeName, r.queueSize)
       val vaddr = MicrokitUtil.KiBytesToHexH(TestSchedulerPlugin.observableVaddrKiB(regions, i), F)
       val getSig = st"bool test_get_${r.accessor}(${r.cTypeName} *value)"
-      val putSig = st"void test_put_${r.accessor}(${r.cTypeName} *value)"
+      val putSig = st"bool test_put_${r.accessor}(${r.cTypeName} *value)"
 
       val getImpl =
         st"""volatile $qt *tc_${r.accessor}_queue = (volatile $qt *) $vaddr;
@@ -743,7 +801,9 @@ object TestSchedulerPlugin {
            st"""$getImpl
                |
                |$putSig {
+               |  ${TestSchedulerPlugin.injectionGuard(r.cTypeName, r.validated)}
                |  ${qn}_enqueue(($qt *) tc_${r.accessor}_queue, value);
+               |  return true;
                |}""")
       accessorInits = accessorInits :+
         st"${qn}_Recv_init(&tc_${r.accessor}_recv, ($qt *) tc_${r.accessor}_queue);"
@@ -829,13 +889,15 @@ object TestSchedulerPlugin {
       val qt = QueueTemplate.getTypeQueueTypeName(v.cTypeName, 1)
       val qn = QueueTemplate.getTypeQueueName(v.cTypeName, 1)
       val vaddr = MicrokitUtil.KiBytesToHexH(TestSchedulerPlugin.injectVaddrKiB(injectables, ki), F)
-      val sig = st"void test_put_${v.threadId}_sv_${v.varName}(${v.cTypeName} *value)"
+      val sig = st"bool test_put_${v.threadId}_sv_${v.varName}(${v.cTypeName} *value)"
       injSigs = injSigs :+ sig
       injImpls = injImpls :+
         st"""volatile $qt *tc_inj_${v.threadId}_sv_${v.varName}_queue = (volatile $qt *) $vaddr;
             |
             |$sig {
+            |  ${TestSchedulerPlugin.injectionGuard(v.cTypeName, v.validated)}
             |  ${qn}_enqueue(($qt *) tc_inj_${v.threadId}_sv_${v.varName}_queue, value);
+            |  return true;
             |}"""
       ki = ki + 1
     }
@@ -910,11 +972,32 @@ object TestSchedulerPlugin {
       ck = ck + 1
     }
 
+    // An injection is checked, before any side effect, with the validator the receiving
+    // dequeue applies (CppPythonTestingAndMonitoring-design.md, section 11, "The FFI
+    // interface").  The <T>_is_valid validators are static inline in the types header, so the
+    // Rust side gets one exported wrapper per C type, deduplicated across ports and state
+    // variables; a type with no invalid bit patterns needs none (its dequeue does not check).
+    var validTypes: ISZ[String] = ISZ()
+    for (t <- (for (r <- regions if !r.isStateVar && r.validated) yield r.cTypeName) ++
+              (for (v <- injectables if v.validated) yield v.cTypeName)
+         if !ops.ISZOps(validTypes).contains(t)) {
+      validTypes = validTypes :+ t
+    }
+    val validSigs: ISZ[ST] = for (t <- validTypes) yield TestSchedulerPlugin.validatorWrapperSig(t)
+    val validImpls: ISZ[ST] = for (t <- validTypes) yield
+      st"""${TestSchedulerPlugin.validatorWrapperSig(t)} {
+          |  return ${CTypePlugin.validatorName(t)}(value);
+          |}"""
+    TestSchedulerPlugin.reportEnumLabelCollisions(
+      ISZ(s"${TestSchedulerPlugin.controllerName}_notify_scheduler", s"${TestSchedulerPlugin.controllerName}_print") ++
+        (for (sig <- accessorSigs ++ injSigs ++ clrSigs ++ validSigs) yield TestSchedulerPlugin.functionName(sig)),
+      types, localStore, reporter)
+
     val cContribs = cConnectionContributions(
-      cPortApiMethodSigs = ISZ(notifySig, printSig) ++ accessorSigs ++ injSigs ++ clrSigs,
+      cPortApiMethodSigs = ISZ(notifySig, printSig) ++ accessorSigs ++ injSigs ++ clrSigs ++ validSigs,
       cBridge_EntrypointMethodSignatures = ISZ(),
       cBridge_GlobalVarContributions = ISZ(),
-      cBridge_PortApiMethods = ISZ(notifyImpl, printImpl) ++ accessorImpls ++ injImpls ++ clrImpls,
+      cBridge_PortApiMethods = ISZ(notifyImpl, printImpl) ++ accessorImpls ++ injImpls ++ clrImpls ++ validImpls,
       cBridge_InitContributions = accessorInits,
       cBridge_ComputeContributions = ISZ(),
       cUser_MethodDefaultImpls = ISZ())
@@ -2974,10 +3057,49 @@ object StaticContent {
         (batchConsumers.getOrElse(f.accessor, ISZ()) :+ ((ps.threadId, f.fieldName)))
       batchTypes = batchTypes + f.accessor ~> f.rustTypeName
     }
+    // An injection the receiving dequeue would drop is refused before any side effect
+    // (CppPythonTestingAndMonitoring-design.md, section 11, "The FFI interface"): each setter
+    // first calls its preflight_, which checks the value with the dequeue's own validator.
+    var validExterns: ISZ[String] = ISZ()
+    def validatorExtern(cTypeName: String, rustTypeName: String): Unit = {
+      if (!ops.ISZOps(validExterns).contains(cTypeName)) {
+        validExterns = validExterns :+ cTypeName
+        externs = externs :+
+          st"fn ${TestSchedulerPlugin.validatorWrapperName(cTypeName)}(value: *const $rustTypeName) -> bool;"
+      }
+    }
+    def preflight(name: String, target: String, rustTypeName: String, cTypeName: String, validated: B): ST = {
+      if (validated) {
+        validatorExtern(cTypeName, rustTypeName)
+        return (
+          st"""/// Whether `$target`'s dequeue would accept `value`; if not, the running test fails and
+              |/// the caller changes nothing.
+              |fn preflight_$name(value: &$rustTypeName) -> bool {
+              |  rejected_unless("$target", "$rustTypeName", unsafe { ${TestSchedulerPlugin.validatorWrapperName(cTypeName)}(value) })
+              |}""")
+      } else {
+        return (
+          st"""/// Every bit pattern is a `$rustTypeName`, so `$target`'s dequeue accepts any value.
+              |fn preflight_$name(_value: &$rustTypeName) -> bool {
+              |  true
+              |}""")
+      }
+    }
+    wrappers = wrappers :+
+      st"""/// Fail the running test when an injection is refused: the receiving dequeue would drop
+          |/// the value, so the checks must not see it either.  Returns `ok`.
+          |fn rejected_unless(target: &str, ty: &str, ok: bool) -> bool {
+          |  if !ok {
+          |    crate::system_tests::harness::fail_with(format_args!(
+          |      "injection into {} ({}) rejected: not a valid {}, so the receiving dequeue would drop it; nothing was changed",
+          |      target, ty, ty));
+          |  }
+          |  ok
+          |}"""
     for (r <- regions) {
       externs = externs :+ st"fn test_get_${r.accessor}(value: *mut ${r.rustTypeName}) -> bool;"
       if (!r.isStateVar) {
-        externs = externs :+ st"fn test_put_${r.accessor}(value: *mut ${r.rustTypeName});"
+        externs = externs :+ st"fn test_put_${r.accessor}(value: *mut ${r.rustTypeName}) -> bool;"
       }
       val kind: String = if (r.isStateVar) "GUMBO state variable" else "port"
       wrappers = wrappers :+
@@ -2992,62 +3114,89 @@ object StaticContent {
       // observers but never by the thread. Setting one goes through its injection region
       // instead, emitted below, so no writer is offered here.
       if (!r.isStateVar) {
-        val body: ISZ[ST] =
+        // the enqueue first; the observers learn of the injection only once it is in
+        val observeCall: ISZ[ST] =
           if (hasObserve && r.injectionHidesFromProducer)
-            ISZ(
-              st"let mut v = value;",
-              st"unsafe { test_put_${r.accessor}(&mut v); }",
-              st"crate::system_tests::observe::injected_port_${r.accessor}(&v);")
-          else
-            ISZ(
-              st"""unsafe {
-                  |  let mut v = value;
-                  |  test_put_${r.accessor}(&mut v);
-                  |}""")
+            ISZ(st"crate::system_tests::observe::injected_port_${r.accessor}(&v);")
+          else ISZ()
+        val inject: ST =
+          st"""/// The send itself, of a value its preflight_ accepted.  The C side checks it again
+              |/// (it refuses what the dequeue would drop); false when it did.
+              |fn inject_${r.accessor}(value: ${r.rustTypeName}) -> bool {
+              |  let mut v = value;
+              |  if !unsafe { test_put_${r.accessor}(&mut v) } {
+              |    return rejected_unless("${r.accessor}", "${r.rustTypeName}", false);
+              |  }
+              |  ${(observeCall, "\n")}
+              |  true
+              |}"""
+        val pre = preflight(r.accessor, r.accessor, r.rustTypeName, r.cTypeName, r.validated)
         if (batchConsumers.contains(r.accessor)) {
           // An explicit put_ is a deliberate send, which every consumer receives; it also moves
           // the queue past the batch's saved position, so it ends the connection's batch (D39).
+          // A refused value ends nothing.
           wrappers = wrappers :+
             st"""/// Publish `value` to the port `${r.accessor}`, as its producer would.  Every consumer
-                |/// receives it, and it ends this connection's setup batch (D39).
+                |/// receives it, and it ends this connection's setup batch (D39).  A value the
+                |/// consumers' dequeue would drop fails the test and changes nothing.
                 |pub fn put_${r.accessor}(value: ${r.rustTypeName}) {
+                |  if !preflight_${r.accessor}(&value) {
+                |    return;
+                |  }
                 |  end_setup_batch_${r.accessor}();
                 |  inject_${r.accessor}(value);
                 |}
                 |
-                |/// The send itself, without ending the setup batch: what the setters use.
-                |fn inject_${r.accessor}(value: ${r.rustTypeName}) {
-                |  ${(body, "\n")}
-                |}"""
+                |$pre
+                |
+                |$inject"""
         } else {
           wrappers = wrappers :+
-            st"""/// Publish `value` to the port `${r.accessor}`, as its producer would.
+            st"""/// Publish `value` to the port `${r.accessor}`, as its producer would.  A value the
+                |/// consumers' dequeue would drop fails the test and changes nothing.
                 |pub fn put_${r.accessor}(value: ${r.rustTypeName}) {
-                |  ${(body, "\n")}
-                |}"""
+                |  if !preflight_${r.accessor}(&value) {
+                |    return;
+                |  }
+                |  inject_${r.accessor}(value);
+                |}
+                |
+                |$pre
+                |
+                |$inject"""
         }
       }
     }
 
     for (v <- injectables) {
       externs = externs :+
-        st"fn test_put_${v.threadId}_sv_${v.varName}(value: *mut ${v.rustTypeName});"
+        st"fn test_put_${v.threadId}_sv_${v.varName}(value: *mut ${v.rustTypeName}) -> bool;"
       // The contract checks must see the injected value as the thread's pre-state, though
-      // its sv_ region still holds the old one until the thread dispatches.
-      val putBody: ISZ[ST] =
-        (if (hasObserve) ISZ(st"crate::system_tests::observe::injected_${v.threadId}_sv_${v.varName}(value.clone());")
-         else ISZ[ST]()) :+
-          st"""unsafe {
-              |  let mut v = value;
-              |  test_put_${v.threadId}_sv_${v.varName}(&mut v);
-              |}"""
+      // its sv_ region still holds the old one until the thread dispatches -- but only a value
+      // the thread will adopt: one its injection dequeue accepts, and only once it is enqueued.
+      val target = s"${v.threadId}.${v.varName}"
+      val name = s"${v.threadId}_sv_${v.varName}"
+      val observeCall: ISZ[ST] =
+        if (hasObserve) ISZ(st"crate::system_tests::observe::injected_$name(v);")
+        else ISZ()
       wrappers = wrappers :+
         st"""/// Set the GUMBO state variable `${v.varName}` on `${v.threadId}`.  The thread adopts
             |/// it at the start of its next dispatch, before computing; if nothing is set it keeps
-            |/// the value it already had.
-            |pub fn put_${v.threadId}_sv_${v.varName}(value: ${v.rustTypeName}) {
-            |  ${(putBody, "\n")}
-            |}"""
+            |/// the value it already had.  A value the thread's dequeue would drop fails the test
+            |/// and changes nothing.
+            |pub fn put_$name(value: ${v.rustTypeName}) {
+            |  if !preflight_$name(&value) {
+            |    return;
+            |  }
+            |  let mut v = value;
+            |  if !unsafe { test_put_$name(&mut v) } {
+            |    rejected_unless("$target", "${v.rustTypeName}", false);
+            |    return;
+            |  }
+            |  ${(observeCall, "\n")}
+            |}
+            |
+            |${preflight(name, target, v.rustTypeName, v.cTypeName, v.validated)}"""
     }
     // D14: one container per thread, with no Default, so rustc refuses a test that leaves a
     // field out. Adding a state variable to the model then breaks stale tests at compile time
@@ -3099,6 +3248,9 @@ object StaticContent {
               |/// first `Some` on the connection in a batch injects it once; another consumer's
               |/// `Some` with the same value shares that injection, and a different one fails the test.
               |fn setup_some_$tp(value: $ty) {
+              |  if !preflight_$a(&value) {
+              |    return;
+              |  }
               |  unsafe {
               |    SETUP_NONE_$tp = false;
               |    match &SETUP_BATCH_$a {
@@ -3113,7 +3265,9 @@ object StaticContent {
               |      }
               |      None => {
               |        let s0 = test_sent_$a();
-              |        inject_$a(value.clone());
+              |        if !inject_$a(value.clone()) {
+              |          return;
+              |        }
               |        SETUP_BATCH_$a = Some((s0, value, "${c._1}.${c._2}"));
               |        test_clear_$tp(s0);
               |        setup_resend_none_$a();
@@ -3198,6 +3352,18 @@ object StaticContent {
                 |  None => setup_none_${ps.threadId}_${f.fieldName}(),
                 |}"""
           else st"${f.setter}(s.${f.fieldName});"
+      // Every field is checked before any is applied (a setup_none_ or clear included), so a
+      // container with one value its dequeue would drop changes nothing.
+      var preflights: ISZ[ST] = ISZ()
+      for (f <- ps.fields) {
+        val pf = s"preflight_${ops.StringOps(f.setter).substring(4, f.setter.size)}"
+        preflights = preflights :+
+          (if (f.isEvent)
+            st"""if let Some(v) = &s.${f.fieldName} {
+                |  ok = $pf(v) && ok;
+                |}"""
+          else st"ok = $pf(&s.${f.fieldName}) && ok;")
+      }
       containers = containers :+
         st"""/// Complete pre-state for `${ps.threadId}`: every input port and GUMBO state
             |/// variable it has.  There is deliberately no `Default` -- name every field.  An
@@ -3210,6 +3376,11 @@ object StaticContent {
             |/// it up on its next dispatch, so the usual ordering applies: park immediately
             |/// before it with `api::run_to_thread`, set, then `api::sstep(1)`.
             |pub fn set_${ps.threadId}(s: ${ps.threadId}_PreState) {
+            |  let mut ok = true;
+            |  ${(preflights, "\n")}
+            |  if !ok {
+            |    return;
+            |  }
             |  ${(sets, "\n")}
             |}"""
     }
