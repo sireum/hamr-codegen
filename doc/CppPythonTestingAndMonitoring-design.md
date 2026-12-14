@@ -1440,27 +1440,24 @@ C sees only validated snapshots:
 - The Rust layer obtains the values through `SystemView`, as for a Rust thread: the controller's
   cursors, caches and injections apply unchanged, and only payload bytes reach C, never queue
   metadata. It saves the pre-state at dispatch, as it does now.
-- **An injected value is validated before it becomes pending.** Today the controller records an
-  injected state value as the thread's pending pre-state (`TestSchedulerPlugin.scala` ~3037) and
-  returns it to the thread's checks before any validating read (~3532), while the thread adopts it
-  only through the queue's validating dequeue (~955). An injection the thread would reject (a
-  String with no NUL in bounds) therefore becomes the checks' pre-state while the thread keeps its
-  old state. Port injections have the same gap: the controller enqueues and then records the
-  supplied value in the system frame (`TestSchedulerPlugin.scala` ~2998, ~3308, ~3335), so a
-  rejected event-data value can look present to system assertions while consumers see no event.
-  These are defects of today's controller, for Rust threads as well. The fix: every injection,
-  into a state variable or a port, is checked first with the full generated validator the
-  receiving dequeue applies (`CTypePlugin.scala` ~88, ~201, ~249: a NUL in bounds for Strings,
-  valid enum discriminants and Boolean encodings, recursively through records and arrays), and a
-  value that fails is a test error at the injection, before any side effect: no enqueue, no
-  pending value, no observer cursor or frame change, no setup-batch change, whether checks are
-  enabled or not. Validity is exactly the dequeue's: a String that is terminated but not valid
-  UTF-8 passes, as it passes the queue, and is an evaluation error when a check reads it
-  (condition 2 below). Negative tests of Boolean and enum encodings inject raw bytes, since an
-  invalid value cannot be built as a typed Rust value. `TestScheduler-design.md` states the
-  guarantees this fix restores (the pending value is the pre-state the thread starts from; an
-  injected output is what consumers receive) and notes that they hold for valid values only until
-  then.
+- **An injected value is validated before it becomes pending** (fixed 2026-12-14, codegen
+  `4d8bee7a`). The controller used to record an injected state value as the thread's pending
+  pre-state and return it to the thread's checks before any validating read, while the thread
+  adopts it only through the queue's validating dequeue, so an injection the thread rejects (a
+  String with no NUL in bounds) became the checks' pre-state while the thread kept its old state;
+  port injections had the same gap, entering the system frame unvalidated. It was a defect for
+  Rust threads as well. Now every injection, into a state variable or a port, is checked first
+  with the full generated validator the receiving dequeue applies (`CTypePlugin.scala` ~88, ~201,
+  ~249: a NUL in bounds for Strings, valid enum discriminants and Boolean encodings, recursively
+  through records and arrays), and a value that fails is a test error at the injection, before
+  any side effect: no enqueue, no pending value, no observer cursor or frame change, no
+  setup-batch change, whether checks are enabled, switched off or not generated. Validity is
+  exactly the dequeue's: a String that is terminated but not valid UTF-8 passes, as it passes the
+  queue, and is an evaluation error when a check reads it (condition 2 below). Invalid Boolean and
+  enum encodings, which safe Rust cannot construct, are tested at the C boundary on the host.
+  (System testing does not support a bare String port or state variable: the generated controller
+  and observers default-construct values with `Default::default()`, which Rust does not implement
+  for the 257-byte array; Strings inside records work.)
 - For each entry point it fills a C-compatible snapshot struct, generated per thread: every port
   and state variable in the thread's own `CTypePlugin` layout (which the Rust types mirror), a
   presence flag per event and event-data port, and for compute entry points the saved pre-state
