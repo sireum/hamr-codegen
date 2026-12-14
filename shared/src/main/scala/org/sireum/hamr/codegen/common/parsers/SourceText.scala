@@ -1,0 +1,118 @@
+// #Sireum
+package org.sireum.hamr.codegen.common.parsers
+
+import org.sireum._
+import org.sireum.message.{FlatPos, Position}
+
+/** A half-open source range: `length` code points starting at the 0-based code-point `offset`.
+  * Spans index the decoded text exactly as the existing reporting parsers do
+  * (`conversions.String.toCis`), not UTF-8 bytes (RobustParsers-requirements.md §4). */
+@datatype class Span(val offset: Z, val length: Z) {
+
+  @strictpure def end: Z = offset + length
+
+  @strictpure def contains(o: Z): B = offset <= o && o < offset + length
+
+  /** The span from this span's start to `other`'s end (`other` must not start before this one). */
+  @strictpure def to(other: Span): Span = Span(offset, other.offset + other.length - offset)
+}
+
+/** Decoded source text plus a line-start table, built once, for O(log n) span-to-position
+  * conversion. `lineStarts(i)` is the offset of the first character of line i+1; lines end at
+  * `\n` (a preceding `\r` stays part of the line, as in the existing reporting parsers). */
+@datatype class SourceText(val uriOpt: Option[String],
+                           val cis: ISZ[C],
+                           val lineStarts: ISZ[Z]) {
+
+  @strictpure def size: Z = cis.size
+
+  /** 1-based line containing `offset` (an offset at or past the end maps to the last line). */
+  @pure def lineOf(offset: Z): Z = {
+    var lo: Z = 0
+    var hi: Z = lineStarts.size - 1
+    while (lo < hi) {
+      val mid = (lo + hi + 1) / 2
+      if (lineStarts(mid) <= offset) {
+        lo = mid
+      } else {
+        hi = mid - 1
+      }
+    }
+    return lo + 1
+  }
+
+  /** 1-based column of `offset` on its line. */
+  @pure def columnOf(offset: Z): Z = {
+    return offset - lineStarts(lineOf(offset) - 1) + 1
+  }
+
+  /** The position of `span`: 1-based lines and columns, the end column inclusive (that of the
+    * span's last character; for an empty span, its start). */
+  @pure def pos(span: Span): Position = {
+    val last: Z = if (span.length > 0) span.offset + span.length - 1 else span.offset
+    val beginLine = lineOf(span.offset)
+    val endLine = lineOf(last)
+    return FlatPos(
+      uriOpt = uriOpt,
+      beginLine32 = conversions.Z.toU32(beginLine),
+      beginColumn32 = conversions.Z.toU32(span.offset - lineStarts(beginLine - 1) + 1),
+      endLine32 = conversions.Z.toU32(endLine),
+      endColumn32 = conversions.Z.toU32(last - lineStarts(endLine - 1) + 1),
+      offset32 = conversions.Z.toU32(span.offset),
+      length32 = conversions.Z.toU32(span.length))
+  }
+
+  /** The text of `span`, clipped to the source. */
+  @pure def text(span: Span): String = {
+    val b: Z = if (span.offset < 0) 0 else if (span.offset > cis.size) cis.size else span.offset
+    val e0: Z = span.offset + span.length
+    val e: Z = if (e0 < b) b else if (e0 > cis.size) cis.size else e0
+    return conversions.String.fromCis(ops.ISZOps(cis).slice(b, e))
+  }
+
+  /** Whether the text at `offset` starts with `s` (given as code points). */
+  @pure def startsWith(offset: Z, s: ISZ[C]): B = {
+    if (offset < 0 || offset + s.size > cis.size) {
+      return F
+    }
+    var i: Z = 0
+    while (i < s.size) {
+      if (cis(offset + i) != s(i)) {
+        return F
+      }
+      i = i + 1
+    }
+    return T
+  }
+}
+
+object SourceText {
+
+  @pure def create(uriOpt: Option[String], text: String): SourceText = {
+    val cis = conversions.String.toCis(text)
+    val starts = Buffer.createWithCapacity[Z](cis.size / 32 + 1, 0)
+    starts.append(0)
+    var i: Z = 0
+    while (i < cis.size) {
+      if (cis(i) == '\n') {
+        starts.append(i + 1)
+      }
+      i = i + 1
+    }
+    return SourceText(uriOpt = uriOpt, cis = cis, lineStarts = starts.toIS)
+  }
+}
+
+/** Kinds of trivia: source text that is not a token (§4, lossless lexer). */
+@enum object TriviaKind {
+  "Whitespace"
+  "LineComment"
+  "DocLineComment"
+  "BlockComment"
+  "DocBlockComment"
+  "Shebang"
+  /** a character no token can start with, kept so the token stream stays lossless */
+  "Unknown"
+}
+
+@datatype class Trivia(val kind: TriviaKind.Type, val span: Span)

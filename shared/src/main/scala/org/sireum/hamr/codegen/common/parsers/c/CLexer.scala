@@ -1,0 +1,473 @@
+// #Sireum
+package org.sireum.hamr.codegen.common.parsers.c
+
+import org.sireum._
+import org.sireum.hamr.codegen.common.parsers.{SourceText, Span, Trivia, TriviaKind}
+import org.sireum.message.Reporter
+
+@enum object CTokenKind {
+  "Ident"
+  "Number"
+  "Char"
+  "Str"
+  "Punct"
+  "Eof"
+}
+
+/** A C token. `text` is the logical spelling (line splices removed) of identifiers and
+  * punctuation, and empty for literals; `span` is the physical slice, splices included
+  * (RobustParsers-requirements.md §4, §6.1). Leading trivia are `trivia(triviaStart until triviaEnd)`. */
+@datatype class CToken(val kind: CTokenKind.Type,
+                       val span: Span,
+                       val text: String,
+                       val triviaStart: Z,
+                       val triviaEnd: Z) {
+
+  @strictpure def isPunct(p: String): B = kind == CTokenKind.Punct && text == p
+
+  @strictpure def isIdent(name: String): B = kind == CTokenKind.Ident && text == name
+}
+
+@enum object CTriviaKind {
+  "Whitespace"
+  "LineComment"
+  "BlockComment"
+  /** a whole preprocessor directive line, continuations included */
+  "Directive"
+  /** a `_Pragma ( string-literal )` operator invocation */
+  "Pragma"
+  /** a backslash-newline between tokens */
+  "Splice"
+  "Unknown"
+}
+
+@datatype class CTrivia(val kind: CTriviaKind.Type, val span: Span)
+
+@datatype class CTokens(val source: SourceText,
+                        val tokens: ISZ[CToken],
+                        val trivia: ISZ[CTrivia],
+                        val errorCount: Z)
+
+/** Phase 0 feasibility sample: a lossless C17 lexer (§6.1). Line splices are removed logically
+  * (tokens and comments are recognized across them) while spans stay physical. Directive lines
+  * become `Directive` trivia; `_Pragma(…)` becomes `Pragma` trivia; digraphs lex as punctuation;
+  * trigraphs are not replaced (GNU default). Never halts; linear. */
+object CLexer {
+
+  val kind: String = "CLexer"
+
+  @pure def isIdentStart(c: C): B = {
+    return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_' || c == '$' || c > '\u007F'
+  }
+
+  @pure def isIdentContinue(c: C): B = {
+    return isIdentStart(c) || ('0' <= c && c <= '9')
+  }
+
+  def lex(source: SourceText, reporter: Reporter): CTokens = {
+    val cis = source.cis
+    val n = cis.size
+    val tokens = Buffer.createWithCapacity[CToken](n / 4 + 8,
+      CToken(kind = CTokenKind.Eof, span = Span(0, 0), text = "", triviaStart = 0, triviaEnd = 0))
+    val trivia = Buffer.createWithCapacity[CTrivia](n / 4 + 8, CTrivia(CTriviaKind.Whitespace, Span(0, 0)))
+    var i: Z = 0
+    var triviaStart: Z = 0
+    var errors: Z = 0
+    var atLineStart: B = T
+
+    /** length of a backslash-newline splice at `k` (`\` LF or `\` CR LF), 0 if none */
+    def spliceLen(k: Z): Z = {
+      if (k < n && cis(k) == '\\') {
+        if (k + 1 < n && cis(k + 1) == '\n') {
+          return 2
+        }
+        if (k + 2 < n && cis(k + 1) == '\r' && cis(k + 2) == '\n') {
+          return 3
+        }
+      }
+      return 0
+    }
+
+    /** the index of the next logical character at or after `k` (skipping splices) */
+    def logical(k: Z): Z = {
+      var j = k
+      var s = spliceLen(j)
+      while (s > 0) {
+        j = j + s
+        s = spliceLen(j)
+      }
+      return j
+    }
+
+    /** logical character at physical index `k` (after skipping splices), NUL past the end */
+    def lc(k: Z): C = {
+      val j = logical(k)
+      return if (j < n) cis(j) else '\u0000'
+    }
+
+    /** advance `i` by one logical character */
+    def adv(): Unit = {
+      i = logical(i)
+      if (i < n) {
+        i = i + 1
+      }
+      i = logical(i)
+    }
+
+    def logicalText(a: Z, b: Z): String = {
+      val sb = Buffer.createWithCapacity[C](b - a + 1, ' ')
+      var k = a
+      while (k < b) {
+        val s = spliceLen(k)
+        if (s > 0) {
+          k = k + s
+        } else {
+          sb.append(cis(k))
+          k = k + 1
+        }
+      }
+      return conversions.String.fromCis(sb.toIS)
+    }
+
+    def error(span: Span, msg: String): Unit = {
+      errors = errors + 1
+      reporter.error(Some(source.pos(span)), kind, msg)
+    }
+
+    def addTrivia(k: CTriviaKind.Type, start: Z): Unit = {
+      trivia.append(CTrivia(k, Span(start, i - start)))
+    }
+
+    def addToken(k: CTokenKind.Type, start: Z, text: String): Unit = {
+      tokens.append(CToken(kind = k, span = Span(start, i - start), text = text,
+        triviaStart = triviaStart, triviaEnd = trivia.size))
+      triviaStart = trivia.size
+      atLineStart = F
+    }
+
+    def quoted(start: Z, quote: C): Unit = {
+      adv()
+      while (i < n && lc(i) != quote && lc(i) != '\n') {
+        if (lc(i) == '\\') {
+          adv()
+        }
+        if (i < n) {
+          adv()
+        }
+      }
+      if (i < n && lc(i) == quote) {
+        adv()
+      } else {
+        error(Span(start, i - start), "Unterminated literal")
+      }
+    }
+
+    /** length of the punctuator at logical position `i`, as (logical chars) */
+    def punct(): Z = {
+      val c0 = lc(i)
+      val c1 = lc(logical(i) + 1)
+      val c2 = lc(logical(logical(i) + 1) + 1)
+      val c3 = lc(logical(logical(logical(i) + 1) + 1) + 1)
+      // digraph `%:%:` and `%:`
+      if (c0 == '%' && c1 == ':' && c2 == '%' && c3 == ':') { return 4 }
+      if ((c0 == '<' && c1 == '<' && c2 == '=') || (c0 == '>' && c1 == '>' && c2 == '=') || (c0 == '.' && c1 == '.' && c2 == '.')) { return 3 }
+      if ((c0 == '-' && (c1 == '>' || c1 == '-' || c1 == '=')) || (c0 == '+' && (c1 == '+' || c1 == '=')) ||
+        (c0 == '<' && (c1 == '<' || c1 == '=' || c1 == ':' || c1 == '%')) || (c0 == '>' && (c1 == '>' || c1 == '=')) ||
+        (c0 == '=' && c1 == '=') || (c0 == '!' && c1 == '=') || (c0 == '&' && (c1 == '&' || c1 == '=')) ||
+        (c0 == '|' && (c1 == '|' || c1 == '=')) || ((c0 == '*' || c0 == '/' || c0 == '%' || c0 == '^') && c1 == '=') ||
+        (c0 == '#' && c1 == '#') || (c0 == ':' && c1 == '>') || (c0 == '%' && (c1 == '>' || c1 == ':'))) {
+        return 2
+      }
+      c0 match {
+        case '[' => return 1
+        case ']' => return 1
+        case '(' => return 1
+        case ')' => return 1
+        case '{' => return 1
+        case '}' => return 1
+        case '.' => return 1
+        case '&' => return 1
+        case '*' => return 1
+        case '+' => return 1
+        case '-' => return 1
+        case '~' => return 1
+        case '!' => return 1
+        case '/' => return 1
+        case '%' => return 1
+        case '<' => return 1
+        case '>' => return 1
+        case '^' => return 1
+        case '|' => return 1
+        case '?' => return 1
+        case ':' => return 1
+        case ';' => return 1
+        case '=' => return 1
+        case ',' => return 1
+        case '#' => return 1
+        case '@' => return 1
+        case _ => return 0
+      }
+    }
+
+    while (i < n) {
+      val start = i
+      val c = cis(i)
+      val sl = spliceLen(i)
+      if (sl > 0) {
+        i = i + sl
+        addTrivia(CTriviaKind.Splice, start)
+      } else if (c.isWhitespace) {
+        while (i < n && cis(i).isWhitespace) {
+          if (cis(i) == '\n') {
+            atLineStart = T
+          }
+          i = i + 1
+        }
+        addTrivia(CTriviaKind.Whitespace, start)
+      } else if (c == '#' && atLineStart) {
+        // directive line: to the end of the logical line (comments inside are part of it;
+        // a block comment may continue it across lines)
+        var done = F
+        while (!done && i < n) {
+          val s = spliceLen(i)
+          if (s > 0) {
+            i = i + s
+          } else if (cis(i) == '\n') {
+            done = T
+          } else if (cis(i) == '/' && lc(i + 1) == '*') {
+            i = i + 2
+            while (i < n && !(cis(i) == '*' && lc(i + 1) == '/')) {
+              i = i + 1
+            }
+            i = if (i < n) logical(i + 1) + 1 else n
+          } else if (cis(i) == '/' && lc(i + 1) == '/') {
+            // a line comment ends the directive at the newline (a splice continues it)
+            while (i < n && cis(i) != '\n') {
+              val s2 = spliceLen(i)
+              i = if (s2 > 0) i + s2 else i + 1
+            }
+            done = T
+          } else {
+            i = i + 1
+          }
+        }
+        addTrivia(CTriviaKind.Directive, start)
+      } else if (c == '/' && lc(i + 1) == '/') {
+        // line comment; a splice continues it
+        while (i < n && cis(i) != '\n') {
+          val s = spliceLen(i)
+          i = if (s > 0) i + s else i + 1
+        }
+        addTrivia(CTriviaKind.LineComment, start)
+      } else if (c == '/' && lc(i + 1) == '*') {
+        i = logical(i + 1) + 1
+        var closed = F
+        while (!closed && i < n) {
+          if (cis(i) == '*' && lc(i + 1) == '/') {
+            i = logical(i + 1) + 1
+            closed = T
+          } else {
+            i = i + 1
+          }
+        }
+        if (!closed) {
+          error(Span(start, i - start), "Unterminated block comment")
+        }
+        addTrivia(CTriviaKind.BlockComment, start)
+      } else if (isIdentStart(c)) {
+        while (i < n && isIdentContinue(lc(i))) {
+          adv()
+        }
+        // encoding prefixes before a string/char literal: u8"", u"", U"", L"", L''
+        val word = logicalText(start, i)
+        if ((word == "u8" || word == "u" || word == "U" || word == "L") && (lc(i) == '"' || lc(i) == '\'')) {
+          val q = lc(i)
+          quoted(start, q)
+          addToken(if (q == '\'') CTokenKind.Char else CTokenKind.Str, start, "")
+        } else if (word == "_Pragma" && lc(i) != '\u0000') {
+          // `_Pragma ( string-literal )` is an operator: consume only the invocation (§6.1)
+          var k = i
+          while (k < n && cis(k).isWhitespace) {
+            k = k + 1
+          }
+          if (k < n && cis(k) == '(') {
+            var depth: Z = 0
+            var done = F
+            while (!done && k < n) {
+              if (cis(k) == '(') {
+                depth = depth + 1
+              } else if (cis(k) == ')') {
+                depth = depth - 1
+                if (depth == 0) {
+                  done = T
+                }
+              } else if (cis(k) == '"') {
+                k = k + 1
+                while (k < n && cis(k) != '"' && cis(k) != '\n') {
+                  k = if (cis(k) == '\\') k + 2 else k + 1
+                }
+              }
+              k = k + 1
+            }
+            i = if (k > n) n else k
+            addTrivia(CTriviaKind.Pragma, start)
+          } else {
+            addToken(CTokenKind.Ident, start, word)
+          }
+        } else {
+          addToken(CTokenKind.Ident, start, word)
+        }
+      } else if (('0' <= c && c <= '9') || (c == '.' && '0' <= lc(i + 1) && lc(i + 1) <= '9')) {
+        // pp-number: digits, letters, `.`, `'`, and exponent signs
+        adv()
+        var more = T
+        while (more && i < n) {
+          val d = lc(i)
+          if (isIdentContinue(d) || d == '.' || d == '\'') {
+            adv()
+          } else if ((d == '+' || d == '-') && i > start &&
+            (cis(i - 1) == 'e' || cis(i - 1) == 'E' || cis(i - 1) == 'p' || cis(i - 1) == 'P')) {
+            adv()
+          } else {
+            more = F
+          }
+        }
+        addToken(CTokenKind.Number, start, "")
+      } else if (c == '"') {
+        quoted(start, '"')
+        addToken(CTokenKind.Str, start, "")
+      } else if (c == '\'') {
+        quoted(start, '\'')
+        addToken(CTokenKind.Char, start, "")
+      } else {
+        val len = punct()
+        if (len > 0) {
+          var k: Z = 0
+          while (k < len) {
+            adv()
+            k = k + 1
+          }
+          addToken(CTokenKind.Punct, start, logicalText(start, i))
+        } else {
+          i = i + 1
+          addTrivia(CTriviaKind.Unknown, start)
+          error(Span(start, 1), s"Unexpected character '${conversions.String.fromCis(ISZ(c))}'")
+        }
+      }
+    }
+    addToken(CTokenKind.Eof, n, "")
+    return CTokens(source = source, tokens = tokens.toIS, trivia = trivia.toIS, errorCount = errors)
+  }
+}
+
+/** A top-level C declaration found by the feasibility scan. */
+@datatype class CDecl(val isFunction: B,
+                      val isDefinition: B,
+                      val name: String,
+                      val nameSpan: Span,
+                      val span: Span)
+
+/** Phase 0 feasibility sample: top-level declaration scan over C tokens. Splits the file at
+  * top-level `;` and function bodies, and takes each declaration's name as the last identifier
+  * before its first top-level `(` (functions) or before `=`/`[`/`;` (objects). Typedefs, tags, and
+  * macros-as-syntax are not resolved here (§6.2 does that in Phase 4). */
+object CTopLevel {
+
+  def scan(toks: CTokens): ISZ[CDecl] = {
+    // tokens only up to Eof (guards below rely on `start < ts.size`)
+    val ts = toks.tokens
+    val decls = Buffer.create[CDecl]()
+    var i: Z = 0
+    while (i < ts.size && ts(i).kind != CTokenKind.Eof) {
+      // `extern "C" {` is transparent; a stray top-level `}` (its closer, often in a separate
+      // `#ifdef __cplusplus` group) is skipped
+      while (i + 2 < ts.size && ts(i).isIdent("extern") && ts(i + 1).kind == CTokenKind.Str && ts(i + 2).isPunct("{")) {
+        i = i + 3
+      }
+      while (i < ts.size && (ts(i).isPunct("}") || ts(i).isPunct(";"))) {
+        i = i + 1
+      }
+      val start = i
+      var depth: Z = 0
+      var firstParen: Z = -1
+      var lastIdentBeforeParen: Z = -1
+      var lastIdent: Z = -1
+      var eqOrBracket: Z = -1
+      var done = F
+      var isDef = F
+      var isTypedefOrTag = F
+      while (!done && i < ts.size && ts(i).kind != CTokenKind.Eof) {
+        val t = ts(i)
+        if (depth == 0 && (t.isIdent("typedef") || ((t.isIdent("struct") || t.isIdent("union") || t.isIdent("enum")) && i == start))) {
+          isTypedefOrTag = T
+        }
+        if (t.kind == CTokenKind.Punct && (t.text == "(" || t.text == "[" || t.text == "<:")) {
+          if (depth == 0 && t.text == "(" && firstParen < 0) {
+            firstParen = i
+            lastIdentBeforeParen = lastIdent
+          }
+          if (depth == 0 && t.text != "(" && eqOrBracket < 0) {
+            eqOrBracket = i
+          }
+          depth = depth + 1
+        } else if (t.kind == CTokenKind.Punct && (t.text == ")" || t.text == "]" || t.text == ":>")) {
+          depth = if (depth > 0) depth - 1 else 0
+        } else if (depth == 0 && t.isPunct("=") && eqOrBracket < 0) {
+          eqOrBracket = i
+        } else if (depth == 0 && t.isPunct(";")) {
+          done = T
+        } else if (depth == 0 && (t.isPunct("{") || t.isPunct("<%"))) {
+          // a function body or an aggregate/initializer: skip the braces
+          var d: Z = 0
+          var k = i
+          var closed = F
+          while (!closed && k < ts.size && ts(k).kind != CTokenKind.Eof) {
+            if (ts(k).isPunct("{") || ts(k).isPunct("<%")) {
+              d = d + 1
+            } else if (ts(k).isPunct("}") || ts(k).isPunct("%>")) {
+              d = d - 1
+              if (d == 0) {
+                closed = T
+              }
+            }
+            k = k + 1
+          }
+          if (firstParen >= 0 && eqOrBracket < 0 && !isTypedefOrTag) {
+            isDef = T
+            done = T
+            i = k - 1
+          } else {
+            i = k - 1
+          }
+        } else if (depth == 0 && t.kind == CTokenKind.Ident) {
+          lastIdent = i
+        }
+        i = i + 1
+      }
+      if (start < ts.size && ts(start).kind != CTokenKind.Eof && i > start && !isTypedefOrTag) {
+        if (firstParen >= 0 && lastIdentBeforeParen >= 0 && (eqOrBracket < 0 || eqOrBracket > firstParen)) {
+          val nt = ts(lastIdentBeforeParen)
+          decls.append(CDecl(isFunction = T, isDefinition = isDef, name = nt.text, nameSpan = nt.span,
+            span = Span(ts(start).span.offset, ts(i - 1).span.end - ts(start).span.offset)))
+        } else if (firstParen < 0 && lastIdent >= 0) {
+          val nameIdx: Z = if (eqOrBracket >= 0) {
+            var k = eqOrBracket - 1
+            while (k > start && ts(k).kind != CTokenKind.Ident) {
+              k = k - 1
+            }
+            k
+          } else {
+            lastIdent
+          }
+          val nt = ts(nameIdx)
+          decls.append(CDecl(isFunction = F, isDefinition = T, name = nt.text, nameSpan = nt.span,
+            span = Span(ts(start).span.offset, ts(i - 1).span.end - ts(start).span.offset)))
+        }
+      }
+      if (i <= start) {
+        i = start + 1
+      }
+    }
+    return decls.toIS
+  }
+}
