@@ -1,6 +1,6 @@
 # Robust Parsers for HAMR Inputs and Outputs — Requirements
 
-Status: requirements, not started (revised 2026-12-14 after four Codex review rounds; scope widened the same day to a parser family, with further languages listed as future work in §12). Audience: an implementing agent (Codex) and its reviewer.
+Status: requirements, not started (revised 2026-12-14 after four Codex review rounds; scope widened the same day to a parser family, with further languages listed as future work in §12). Implementer: Claude; reviewer: Codex (read-only review of each phase).
 
 ## 1. Background
 
@@ -144,15 +144,44 @@ reporter's current lookups.
   in Rust, XML comments), and C/C++/CAmkES preprocessor lines. Python indentation is
   whitespace trivia; its INDENT/DEDENT tokens are synthetic (no source text). Each trivia
   item keeps its position and is attached as *leading trivia* to the next token. Comments
-  must never be thrown away: GUMBO ids and markers live in them. `// BEGIN MARKER <id>` /
-  `// END MARKER <id>` regions (§5.4) are recognized in every language that has comments,
-  written in that language's comment syntax (`#`, `--`, `<!-- -->`, `/* */`); JSON has no
-  comments and no markers. Phase 0 inventories the marker forms codegen emits per language. Attach trailing trivia
+  must never be thrown away: GUMBO ids and markers live in them (next bullet). Attach trailing trivia
   to an explicit EOF token, including for empty or comment-only files. Splitting tokens
   for generic closers must preserve their original source slices without duplication.
   One exception to leading-trivia attachment: a C line splice *inside* a token (§6.1) stays
   in that token's physical source slice, and the token also carries its logical spelling
   with the splice removed. Concatenating physical slices and trivia reproduces the input.
+- **Comment-borne HAMR metadata (all languages).** Detail and counts:
+  `RobustParsers-phase0-languages-inventory.md` §0.2–§0.3. Codegen writes markers only
+  through `BlockMarker`/`PlaceholderMarker` (`common/containers/Containers.scala`) and reads
+  them back with `StringUtil.collectSectionsR`; the parsers recognize exactly those shapes,
+  in each language's line-comment syntax (`//`, `#`, `<!-- … -->`):
+  - *Keyword markers:* whole lines (after indentation) `<c> BEGIN <id>[ <close>]` and
+    `<c> END <id>[ <close>]`. The id is the rest of the line, free text: `MARKER` is part of
+    some ids (`MARKER STATE VARS`, `MSD CONTENT MARKER`, `META MARKER`) and absent from
+    others (`STATE VARS`, `COMPUTE <typ> <id>`). Codegen rewrites `--` to `-` in XML ids.
+  - *Positional (ROS 2) markers:* the begin and end lines are identical, with no
+    `BEGIN`/`END` keyword (`# Additions within these tags will be preserved when re-running
+    Codegen`, `// USER INIT - additions within these tags …`, `<!-- LAUNCH CONFIG <node> -
+    additions … -->`). Recognize them by the phrase `additions within these tags will be
+    preserved when re-running Codegen` (first letter in either case) and pair equal lines
+    by order within the file (first with second, third with fourth); an odd count is a
+    warning.
+  - *Placeholders:* a single unpaired line `<c> PLACEHOLDER <id>`, recorded as
+    `Placeholder(id, pos)`.
+  - Markers may be indented and may sit inside open brackets (e.g. Python call
+    arguments); they are trivia and never change the parse. No `/* */` marker form exists;
+    recognizing one is optional.
+  - *Edit-policy headers:* the do-not-edit, safe-to-edit, and inverted-markers header
+    comments (`common/templates/CommentTemplate.scala`, and older arsit/act wordings) are
+    recorded per file as `EditPolicyHeader(kind, pos)`. JSON files carry theirs as a
+    `"_comment"` member.
+  - *Region polarity* (whether the text between markers belongs to the user or to codegen)
+    cannot be read from a marker line. The caller supplies it per file (codegen knows each
+    file's `invertMarkers`); without it, it is inferred from the edit-policy header and
+    recorded as inferred.
+  - Records: `Marker(id, form = Keyword|Positional, beginPos, endPos, regionPos,
+    polarityOpt)` with the enclosing symbol. An unmatched or mis-nested marker is a warning,
+    not an error.
 - **Syntax tree.** A concrete syntax tree that carries positions, from which the symbol
   table is built. The tree can be untyped (kind + children + span); the symbol table is the
   typed API.
@@ -207,18 +236,29 @@ reporter's current lookups.
 
 ### 5.1 Lexer
 
-- Pin the supported Rust toolchain version, edition(s), and Verus commit in the spike
-  report and test corpus manifest. Rust 2021 is the initial edition target; explicitly
-  inventory newer or unstable syntax required by that Verus revision. Subsequent version
-  upgrades require an explicit corpus/coverage review rather than a moving "current" target.
+- Pins (`RobustParsers-phase0-verus-inventory.md` §1–§2): Verus `d17fbd0`; Rust toolchain
+  `1.99.1` (that commit's `rust-toolchain.toml`); edition 2021, the Verus driver's default
+  for user crates. In scope beyond stable Rust 2021: the unstable syntax Verus enables for
+  every verified crate (`stmt_expr_attributes`, `custom_inner_attributes`,
+  `negative_impls`, `box_patterns`, `register_tool`; `never_type` in its tests) and the
+  `const trait`/`const impl` forms `verus_syn` parses. Rust 2024 syntax is not needed.
+  Record the pins in the corpus manifest. Version upgrades require an explicit
+  corpus/coverage review rather than a moving "current" target.
 - Rust 2021 tokens: identifiers (including raw `r#ident`), keywords, lifetimes
-  (`'a` vs char literal `'a'`), integer/float literals with suffixes (`0i32`, `1u8`, `1.0f64`),
+  (`'a` vs char literal `'a'`), integer/float literals with suffixes (`0i32`, `1u8`, `1.0f64`,
+  and the Verus suffixes `int`, `nat`, `real`),
   char/byte/string/byte-string/C-string literals, raw strings `r#"…"#` with any number of `#`,
   nested `/* /* */ */` block comments, doc comments (`///`, `//!`, `/** */`), and every
   punctuation/operator token.
 - Verus-only tokens: `==>`, `<==>`, `<==`, `&&&`, `|||`, `=~=`, `!~=`, `=~~=`, `!~~=`, `===`,
-  `!==`, plus the contextual keywords below (lex as identifiers and recognize them in the
-  parser).
+  `!==`, and `!is`/`!has`, which become `isnt`/`hasnt` only when `!` touches the keyword.
+  These apply only in Verus contexts: in plain Rust `a &&& b` is `a && &b`, so either lex
+  `&&&`/`|||` as one token only inside Verus contexts or recombine them in the Verus
+  expression parser.
+- Contextual keywords (lexed as identifiers, recognized by the parser): the full list is in
+  the inventory §3 (`with`, `via`, `when`, `any`, `none`, `group`, `global`, `layout`,
+  `size_of`, `matches`, `atomically`, `implies`, `by`, `spec_fn`, `proof_fn`,
+  `assume_specification`, …), plus the reserved Rust keyword `final`, used as `final(e)`.
 - `>>` / `>=` / `>>=` must be splittable when closing generic argument lists.
 
 ### 5.2 Rust grammar coverage
@@ -248,52 +288,66 @@ recovery of §4 still gives the function its full span.
 
 Verus code shows up in two forms, and both must be parsed:
 
-**Grammar inventory (Phase 0 deliverable; the authority for Phase 2).** The lists in this
-section are orientation, not the specification, and are not exhaustive. During the spike,
-derive a checked inventory from `verus_syn` (`dependencies/syn`) and `builtin_macros` at the
-pinned revision: every production Verus adds to or changes in Rust (items, signature and
-loop specs, expressions, patterns, types, attribute and macro forms). For each one, record
-its contexts and ordering, the source location that defines it, a fixture, and its
-symbol-table consequence (which artifact, clause, or binding it creates, in which scope).
-Where the guide and the implementation disagree, the implementation wins. Example: the
-guide lists `#[trigger(n)]`, but the pinned macro rejects a non-empty outer `#[trigger]`
-argument list (`builtin_macros/src/syntax.rs`). Phase 2 is reviewed against this inventory.
+**Grammar inventory (the authority for Phase 2):** `RobustParsers-phase0-verus-inventory.md`,
+derived from `verus_syn` (`dependencies/syn`) and `builtin_macros` at the pinned revision. It
+gives every production Verus adds to or changes in Rust (§4.A–§4.J), with its contexts and
+ordering, defining source location, a fixture, and its symbol-table consequence; the
+precedence table (§5); and where the guide disagrees with the implementation (§6; the
+implementation wins, e.g. the pinned macro rejects the guide's `#[trigger(n)]`). This
+section summarizes it; **where they disagree, the inventory wins**, and the inventory's
+UNVERIFIED items are settled by fixtures in Phase 2.
 
 **(a) Macro form**, `verus! { … }`. Its body is parsed as items in *Verus mode*. At least:
-- Function modes: `spec fn`, `spec(checked) fn`, `proof fn`, `exec fn`, `axiom fn`;
-  openness `open`/`closed` and restricted `open(path)` (e.g. `open(crate)`); `uninterp`;
-  `broadcast` (`broadcast proof fn`, `broadcast axiom fn`); `broadcast group`,
-  `broadcast use`. Modes also qualify `const`/`static` items, and data modes qualify
-  structs, enums, and fields.
-- Other items: `assume_specification[…]`, and global layout/size declarations.
+- Function modes: `spec fn`, `spec(checked) fn`, `proof fn`, `exec fn`, `axiom fn`.
+  `open`, `closed`, restricted `open(path)` (e.g. `open(crate)`), and `uninterp` fill one
+  mutually exclusive slot and apply only to `spec` fns; `broadcast` applies only to
+  `proof`/`axiom` fns. Modifier order is fixed:
+  `vis publish? const? async? unsafe? extern? broadcast? mode? fn`. Modes also qualify
+  `const`/`static` items; data modes (`ghost`/`tracked`/`exec`) qualify structs, enums, and
+  fields, not unions.
+- Other items: `assume_specification[…]`, global `size_of`/`layout` declarations,
+  `broadcast group` (also an impl item), and `broadcast use` (also a statement). Inside
+  function bodies only some Verus item heads are recognized as items (inventory §4.A).
 - Specifications are **context-specific**, not one uniform clause list. Most clauses
   (`requires`, `ensures`, `recommends`, `invariant`, …) are comma-separated expression lists,
-  but the set of allowed clauses, their order, and some clause grammars differ by context:
+  but the set of allowed clauses, their order, and some clause grammars differ by context.
+  Signature clauses parse entries in item context (a bare `{…},` entry is allowed); loop,
+  closure, assertion, const/static, and atomic-spec clauses use expression context (`({…})`
+  required). An entry may begin with inner attributes (`#![verifier::proof_note(…)]`,
+  `custom_err`).
 
-  | Context | Pinned-revision notes (confirm in the inventory) |
+  | Context | At the pinned revision (inventory §4.B–§4.E) |
   |---|---|
-  | Function signature | Fixed order (`verus_syn` `SignatureSpec`): optional `by(prover)`, `with`, atomic spec (`atomically(…) { … }`), `requires`, `recommends` (optional `via`), `ensures`, `default_ensures`, `returns`, `decreases` (`when`, `via`), invariants, unwind. `opens_invariants` takes its own set grammar (`any`, `none`, lists, complements); `no_unwind` takes an optional `when e`, not a list. |
-  | Closures, including proof closures | Closure contracts (`requires`/`ensures`) |
-  | `while`, `loop`, `for` | Each loop kind has its own clause set (`invariant`, `invariant_except_break`, `ensures`, `decreases`, …); `for` may name its iterator. |
-  | Loops in attribute form | `#[verus_spec(…)]` `LoopSpec`: optional iterator name, its own clause order |
-  | Assertions | `assert(e) by …` with `requires`; `assert forall\|x\| … implies … by { … }` |
-  | `const`/`static` | `ensures`, and `#[verus_spec]` on const/static items |
+  | Function signature | After the return type and `where`, in fixed order (`SignatureSpec`): `by(prover)`, `with`, atomic spec, `requires`, `recommends` (optional `via`), `ensures`, `default_ensures`, `returns`, `decreases` (`when`, `via`), `opens_invariants` (`any`, `none`, a list, or a set expression), `no_unwind` (optional `when e`). |
+  | Closures | Exec and proof closures (`proof_fn[Once\|Mut\|ReqEns<T>\|Copy\|Send\|Sync]`, `tracked` params, `-> tracked T`) take `requires`/`ensures` and a named return; their body must then be a block. Spec and quantifier closures take none. |
+  | `while`, `loop` | `invariant_except_break`, `invariant`, `invariant_ensures` (deprecated), `ensures`, `decreases` (no `when`/`via`); no `requires`. |
+  | `for` | `invariant_except_break`, `invariant`, `ensures`, `decreases`; the iterator is named as `for x in it: e`. |
+  | Call-site `atomically` | `f(…) atomically loop \|u\| … invariant … { }`: its own clause owner and binders. |
+  | Loops in attribute form | `LoopSpec`: `(it =>)? invariant invariant_except_break ensures decreases`. `invariant` comes first, the reverse of the macro form, and there is no `invariant_ensures`; the iterator name is ignored on `while`/`loop`. |
+  | Assertions | `assert(e)`, `assert(e) by { … }`, `assert(e) by(p) [requires R];` with `p` one of `compute`, `compute_only`, `bit_vector`, `nonlinear_arith` (`requires` only with the last two); `assert forall\|x\| … implies … by { … }` (`by` required); `reveal(path)`, `reveal_with_fuel(path, n)`, `hide(path)`. |
+  | `const`/`static` | `ensures` with a block body in place of `= e` (in macro form, `exec const`). The attribute form honours only `ensures`. |
 
-- Named and mode-qualified returns: `-> (r: T)`, `-> (tracked r: T)`.
+- Returns: named `-> (r: T)`, `-> (tracked r: T)`, unnamed `-> tracked T`, and pattern
+  returns `-> ((a, b): (T, U))`.
 - Modes on bindings: parameters take only `tracked` (Verus has no `ghost` parameter
   modifier; ghost inputs use the function's default spec/proof mode or `Ghost(…)`
-  wrapper patterns). `let` bindings take `ghost` or `tracked`. `Ghost<T>`/`Tracked<T>` are
+  wrapper patterns). `let` bindings take `ghost` or `tracked`; `Ghost(x)`/`Tracked(x)`
+  destructuring patterns bind mode-tagged names. `Ghost<T>`/`Tracked<T>` are
   ordinary types. Function-spec types: `spec_fn(…) -> …`, `proof_fn` (with its options),
   and the deprecated `FnSpec`.
-- Expressions: the Verus operators of §5.1 with Verus precedence and associativity:
-  `<==>` (non-associative) below `<==` (left-associative) below `==>` (right-associative)
-  below `||`; the extended equalities at comparison level; `&&&`/`|||` as prefix bullet
-  lists. Also `forall|x: T| e`, `exists|x| e`, `choose|x| e`; `x@` view; postfix `->field`;
-  `x is Variant`, `isnt`, `has`, `hasnt`; `x matches pat` (including its binding
-  continuation); `assert(e)`, `assert(e) by { … }`, `assert(e) by(solver)`, `assume(e)`;
-  `proof { … }` blocks; `old(x)`, `final(x)`; triggers (`#[trigger]`, `#![trigger …]`,
-  several root trigger groups, `#![auto]`, `#![all_triggers]`), including implicit
-  quantifier contexts such as broadcast `ensures`; `int`/`nat` literals and casts.
+- Expressions: the Verus operators of §5.1 with the inventory's 14-level precedence table
+  (§5): `<==>` (non-associative) below `<==` (left-associative) below `==>`
+  (right-associative) below `||`; `..` looser than `<==>`; the extended equalities at
+  comparison level, and comparisons may chain; `is`/`isnt`/`has`/`hasnt`/`matches` bind
+  tighter than `as`. `&&&`/`|||` prefix bullet lists are legal only at the start of a block
+  statement. Also `forall|x: T| e`, `exists|x| e`, `choose|x| e`; `x@` view; postfix
+  `->field`; `x is V`/`isnt V` (one unqualified identifier); `has`/`hasnt` (a unary right
+  side); `x matches pat`, continued only by `==>`, `&&`, or (inside a bullet) `&&&`, whose
+  bindings scope over the continuation; `assume(e)`; `proof { … }` blocks; `final(x)`
+  (syntax; `old(x)` is an ordinary call); triggers (`#[trigger]`, `#![trigger …]`, several
+  root trigger groups, `#![auto]`, `#![all_triggers]`); group triggers are accepted on every
+  function's `ensures` and rejected on closure and loop `ensures`; `int`/`nat`/`real`
+  literals and casts.
 
 **(b) Attribute form**, used by HAMR-generated code:
 
@@ -316,19 +370,30 @@ argument list (`builtin_macros/src/syntax.rs`). Phase 2 is reviewed against this
 pub fn timeTriggered<API: d1p_dst_Full_Api>(&mut self, api: &mut d1p_dst_Application_Api<API>) { … }
 ```
 
-- Re-parse the token tree inside `#[verus_spec(…)]` with the grammar for the decorated
-  owner, reusing the clause parsers of form (a). Each owner has its own grammar and
-  ownership rule:
-  - **Functions:** the signature spec (`SignatureSpecAttr`), including named returns
-    `r =>` and typed returns (also closure return types). Function-level `with` takes typed
-    arguments and `->` outputs. Index these erased inputs/outputs as parameter-like
-    artifacts of the function, flagged as erased, with name and declaration spans.
-  - **Calls, expressions, and locals:** `with` takes expressions, optional `=>` output
-    patterns, `|=` follow values, or erased struct fields. The binding consequence depends
-    on the owner (`builtin_macros/src/attr_rewrite.rs`, `rewrite_with_expr` callers):
-    - on an initialized `let` (local owner), `=>` outputs introduce erased bindings in the
-      enclosing scope, declared before the local; on a `let` without initializer it is an
-      error;
+- **Attribute-form bodies are plain Rust** (upstream `syn`, not `verus_syn`). Verus syntax
+  appears only inside `#[verus_spec(…)]`, `proof!`, `proof_decl!`, and `proof_with!`; do not
+  enable Verus lexing (e.g. `&&&`) in those function bodies.
+- Re-parse the token tree inside `#[verus_spec(…)]` (also inside
+  `#[cfg_attr(pred, verus_spec(…))]`) with the grammar for the decorated owner, reusing the
+  clause parsers of form (a). Each owner has its own grammar and ownership rule:
+  - **Functions** (including bodiless trait methods): the signature spec
+    (`SignatureSpecAttr`), including named returns `r =>` and typed returns `r: T =>`, which
+    are recognized only when `T` is a single token tree. Function-level `with` takes typed
+    arguments and `->` outputs (rejected on closures and bodiless trait methods). Index
+    these erased inputs/outputs as parameter-like artifacts of the function, flagged as
+    erased, with name and declaration spans. With a function-level `with`, Verus renames the
+    verified function to `_VERUS_VERIFIED_<name>` and emits an unverified stub under the
+    original name: index the source name and record the rename as derived (§5.5).
+  - **Closures** (which need a return type).
+  - **Calls, expressions, and locals:** `with` takes input expressions, one optional `=>`
+    output pattern, a `|=` follow value (pattern-shaped, not an arbitrary expression), or
+    erased struct fields (`name: Tracked(…)`/`Ghost(…)` only, on a struct-literal owner,
+    not mixed with inputs or outputs). Inputs and outputs need a call, method-call, or
+    `call?` owner. The binding consequence depends on the owner
+    (`builtin_macros/src/attr_rewrite.rs`, `rewrite_with_expr` callers):
+    - on an initialized `let` (local owner), the `Tracked(x)`/`Ghost(x)` sub-patterns of the
+      `=>` output declare erased bindings in the enclosing scope, before the local (plain
+      identifiers and `_` declare nothing); on a `let` without initializer it is an error;
     - on an expression owner, `=>` outputs assign **previously declared** ghost/tracked
       variables and introduce no binding; index them as uses, not declarations;
     - `|=` supplies a following value paired with the expression and introduces no binding.
@@ -338,16 +403,25 @@ pub fn timeTriggered<API: d1p_dst_Full_Api>(&mut self, api: &mut d1p_dst_Applica
 - Proof macros have distinct scope rules; do not treat them all as nested blocks:
   - `proof! { … }`: a proof block; its bindings are scoped to it.
   - `proof_decl! { … }` (`builtin_macros/src/syntax.rs`): top-level `ghost`/`tracked`
-    local declarations enter the **surrounding** scope; a top-level unannotated (exec)
+    local declarations, with or without an initializer (`let ghost x;`), enter the
+    **surrounding** scope; a top-level unannotated (exec)
     local is an error; macro statements are kept as macro statements; any other statement
     (assignments, assertions, `if`, …) is accepted and treated as a proof block of its own,
     so its inner bindings stay inside it.
-  - `proof_with! { … }`: metadata (ghost arguments/outputs) for the **following**
-    statement or expression, which is its owner; it is not a proof-statement body.
-- Record `#[verus_verify]` and `#[verifier::…]` (e.g. `external_body`, `opaque`,
-  `external`) as attributes of their owner. Add any further syntax containers the
-  inventory finds. Unknown attributes and unrelated macros stay as token trees with
-  explicit opaque status.
+  - `proof_with! { … }`: a statement macro carrying metadata (ghost arguments/outputs) for
+    the **immediately following** initialized `let` or expression statement (including a
+    block tail), which is its owner; any other follower is an error (Verus panics; record
+    a diagnostic). It is not a proof-statement body, and outside a `#[verus_spec]` function
+    it expands to nothing.
+- Record `#[verus_verify(…)]` (with its argument grammar, including `dual_spec`, which
+  generates a spec function), `#[verifier::…]` and the legacy `#[verifier(name)]` (e.g.
+  `external_body`, `opaque`, `external`), and `#[via_fn]` as attributes of their owner.
+- Further syntax containers (inventory §4.J): `verus_impl!`/`verus_trait_impl!`, `calc!`,
+  `seq!`/`set!`/`map!`, `assert_*_equal!`, `assert_by_contradiction!`,
+  `open_*_invariant!`/`*_atomic_update!`, `atomic_with_ghost!`, and
+  `struct_with_invariants!` are parsed per the inventory. The state-machine and contrib
+  macros stay opaque token trees, explicitly marked. Unknown attributes and unrelated
+  macros stay as token trees with explicit opaque status.
 - Both forms must produce **the same symbol-table structure** for clauses and artifact
   lookup, while retaining source-form metadata. This is required for macro-only,
   attribute-only, and mixed files; neither form is a fallback or optional feature.
@@ -360,10 +434,11 @@ ids and does not record descriptions. The new parser recognizes them everywhere 
 
 | Comment | Meaning |
 |---|---|
-| `// BEGIN MARKER <id>` / `// END MARKER <id>` | marker region `<id>` (the rest of the line, trimmed) |
+| `// BEGIN <id>` / `// END <id>`, placeholders | marker regions and placeholders (§4, *Comment-borne HAMR metadata*) |
 | `// guarantee <id>` | GUMBO guarantee clause `<id>` |
 | `// assume <id>` | GUMBO assume clause `<id>` |
 | `// case <id>` | GUMBO case clause `<id>` |
+| `// invariant <id>` | GUMBO invariant clause `<id>` (codegen can emit it, `GumboRustUtil.scala`; the corpus has none) |
 
 Indented `//   description` lines that follow belong to the same clause as free text.
 
@@ -401,20 +476,40 @@ Attachment rules:
   `if/else`, whitespace before a delimiter, and a clause outside a marker in a
   user-modifiable file.
 - A clause with no preceding GUMBO comment is still recorded, with `gumboId = None()`.
-- Marker regions pair BEGIN/END with the same id. Record the region's span and the
-  enclosing symbol (struct, fn, clause list). Report a warning (not an error) for an
-  unmatched or mis-nested marker.
+- **Synthetic ids.** Codegen labels requirement groups with the synthetic ids
+  `AADL_Requirement` and `Monitor_Requirement` (e.g. `// assume AADL_Requirement`), and one
+  such comment labels **every** following entry of the same clause list up to the next
+  GUMBO-id comment or marker line. Record each of those entries with the synthetic id,
+  flagged `synthetic`. The "exactly one entry per id" rule (criterion 4) does not apply to
+  synthetic ids.
+- Marker regions follow §4: record the region's span and the enclosing symbol (struct,
+  fn, clause list).
 - Recognize these comments anywhere: in field lists, struct literals, clause lists, bodies.
 
-**GUMBOX doc-comment ids.** Generated `*_GUMBOX.rs` files carry GUMBO ids differently: in a
-`/** … */` doc comment on an ordinary `bool` function, as a line `* assume <id>`,
-`* assumes <id>`, or `* guarantee <id>` (other lines are free text, `@param` tags, and a
-title such as `I-Assm: …` or `Compute Entrypoint Contract`). There is no clause list and
-no marker region, and the same id may label several functions (for example, an integration
-constraint and its `_Guard_` wrapper both carry `assume integrationArrayInt32_EventDataPort`).
-Index these as `GumboDocId(kind, id, idPos, ownerFn)` entries, separate from Verus clause
-entries; a lookup by id returns all owning functions in source order. Inventory the exact
-shapes over the corpus in Phase 0 (including any `case`/`guarantees` forms).
+**GUMBOX doc-comment ids.** Detail: `RobustParsers-phase0-gumbo-aadl-sysml-inventory.md` §A.
+Generated `*_GUMBOX.rs` files carry GUMBO ids in a `/** … */` doc comment on an ordinary
+`bool` function, with no clause list and no marker region:
+- *Id lines* (one space after `*`): `* assume <id>` (integration assume, title `I-Assm: …`),
+  `* assumes <id>` (compute assume), and `* guarantee <id>` (integration guarantee
+  `I-Guar`, initialize, compute guarantee). Codegen (`GumboXRustPlugin.scala`) emits no
+  other id-line kinds.
+- *Title-line ids:* compute-case functions carry the id on the first line,
+  `/** guarantee <id>`.
+- *Descriptor lines* are indented free text (`  *   …`; one space less for I-Guar); `@param`
+  lines are tags. Descriptors are not escaped, so a `*/` inside one ends the comment early:
+  recover, and add a fixture.
+- *Sharing:* one id may label several functions. The I-Assm/I-Guar function and its
+  `_Guard_` wrapper share one; and `initialize_<id>` and `compute_case_<id>` in the same
+  file can share an id, both as `guarantee`. Kind alone does not identify the clause.
+
+Index these as `GumboDocId(kind, id, idPos, section, ownerFn)`, where `section` is the
+title/section (I-Assm, I-Guar, Initialize, Compute, Case), separate from Verus clause entries.
+A lookup by id returns all owners in source order, and can be narrowed by section.
+
+The system-verification crates' `contracts.rs` (`VerusVCSerializer`) use a second doc-comment
+dialect: `/** initialize guarantee <id>`, `/** compute assume|guarantee|case <id>`, and
+`/** integration assume|guarantee <id> (I-Assm|I-Guar, … port <p>)`. Index it with the same
+`GumboDocId` record (section from the leading words).
 
 ### 5.5 Rust symbol table
 
@@ -423,29 +518,49 @@ A typed `@datatype` model, roughly:
 - `RustFile(items, errors)`, each item having a qualified path (module nesting, including
   `verus!` blocks, which are transparent) and positions for the **whole item**, the **name
   identifier**, and, where present, the **body** and **signature**.
-- Items: `Module`, `Use`, `Fn`, `Struct` (fields with visibility, `ghost`/`tracked`, position),
-  `Enum` (variants), `Union`, `Trait` (methods, associated types/consts), `Impl` (self type as
-  path text, generics, optional trait path, methods/consts/types), `Const`, `Static`,
-  `TypeAlias`, `ExternBlock` (fns, statics), `MacroRules`, `MacroCall`, `Error`.
+- Items: `Module`, `Use`, `Fn`, `Struct` (data mode; fields with visibility, mode
+  `ghost`/`tracked`/`exec`, position), `Enum` (data mode, variants), `Union` (no mode),
+  `Trait` (methods, associated types/consts), `Impl` (self type as path text, generics,
+  optional trait path, methods/consts/types, broadcast groups), `Const` and `Static` (mode,
+  publish, optional `ensures`, `= e` or block body), `TypeAlias`, `ExternBlock` (fns,
+  statics), `MacroRules`, `MacroCall`, Verus items `BroadcastGroup` (module or impl item),
+  `BroadcastUse` (item or statement), `AssumeSpecification` (named by its target path; owns
+  clauses), `GlobalLayout` (`size_of`/`layout`), and `Error`.
 - `Fn`: name, visibility, qualifiers (`const`/`unsafe`/`async`/`extern`), Verus mode
-  (`spec`/`spec(checked)`/`proof`/`exec`/`axiom`/plain), openness (`open`, `closed`,
-  `open(path)`), `uninterp`/`broadcast`, generic params (text + position), params
+  (`spec`/`spec(checked)`/`proof`/`exec`/`axiom`/plain), the publish slot (`open`,
+  `closed`, `open(path)`, or `uninterp`), `broadcast`, prover (`by(…)`), atomic spec
+  (update identifier, permission clause, masks), generic params (text + position), params
   (pattern text, type text, `tracked`), erased `with` inputs/outputs, return type text
-  (with named/`tracked` return), attributes, clauses.
-- `Clause`: kind (`requires`/`ensures`/`recommends`/`decreases`/`invariant`/…), the owner
-  (fn, closure, loop, assertion, const/static), the form it came from (macro or attribute),
-  and its entries. List-shaped clauses have entries; clauses with their own grammar
+  (with named, pattern, or `tracked` return), body (absent for `;`-terminated spec, axiom,
+  and trait fns), attributes, clauses.
+- `Clause`: kind (`requires`, `ensures`, `default_ensures`, `recommends` (with `via`),
+  `returns`, `decreases`, `invariant`, `invariant_except_break`, `invariant_ensures`, …), the
+  owner (fn, closure, loop, call-site `atomically`, atomic spec, assertion, const/static,
+  `assume_specification`), the form it came from (macro or attribute), clause-group trigger
+  attributes, and its entries (each with its inner attributes, e.g. `proof_note`). List-shaped clauses have entries; clauses with their own grammar
   (`opens_invariants`, `no_unwind when`, `decreases … when … via`) keep their parts with
   spans. Each entry has an expression span, an optional
-  `GumboId(kind = Assume|Guarantee|Case, id, idPos, description)`, and its enclosing marker
-  id, if any.
-- `GumboDocId` entries for GUMBOX doc comments (§5.4).
+  `GumboId(kind = Assume|Guarantee|Case|Invariant, id, idPos, description, synthetic)`, and
+  its enclosing marker id, if any.
+- `GumboDocId` entries for GUMBOX and `contracts.rs` doc comments (§5.4).
+- *Derived artifacts* that Verus generates and a declaration lookup may be asked about —
+  the `dual_spec` spec function, the `_VERUS_VERIFIED_<name>` rename under function-level
+  `with`, and the atomic predicate type — are recorded as `Derived(kind, name,
+  sourceItemId)`, never as source declarations.
 - `Marker(id, beginPos, endPos, regionPos)`.
 - Parameters and local bindings: identifier, pattern/declaration/name spans, enclosing
   function/closure/block scope, mutability, and ghost/tracked annotations. Include bindings
   in `let`, closure/function parameters, `if let`, `while let`, `for`, and match patterns,
-  plus Verus bindings: `with` outputs, `matches` bindings, quantifier binders, and
-  `proof_decl!` declarations (which belong to the surrounding scope, §5.3).
+  plus Verus bindings (inventory §7, item 30): the named return pattern (scope: each
+  `ensures`/`default_ensures` entry; also `r =>`), function-level `with` inputs and outputs,
+  `Ghost(x)`/`Tracked(x)` destructuring, the `for` pattern (scope: each `invariant`,
+  `invariant_except_break`, and `decreases` entry and the body, not `ensures`) and iterator
+  name (scope: those clauses, `ensures`, and the body), the `atomic_with_ghost!` names
+  (`prev`, `next`, `ret`, `g`; scope: its ghost block), the `struct_with_invariants!`
+  binders, call-site `atomically` binders, atomic-spec
+  permission names and update identifier, `with` outputs on locals, `matches` bindings,
+  quantifier, `choose`, and `assert forall` binders, and `proof_decl!` declarations (which
+  belong to the surrounding scope, §5.3).
 - Lookups (memoized where possible), at least:
   - `functions`, `structs`, `traits`, `impls` (top-level and qualified);
   - `getImpl(selfType, traitOpt, genericOpt)`, `implMethod(selfType, method)`,
@@ -453,7 +568,8 @@ A typed `@datatype` model, roughly:
   - `fnByPath(path)`;
   - `fields(owner)`, `field(owner, name)`, `implsForType(selfTypeText)`;
   - `parameters(functionId)`, `locals(functionId)`, `bindings(scopeId, name)`;
-  - `gumboClause(fnPath, id)` → entry;
+  - `gumboClauses(fnPath, id)` → all entries carrying `id`, in source order (several for a
+    synthetic id, §5.4); a unique-result convenience reports the multiplicity;
   - `gumboDocOwners(id)` → GUMBOX functions carrying doc-comment id `id`, in source order;
   - `marker(id)` → regions;
   - `symbolAt(offset)` → innermost recorded artifact/clause containing an offset;
@@ -468,6 +584,9 @@ same-named methods, with candidate/ambiguity behavior as specified in §4.
 ## 6. C parser
 
 ### 6.1 Lexer
+- **Pin:** C17 plus the GNU extensions of §6.2 (`RobustParsers-phase0-languages-inventory.md`,
+  *C*). Codegen's C is compiled as C99 (CAmkES and arsit CMake), C11 (micro-ROS under
+  Jazzy), or the compiler default (Microkit Makefiles pass no `-std=`); C17 covers all three.
 - C11/C17 tokens, including universal character names, all literal forms with suffixes and
   prefixes (`u8"…"`, `L'x'`), and digraphs.
 - **Lexical translation vs. preprocessing.** Macro expansion and `#include` are out of
@@ -493,7 +612,13 @@ same-named methods, with candidate/ambiguity behavior as specified in §4.
   `_Static_assert`, `_Thread_local`, `_Noreturn`, `_Generic`, struct/union/enum with
   bitfields, anonymous members, designated initializers, compound literals, function
   pointers and abstract declarators, K&R-free function definitions, variadics.
-- Full statement and expression grammar.
+- Full statement and expression grammar, including `_Alignof`, `offsetof`, and empty-paren
+  declarations (`void f();`).
+- Many listed constructs (digraphs, trigraphs, `_Atomic`, `_Generic`, bitfields, asm,
+  statement expressions, `typeof`, case ranges, labels as values, …) appear in no codegen
+  output and no user file in the corpus. They are required by the §1 scope policy (user C is
+  open-ended), and their fixtures are synthetic; the coverage report labels them
+  "policy, not corpus".
 - GCC/Clang extensions seen in seL4/Microkit/sDDF code: `__attribute__((…))` anywhere it may
   appear, `__asm__`/`asm` (including `volatile`/`goto` and operand lists),
   `__typeof__`/`typeof`, statement expressions `({ … })`, `__extension__`,
@@ -510,10 +635,15 @@ same-named methods, with candidate/ambiguity behavior as specified in §4.
 - **Macros used as syntax**, which an unpreprocessed parse will meet: an identifier call in
   declaration-specifier position (`DECLARE_X(name);`), macros standing in for
   qualifiers/attributes (`MY_INLINE static int f(…)`), and a bare macro statement without `;`.
-  Handle these heuristically and recover where needed. Extract declarations that remain
+  Named fixtures from generated code: arsit's `STACK_FRAME` in parameter lists, `SF` in
+  argument lists, `DeclNew*(x);`, and `DEFINE_MODULE` without `;`. Handle these
+  heuristically and recover where needed. Extract declarations that remain
   syntactically identifiable; mark guesses and opaque/skipped spans explicitly. Declaration
   extraction from arbitrary macro expansions cannot be guaranteed without preprocessing.
-- **Conditional compilation:** retain directive groups and branch boundaries. Parse each
+- **Conditional compilation:** directive conditions may use `__has_include` and
+  `__has_builtin`; `#if` groups also occur inside function bodies (every generated
+  `_MON.c`), and `extern "C" {` and its `}` can sit in two separate `#ifdef __cplusplus`
+  groups (the `printf.h` codegen ships). Retain directive groups and branch boundaries. Parse each
   independently parseable branch with isolated typedef state, tag declarations with its
   enclosing condition text (including preceding alternatives for `#elif`/`#else`), and
   preserve duplicate declarations. Do not concatenate mutually exclusive branch tokens.
@@ -549,8 +679,8 @@ same-named methods, with candidate/ambiguity behavior as specified in §4.
   `fields(owner)`, `field(owner, name)`, `parameters(functionId)`, `locals(functionId)`,
   `bindings(scopeId, name)`, `symbolAt(offset)`, `allSymbols`. Duplicate/conditional
   candidates follow §4; unique convenience lookups must expose ambiguity explicitly.
-- The same marker comments as Rust (`// BEGIN MARKER` / `// END MARKER`, also in `/* */`
-  form) are recognized and recorded.
+- Markers, placeholders, and edit-policy headers as in §4 (*Comment-borne HAMR metadata*).
+  C carries no GUMBO-id comments.
 
 ## 7. Structural parsers
 
@@ -559,35 +689,48 @@ version in the Phase 0 corpus manifest, parse and index the constructs listed, k
 as opaque balanced token trees, record markers in that language's comment syntax, and give
 `symbolAt(offset)` and `allSymbols` lookups in addition to those listed. Where the language
 allows duplicates or overloads, lookups return all candidates in source order (§4).
-Phase 0 inventories which constructs codegen actually emits per language and confirms that
-every listed construct is needed or cheap.
+The Phase 0 inventories (`RobustParsers-phase0-languages-inventory.md`;
+`RobustParsers-phase0-gumbo-aadl-sysml-inventory.md` for AADL and SysML) record what codegen
+actually emits per language, with evidence. Listed constructs that codegen never emits are
+kept when they are cheap, because user-edited files are open-ended; their fixtures are
+synthetic and labeled "policy, not corpus" in the coverage report.
 
 ### 7.1 AADL with GUMBO
 
-- **Language:** the AADL v2 core language accepted by the OSATE release HAMR's
-  osate-plugin pins (AS5506C/D). Keywords and identifiers are **case-insensitive**: lookups
-  compare case-insensitively and keep the original spelling and span. `--` line comments;
-  string literals; qualified names `A::B::C`; implementation names `T.i`.
+- **Language:** the AADL v2 core language accepted by the OSATE HAMR pins (AS5506C/D):
+  OSATE `2.17.0-vfinal`, with the osate plugin `1.2026.07131214` and GUMBO plugin
+  `1.2026.09042016` (`phantom_versions.properties`). Keywords and identifiers are
+  **case-insensitive**, GUMBO keywords and annex names included (the GUMBO grammar is built
+  with `ignoreCase = true`): lookups compare case-insensitively and keep the original
+  spelling and span. `--` line comments; string literals, scanned **before** comments
+  (GUMBO descriptors contain `--`); qualified names `A::B::C`; implementation names `T.i`.
 - **Indexed:**
   - packages (`public`/`private` sections, `with`, `renames`) and property sets (property
     definitions, property types, property constants, by name);
   - component types and implementations of every category, including the multi-word ones
     (`thread group`, `subprogram group`, `virtual bus`, `virtual processor`), `extends`,
-    and prototypes;
+    prototypes and prototype bindings on `extends`, `renames X::all`, and `refined to`;
   - feature group types (`feature group T … end T;`): name and item spans, members (same
     shapes as features, including nested feature groups), `extends`, and `inverse of`;
   - features (ports with direction, kind, and classifier text; data/bus/subprogram access;
-    parameters; feature groups), subcomponents, connections (kind, source and destination
-    text, `->`/`<->`), flows, modes, calls;
+    parameters; feature groups, including `x: feature group inverse of T`), subcomponents
+    (including arrays `[n]`), connections (kind, source and destination text, `->`/`<->`),
+    flows, modes, calls;
   - property associations (`=>`, `+=>`, `constant`, `applies to`, `in modes`): property name
-    and owner indexed, value kept as an opaque span;
+    and owner indexed, value (record, list, reference, classifier, unit, or range) kept as
+    an opaque span;
   - annex subclauses and libraries `annex Name {** … **};`: name, owner, span, and body span.
-    Bodies of annexes other than GUMBO stay opaque.
+    Bodies of annexes other than GUMBO stay opaque (the corpus also has RESOLUTE, AGREE,
+    EMV2, ASSERTION, BLESS, ACL, EMV2X, BLESSX, and GUMBODRAFT).
 - **GUMBO** (annex subclauses and libraries named `GUMBO`; grammar: `Gumbo.xtext` in the
   osate-plugin repo at the pinned revision): parse the section structure (`state`,
-  `functions`, `invariants`, `integration`, `initialize`, `compute`, `monitor`, compositions)
-  and index every clause. Every named clause records its kind, id and id span, the
-  optional descriptor string span (descriptors may span several lines with `|` margins),
+  `functions`, `invariants`, `integration`, `initialize`, `compute`, `monitor`, compositions;
+  fixed order, each optional and at most once, except compositions, which may repeat at the
+  end (`composition*` in both grammars); `modifies` on `initialize`, `compute`, and `handle`;
+  `infoflow` under `initialize` and `compute`; case groups introduced by `cases` or
+  `compute_cases`) and index every clause. Every named clause records its kind, id and id
+  span, the optional descriptor string span (descriptors may span several lines; the `|`
+  margins are a codegen convention, not grammar, so index the raw span),
   its owner (section, handler, component), and a kind-specific payload (`Gumbo.xtext`; AIR
   keeps the same distinctions in `GumboAST.scala`):
   - `inv`, `assume`, `guarantee` (named): one predicate expression span;
@@ -595,7 +738,13 @@ every listed construct is needed or cheap.
     guarantee expression span;
   - `infoflow`: the `from` and `to` endpoint lists, each endpoint with its span;
   - `handle <port>`: not a clause with an expression, but an owner: the port name and its
-    span, its optional `modifies`, and the clauses it contains.
+    span, its optional `modifies`, and the clauses it contains;
+  - `monitor` section: its `guarantee`s (as above) and `alert <guaranteeId> on <port>;`
+    (guarantee reference and port, each with its span);
+  - compositions: `property` (id, `abstract`, `:>`/`specializes` parents, descriptor),
+    property bindings `at|before|after <id> "<descriptor>"? : e;` (id, descriptor,
+    expression span), and component, port, and state aliases and schema elements (name
+    and span).
   Also index
   state variable declarations and `functions` names. Expressions stay opaque balanced token
   trees. GUMBO keywords are **contextual inside the annex only**: they must never become
@@ -610,22 +759,26 @@ every listed construct is needed or cheap.
 
 ### 7.2 C++ (ROS 2)
 
-- **Language:** C++17 as used by the ROS 2 distributions codegen targets, on top of the C
+- **Language:** C++17, with ROS 2 Jazzy (GCC 13) as the reference (codegen sets no
+  `CMAKE_CXX_STANDARD`, so this is the compilers' default), on top of the C
   lexer of §6.1 extended with C++17 tokens (`::`, raw strings `R"d(…)d"`, digit
   separators, user-defined literals, `[[attributes]]`). Newer tokens are accepted only
   where Phase 0 lists them as supported extensions (e.g. C++20 `<=>`). Preprocessor
-  handling, conditional-compilation tagging, and markers as in §6.
-- **Raw strings are an exception to §6.1 line splicing.** Inside a raw string literal the
-  phase 1–2 transformations are reverted (C++17 [lex.pptoken]): a backslash-newline is
-  literal content, not a splice. The lexer recognizes the closing `)d"` on the physical
-  text, so a prospective delimiter split by a backslash-newline does not close the
-  literal, and declaration-looking text inside the literal is never indexed.
+  handling and conditional-compilation tagging as in §6; markers as in §4 (ROS 2 files use
+  the positional form).
+- **Raw strings** (none in codegen output or user files) are lexed as raw strings on the
+  physical text, without the §6.1 splice step. A backslash-newline inside one is reported
+  as a diagnosed uncertainty; C++'s full phase-reversion rule is not implemented.
 - **Indexed:** namespaces (nested `a::b`, anonymous, `inline`), `using` declarations and
   aliases, `extern "C"` blocks, classes/structs/unions and enums (including `enum class`)
   with base-clause text, access sections, data members, member functions (declarations and
   in-class definitions, constructors, destructors, operators, `virtual`/`override`/`static`/
   `const`), out-of-class member definitions (`R C::m(…) { … }`), free functions, function
-  parameters (name and type text), and template headers (parameter list as text).
+  parameters (name and type text), and template headers (parameter list as text). Codegen
+  emits only classes, members, and functions; it also emits pure virtual `= 0`,
+  member-initializer lists on out-of-class constructors, `#define` inside class bodies,
+  member aliases (`using X = std::variant<…>`), `>>` inside data member types, and
+  `static inline` overload sets, which must be handled.
 - **Opaque:** function bodies, initializers, default arguments, template arguments.
   Template angle brackets are matched heuristically, with `>>` splitting as in §5.1; where
   a declaration-vs-expression decision is ambiguous, record the guess (as in §6.2).
@@ -636,16 +789,20 @@ every listed construct is needed or cheap.
 
 ### 7.3 Python
 
-- **Language:** Python 3 at the versions of the ROS 2 distributions codegen targets (pin
-  in Phase 0; 3.12 brings PEP 701 f-strings with nested same-quote strings). Lexer:
+- **Language:** Python 3.12 (ROS 2 Jazzy, which user `*_src.py` code targets; PEP 701
+  f-strings with nested same-quote strings). Generated Python itself needs only 3.10
+  (`match`). Microkit's `meta.py` is Python too. Lexer:
   INDENT/DEDENT from indentation, implicit line joining inside brackets, backslash
   continuation, all string prefixes, triple-quoted strings, f-strings with nested
-  expressions, numeric literals with `_`, `#` comments. Inconsistent indentation and
-  tab/space mixing are diagnostics with recovery, never a halt.
+  expressions (including slices in fields), implicit string concatenation, numeric
+  literals with `_`, `#` comments, shebang lines, and soft keywords (`match`, `case`, `type`)
+  used as identifiers. Inconsistent indentation and tab/space mixing are diagnostics with
+  recovery, never a halt.
 - **Indexed:** imports (`import a.b as c`, `from .x import y as z`), classes (base and
   keyword-argument text, decorators), functions and methods including `async def`
   (decorators, parameters with `/`, `*`, `*args`, `**kwargs`, annotation and default text,
-  return annotation text), docstrings, module- and class-level assignments and annotated
+  return annotation text), docstrings, `global` declarations, module- and class-level
+  assignments and annotated
   assignments, and instance attributes assigned as `self.<name> = …` inside methods (owner
   = the method). Statement structure is parsed (compound statements, nesting by
   indentation, `match`); expressions stay opaque.
@@ -659,32 +816,43 @@ every listed construct is needed or cheap.
   either quote style, character and predefined entity references (decoded in a logical
   value, physical text kept). No DTD or external entity processing. Namespace prefixes are
   recorded and resolved syntactically against in-scope `xmlns` declarations.
-- **Files:** Microkit system descriptions (`.system`), `microkit.schedule.xml`, ROS 2
-  `package.xml` and `*.launch.xml`, and any other XML codegen emits.
+- **Files:** Microkit system descriptions (`microkit.system`, with `xmlns:xi` and
+  `<xi:include>` of `microkit.schedule.xml`, an XInclude fragment without an XML
+  declaration), ROS 2 `package.xml` (with an `<?xml-model?>` processing instruction) and
+  `*.launch.xml`. Classify files by content, not extension: some `.system` files in the
+  corpus are OSATE properties files, not XML. DOCTYPE, CDATA, and entity references are
+  never emitted; they are supported for user edits.
 - **Recovery:** a mismatched end tag closes up to the nearest matching open element (with a
   diagnostic) or is kept as an error node; unclosed elements close at EOF; a bare `<` or `&`
   in text and unquoted attribute values are diagnosed and recovered.
 - **Indexed:** the element tree (name span, start-tag and end-tag spans, content span),
   every attribute (name span, value span, logical value), and text/CDATA spans.
 - **Lookups:** `elements(name)`, `children(element, name)`, `attribute(element, name)`,
-  and a small syntactic path query (`system/protection_domain[@name='x']/map`) returning
-  candidates.
+  a small syntactic path query (`system/protection_domain[@name='x']/map`) returning
+  candidates (it does not follow `xi:include`), and `markerRegion(id)` → the elements a
+  marker region spans (e.g. a `CONTENT MARKER <pd>` region → its `<protection_domain>`).
 - **Replaces** `MSDParser`'s JDK SAX parsing (§8).
 
 ### 7.5 JSON
 
-- **Language:** RFC 8259. A caller-selected JSONC mode also accepts `//` and `/* */`
-  comments and trailing commas (for editor configuration files such as `.vscode/*.json`);
-  in strict mode these are diagnosed and recovered. The runtime's `org.sireum.Json.Parser`
+- **Language:** RFC 8259 (strict, the default). Two caller-selected modes: *hash-comment*
+  mode accepts `#` line comments, which carry markers, for micro-ROS `colcon.meta`; JSONC
+  mode (`//`, `/* */`, trailing commas) is optional, since codegen emits no JSONC. In strict
+  mode comments and trailing commas are diagnosed and recovered. Codegen builds some JSON
+  from string templates without escaping interpolated values, so its own output can be
+  malformed; recovery matters. Files: codegen and attestation reports,
+  `TRUSTED_ASSUMPTIONS.json`, AIR (up to 14 MB, which must parse in linear time; its timing
+  is recorded under criterion 9), and `colcon.meta`. The runtime's `org.sireum.Json.Parser`
   stops at the first error and records no spans, so it does not meet §4; reuse its pieces
   only if they fit.
 - **Indexed:** every value with its span; object members with key span and value span;
-  duplicate keys are preserved as candidates.
+  duplicate keys are preserved as candidates; a top-level `"_comment"` member is recorded
+  as the file's edit-policy header (§4).
 - **Lookups:** JSON Pointer (`/a/0/b`) → candidates; `members(object)`.
 
 ### 7.6 TOML
 
-- **Language:** TOML 1.0: `[table]` and `[[array.of.tables]]` headers, bare/quoted/dotted
+- **Language:** TOML 1.0.0: `[table]` and `[[array.of.tables]]` headers, bare/quoted/dotted
   keys, inline tables, multi-line arrays, basic/literal/multi-line strings, integers in
   every base, floats including `inf`/`nan`, date-times, `#` comments. Redefinitions and
   other semantic errors are diagnosed but the entries are kept.
@@ -693,14 +861,17 @@ every listed construct is needed or cheap.
 - **Lookups:** `value(path)`, `table(path)`, and Cargo helpers: dependency entries of
   `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
   `[target.'cfg(…)'.dependencies]`, `[workspace.dependencies]`, and `[patch.*]`, each with
-  name and the spans of its version/path/git/features values.
+  name and the spans of its version/path/git/features values. Generated manifests use only
+  standard tables, one dotted header, inline tables, and simple values; the last four
+  helpers serve user-edited manifests.
 
 ### 7.7 CMake
 
-- **Language:** the CMake language as of a pinned base version (Phase 0 picks it; codegen
-  currently declares minimums of 3.8 and 3.8.2), plus newer syntax only where Phase 0
-  lists it as a supported extension (e.g. `block`/`endblock`, CMake 3.25). Command
-  invocations `name(args)` (names case-insensitive), bracket, quoted, and
+- **Language:** the CMake language as of CMake 3.8 (codegen declares minimums of 3.8 for ROS 2
+  and 3.8.2 for CAmkES; Slang-transpiler CMake in the same trees declares 3.27), with
+  `block`/`endblock` (CMake 3.25) as an optional extension. Command invocations
+  `name(args)` (names case-insensitive, mixed case such as `MESSAGE` occurs; whitespace
+  allowed before `(`), bracket, quoted (with escapes and nested generator expressions), and
   unquoted arguments, nested parentheses in arguments, `#` and bracket comments
   `#[[ … ]]`, and variable references (`${x}`, `$ENV{x}`, generator expressions `$<…>`)
   kept as text with spans. No evaluation.
@@ -710,47 +881,45 @@ every listed construct is needed or cheap.
   `function`/`macro` definitions (name, parameters).
 - **Lookups:** `commands(name)`, and syntactic conveniences keyed by a literal first
   argument: targets (`add_executable`, `add_library`, `add_custom_target`), `target_*`
-  calls per target, `project`, `find_package`, `set` variable names, and `ament_*` calls.
+  calls per target, `project`, `find_package`, `set` variable names, `ament_*` calls, and
+  `rosidl_generate_interfaces` (which links a package to its `.msg` files, §7.9).
   A non-literal first argument is recorded as such, never matched.
 
 ### 7.8 Makefile
 
-- **Language:** GNU make syntax: logical lines with backslash continuation, `#`
-  comments (but not inside recipe lines, which are shell text), rules (`:`, `::`,
-  order-only `|`, pattern and static-pattern rules, target-specific variables), recipe
-  lines (tab or `.RECIPEPREFIX`), variable assignments (`=`, `:=`, `::=`, `:::=`, `?=`,
-  `+=`, `!=`, with `override`/`export`/`unexport`/`private`), `define … endef`,
-  conditionals (`ifeq`, `ifneq`, `ifdef`, `ifndef`, `else`, `endif`), `include`/`-include`/
-  `sinclude`, `vpath`. References `$(x)`, `${x}`, `$x` are kept as text. No expansion.
+- **Language:** GNU make syntax: logical lines with backslash continuation (and a possibly
+  missing final newline), `#` comments (but not inside recipe lines, which are shell text),
+  rules (`:`, `::` (common in generated Makefiles), multiple targets, order-only `|`, pattern
+  and static-pattern rules, target-specific variables, special targets such as `.PHONY`
+  and `.DEFAULT_GOAL`), recipe lines, variable assignments (`=`, `:=`, `::=`, `:::=`, `?=`,
+  `+=`, `!=`, with `override`/`export`/`unexport`/`private`; names may contain `-` or be
+  computed), `define … endef`, conditionals (`ifeq`, `ifneq`, `ifdef`, `ifndef`, `else`,
+  `endif`, also between recipe lines), `include`/`-include`/`sinclude`, `vpath`, and
+  top-level function-call lines such as `$(error …)` and `$(shell …)`. References `$(x)`,
+  `${x}`, `$x`, and substitution references `$(v:a=b)` are kept as text. No expansion.
+- **Recipe lines** follow GNU make's rule context: a tab-prefixed line is a recipe line
+  when it follows a rule line, even if it looks like an assignment. Codegen relies on this
+  by mistake today: `MakefileTemplate.scala` emits a tab-indented `CHECK_FLAGS_BOARD_MD5:=…`
+  right after `all:`, which make reads as a recipe line (a fixture; see `doc/TODO.md`).
+  Phase 0 fixtures pin the exact rule-context behavior against GNU make.
 - **Conditionals:** keep both branches and tag declarations with their condition text,
   as for C (§6.2).
-- **Recipe prefix.** Whether a line is a recipe depends on the current recipe prefix
-  (tab, or the value of `.RECIPEPREFIX`). Track it per assignment operator (GNU make
-  `variable.c`):
-  - `=`, `:=`, `::=`, `:::=` with a value containing no reference replace the prefix with
-    a known value;
-  - `?=` changes it only if `.RECIPEPREFIX` is undefined: known-undefined → known value;
-    known-defined → unchanged; definedness unknown → unknown;
-  - `+=` appends to the existing value, and only the first character counts as the prefix:
-    a known non-empty prefix stays unchanged; a known-undefined one acts as `=`; a
-    defined-but-empty or unknown one → unknown;
-  - `!=` (shell output) and any value containing a reference (e.g. `$(shell …)`) → unknown,
-    without executing anything;
-  - conditional branches that leave different states join after `endif` as in §6.2.
-  While the prefix is unknown, lines whose classification depends on it (rule vs. recipe
-  text) are recorded as uncertain, or opaque, until a safe synchronization point: a
-  replacing assignment (first bullet) with a known value, or the end of the file. They
-  never yield exact rules.
+- **`.RECIPEPREFIX`** (never used in the corpus): any assignment to it makes the recipe
+  prefix unknown until the end of the file. From there on, lines whose classification
+  depends on the prefix (rule vs. recipe text) are recorded as uncertain and never yield
+  exact rules.
 - **Indexed:** rules (target text, prerequisite text, recipe span), variables (name,
-  operator, value span, conditions), includes. A target or variable name that contains a
-  reference is recorded as non-literal, since its meaning depends on expansion.
+  operator, value span, conditions), includes. A target, variable name, or include path
+  that contains a reference is recorded as non-literal, since its meaning depends on
+  expansion.
 - **Lookups:** `rules(target)`, `variable(name)` → candidates, `includes`.
 
 ### 7.9 ROS 2 interface files
 
-- **Language:** the ROS 2 interface definition format for `.msg` (and `.srv`/`.action`
-  with `---` section separators, if codegen emits them): field lines `type name [default]`,
-  constant lines `TYPE NAME=value`, array types `T[]`, `T[N]`, `T[<=N]`, bounded strings
+- **Language:** the ROS 2 interface definition format for `.msg` (codegen emits only
+  `.msg`, all do-not-edit; `.srv`/`.action` with `---` section separators are optional):
+  field lines `type name [default]`, constant lines `TYPE NAME=value` (spaces allowed around
+  `=`), array types `T[]`, `T[N]`, `T[<=N]`, bounded strings
   `string<=N`/`wstring<=N`, package-qualified types `pkg/Type`, `#` comments (a comment on
   or above a field is its documentation).
 - **Indexed:** fields and constants (type text, name, default/value span, section).
@@ -758,14 +927,24 @@ every listed construct is needed or cheap.
 
 ### 7.10 CAmkES ADL
 
-- **Language:** the CAmkES ADL accepted by the camkes-tool version HAMR targets (pin it
-  in Phase 0), with the C lexer and preprocessor-line trivia of §6.1 and `import` lines.
+- **Language:** the CAmkES ADL in `.camkes` and `.idl4` files (every `procedure` is in an
+  `interfaces/*.idl4` file), with the C lexer and preprocessor-line trivia of §6.1 and
+  `import` lines. camkes-tool is not pinned anywhere in HAMR: CI uses the image
+  `trustworthysystems/camkes:2025_05_22` for dependencies but runs an unpinned
+  `repo init`/`repo sync` for the sources. **Source pin pending:** record a verified
+  camkes-tool commit in the corpus manifest before Phase 8.
 - **Indexed:** `procedure` definitions (methods as text), `component` definitions and
   their interface declarations (`control`, `provides`, `uses`, `emits`, `consumes`,
   `dataport`, `attribute`, `has mutex|semaphore|binary_semaphore`, `include`),
   `connector` definitions, and `assembly` blocks: component instances, connections (type,
-  name, `from`/`to` endpoint spans), groups, and `configuration` settings
-  (`instance.attribute = value`, value as an opaque span).
+  name, `from` and one or more `to` endpoint spans), groups, and `configuration` settings
+  (`instance.attribute = value`, value as an opaque span: dict, list, macro call, or
+  expression). Also: `maybe` interface prefixes, parameter directions
+  (`in`/`out`/`refin`), struct-typed and array attributes with defaults, `procedure {…};`,
+  and empty statements (`;;`). `connector` definitions are emitted when the experimental
+  `USE_CASE_CONNECTORS` option is set (`ActPrettyPrint.scala`), though none is in the
+  sampled outputs; add a fixture of that form. Groups, `export`, and `binary_semaphore` are
+  never emitted; they are kept for user edits.
 - **Lookups:** `component(name)`, `instances`, `connections`, `configuration(instance)`.
 
 ### 7.11 SysML v2 adapter
@@ -780,19 +959,32 @@ every listed construct is needed or cheap.
   adapter converts columns to 1-based and extends each span to the end of its last token,
   using a minimal SysML lexer over the source text (identifiers, literals, strings,
   comments, punctuation) that is used only to find token ends. Copying hamr/sysml's
-  positions unchanged does not meet §2 or criterion 7.
+  positions unchanged does not meet §2 or criterion 7. Further conventions to normalize
+  (`RobustParsers-phase0-gumbo-aadl-sysml-inventory.md` §C): single-token rule contexts have
+  length 0; terminal spans never cross lines; a handler's port carries the whole handler
+  clause's span (re-derive the port's own span); `GumboAnnotation` has no position, and the
+  subclause span excludes the `language "GUMBO" /*{ … }*/` delimiters; offsets are code-point
+  indices.
 - **Indexed:** packages, part/port/connection/attribute definitions and usages, and the
   GUMBO annex inside `language "GUMBO" /*{ … }*/`, with the same clause model and lookups
   as AADL GUMBO (§7.1). hamr/sysml keeps GUMBO ids and descriptors only as strings, without
   their positions, so the adapter re-scans each GUMBO annex text with the §7.1 GUMBO
-  structure parser in its **SysML dialect**. That dialect uses `//` and `/* */` comments
-  (which occur inside annexes in the test models) instead of AADL's `--`; Phase 0
-  inventories any other differences against hamr/sysml's GUMBO grammar. The parser takes
-  the host dialect as a parameter.
+  structure parser in its **SysML dialect**, which differs from AADL GUMBO: comments inside
+  the annex are `//` and `//* … */` (a plain `/* */` is a syntax error, and an unterminated
+  `//*` swallows the annex terminator); keywords are case-sensitive; expressions are KerML
+  (`0 [i32]` literals, `'->:'(a, b)`, `if c ? a else b`, `(lo .. hi) -> forAll {in i; e}`,
+  `v#(i)`), and stay opaque spans as in AADL; GUMBO libraries need the `library` keyword.
+  The parser takes the host dialect as a parameter.
 - **Acceptance of a file** means `SysMLParser.parse` returns a `TopUnit` *and* reports no
-  errors: the AST builder can return a tree while forwarding builder errors. The front end
-  also has halting paths, so the JVM call site wraps it as `tryParse` does today: a halt or
-  exception becomes a diagnostic and no index.
+  errors: the AST builder can return a tree while forwarding builder errors. Two gaps the
+  adapter must close: lexer errors go only to stderr (the lexer keeps ANTLR's console
+  listener, `SysMLParser_Ext.scala`) and the offending character is dropped, so the call
+  must route lexer errors to the reporter (a small hamr/sysml change, or a wrapper that
+  installs a listener); and `parseH` returns `None()` when the reporter already holds
+  errors, so pass a fresh reporter. The front end also halts or throws (an empty
+  `language "GUMBO" /*{ }*/` throws in `toPosOpt`; it has `halt`s, assertions, casts, and
+  possible stack overflow), so the JVM call site wraps it as `tryParse` does today: a halt
+  or exception becomes a diagnostic and no index.
 - **Exemptions:** the adapter has no lossless token stream (comments and markers are
   available only where hamr/sysml or the GUMBO re-scan keeps them), and its recovery is
   whatever hamr/sysml provides. It is therefore exempt from criteria 1, 3, and 6 of §10;
@@ -816,6 +1008,10 @@ every listed construct is needed or cheap.
    - `externs` (including its cardinality, which the reporter asserts);
    - `RustFn.requires/ensures.gumboClauses` with `getAssumeClausePos`/`getGuaranteeClausePos`
      (clause ids, membership, and the legacy clause `Position`, §5.4);
+   - the GUMBOX function lookups, which are by **name**, not doc-comment id (`ReportUtil`):
+     `I_Assm_<port>`, `I_Guar_<port>`, `initialize_<id>`, `compute_spec_<id>_{assume,guarantee}`,
+     `compute_case_<id>`, and bare GUMBO function names (all unchecked `.get` today;
+     `*_Guard_*` functions are never looked up);
    - `CFile.getMethgod`, `CFile.getField`;
    - for each collection: names, membership, cardinality, and iteration order.
 
@@ -849,10 +1045,16 @@ every listed construct is needed or cheap.
    protection for the old parsers and MSD parser. Partial results are consumed only through
    the guarded lookups of step 3.
 6. **AADL and XML consumers** follow the same steps with their own compatibility matrices:
-   - `ReportUtil.parseAadl` (`Map[String, ModelPackageReport]`: packages, components, GUMBO
-     annex positions per component, and `ModelPackageReport.libraryAnnexes`) is reproduced
-     by an adapter over the §7.1 index, with today's line-based positions as the legacy
-     values; its `assert`s become guarded lookups.
+   - `ReportUtil.parseAadl` (`Map[String, ModelPackageReport]`) is reproduced by an
+     adapter over the §7.1 index. Its quirks, which the matrix decides on
+     (`RobustParsers-phase0-gumbo-aadl-sysml-inventory.md` §B): positions are line-only
+     (1-based lines; columns, offsets, and lengths 0) and a component's span starts one
+     line before its header; only lower-case `system`, `thread`, and `data` types and
+     implementations, and only an exact `annex GUMBO`, are recorded; `libraryAnnexes` is one
+     global map, keyed only `"GUMBO"`, and each package stores a snapshot of it holding the
+     last library seen *so far* in walk order (earlier packages are not updated); a GUMBO end line can come from a following non-GUMBO annex's `**};`;
+     `end <name>` matches as a substring; the file walk is unsorted and skips symlinks; and
+     two assertions can halt it. Its `assert`s become guarded lookups.
    - `Parsers.parseMSD` (`MSDParser`, producing `MSDContainers.system`) is reproduced by an
      adapter over the §7.4 index. Today's MSD positions carry line/column only: despite its
      counting reader, `MSDParser.buildPosition` sets offset and length to 0. The matrix
@@ -910,8 +1112,23 @@ adapter's exemptions.
 - sDDF and Microkit SDK headers/sources, when available (skip otherwise);
 - for §7: every file of that language under `jvm/src/test/resources` and codegen output
   directories (AADL models, `.sysml` models, ROS 2 C++/Python packages, `.system`,
-  `package.xml`, launch XML, `.json`, `Cargo.toml`, CMake files, Makefiles, `.msg`,
-  `.camkes`), plus the INSPECTA models.
+  `package.xml`, launch XML, `.json`, `colcon.meta`, `Cargo.toml`, CMake files, Makefiles,
+  `.msg`, `.camkes`, `.idl4`), plus the INSPECTA models.
+
+Corpus construction (Phase 0 findings):
+- Most generated files in the test resources are **not on disk**: the suites' expected
+  results (`expected/<suite>/<test>.json`, except `expected/ros2/`) are `TestResult` bundles
+  mapping each output path to its content and its `overwrite`/`invertMarkers` flags
+  (13,210 entries). The corpus tooling extracts them and records the flags (the region
+  polarity of §4).
+- Exclude, or label as legacy, the stale `expected/ros2/pca-pump` fixture. Keep separate
+  corpora for codegen output, Slang-transpiler C/CMake, vendored code, IDE files, and
+  hand-edited user files under `models/`.
+- Count separately: Verus app files (line-comment GUMBO ids), `*_GUMBOX.rs` from both
+  `jvm/src/test/resources` and `jvm/src/test/results`, and the system-verification
+  `contracts.rs` files (doc-comment ids).
+- Walk the file system directly. Ignore-aware search tools (`git grep`, `rg`, and in this
+  environment `grep`) silently skip git-ignored generated output.
 
 Local test runs may skip the external corpora (Verus, sDDF, Microkit), but phase exits that
 cite criterion 2 and the switch-over require a **recorded corpus run** with those corpora
@@ -944,8 +1161,8 @@ skipped corpus never counts as passing.
    intact, and no later declaration reported as exact.
 4. **GUMBO.**
    - *Verus contracts:* for every generated `*_app.rs` (and any other file with GUMBO
-     comments in `requires`/`ensures`) in the test resources, each GUMBO id has exactly one
-     clause entry in its function, its expression span matches the source, and it sits in
+     comments in `requires`/`ensures`) in the test resources, each GUMBO id other than the
+     synthetic ids of §5.4 has exactly one clause entry in its function, its expression span matches the source, and it sits in
      the right marker region. This includes user-style edits: reordered clauses, extra
      comments, blank lines, clauses on one line, trailing commas.
    - *AADL and SysML GUMBO:* for every model in the test resources, each GUMBO clause id
@@ -953,9 +1170,10 @@ skipped corpus never counts as passing.
      and the kind-specific payload of §7.1 (predicate span; case assume/guarantee spans;
      infoflow endpoints; handler port and contained clauses), and the result matches the GUMBO the instance model (AIR) records
      for that component.
-   - *GUMBOX files:* for every generated `*_GUMBOX.rs`, each doc-comment id (§5.4) maps to
-     all, and only, the functions whose doc comment carries it, with correct id and
-     function spans; and the GUMBOX function name/position lookups the reporter uses give
+   - *GUMBOX and `contracts.rs` files:* for every generated `*_GUMBOX.rs` and system-
+     verification `contracts.rs`, each doc-comment id (§5.4, including title-line ids) maps
+     to all, and only, the functions whose doc comment carries it, with correct id, section,
+     and function spans; and the GUMBOX function name/position lookups the reporter uses give
      the expected results.
 5. **Parity.** For the Rust, C, AADL, and MSD XML consumers (§8): for every file the old
    parser accepts (after its deletion: every file in the frozen baseline, §8 step 8), the legacy projection agrees with
@@ -972,14 +1190,15 @@ skipped corpus never counts as passing.
    definitions; for the structural tier, only the bindings its §7 section indexes. C fixtures also
    cover typedef joins after `#endif` and a dependent ambiguous statement (§6.2), spliced
    identifiers and continued comments, and a declaration after `_Pragma(…)` on the same line.
-   Structural fixtures also cover AADL case-insensitivity, feature group types with
-   `inverse of`, multi-line GUMBO descriptors, and each GUMBO clause kind; C++ overloads,
-   out-of-class definitions, and a raw string whose prospective delimiter is split by a
-   backslash-newline; Python indentation errors and f-strings,
-   XML mismatched end tags, JSON/TOML duplicate keys, Makefile/CMake conditionals,
-   `.RECIPEPREFIX` set by each assignment operator (`=`, `?=` before and after a
-   definition, `+=` onto a known prefix, `!=`, and a computed value) and branches that set
-   different prefixes; and SysML span
+   Structural fixtures also cover AADL and GUMBO case-insensitivity, feature group types
+   and `inverse of` (at feature level from the corpus; at type level synthetic), multi-line
+   GUMBO descriptors and descriptors containing `--`, and each GUMBO clause kind including
+   `alert` and composition bindings; GUMBOX descriptors containing `*/`; keyword, positional,
+   and placeholder markers in every commented language; C++ overloads,
+   out-of-class definitions, and a raw string containing a backslash-newline (diagnosed); Python indentation errors and f-strings,
+   XML mismatched end tags and `xi:include`, `colcon.meta` in hash-comment mode, JSON/TOML
+   duplicate keys, Makefile/CMake conditionals, a `.RECIPEPREFIX` assignment, the
+   tab-indented assignment after a rule (as `MakefileTemplate.scala` emits it); and SysML span
    normalization (1-based columns, spans ending at the last token's end).
 8. **Both Verus forms.** Paired macro/attribute fixtures and mixed files must provide
    equivalent artifact and GUMBO lookup results (allowing different source positions and
@@ -1010,7 +1229,7 @@ explicit approval; report the diffs instead.
 
 | Phase | Deliverable | Exit criterion |
 |---|---|---|
-| 0. Spike (2–3 weeks) | Shared token/trivia/tree/diagnostic infrastructure designed for every tier (§4); Rust lexer + item-level parser (bodies initially token trees) + item index + clause parsing/comment attachment for both Verus forms; checked Verus grammar inventory (§5.3); GUMBOX doc-comment shape inventory (§5.4); per-language inventory of the constructs and marker forms codegen emits, with pinned language versions (§7); check of which GUMBO nodes hamr/sysml keeps with positions (§7.11); C feasibility samples and performance baseline | Every repo `.rs` file returns a tree/index without crashing; distinguish clean parses from recovered/opaque regions. On test resources, the legacy projection of GUMBO lookups matches the current parser on the fields the two can compare; every intentional difference (newly extracted `#[verus_spec]` contracts, native vs. legacy positions) is listed rather than counted as a failure. Final parity is governed by the reviewed matrix (§8). Report gaps, pinned versions, timings, and revised effort. The spike tests feasibility and revises the estimate; it does not claim broad syntax acceptance |
+| 0. Spike (2–3 weeks; inventories delivered 2026-12-14: `RobustParsers-phase0-*-inventory.md`) | Shared token/trivia/tree/diagnostic infrastructure designed for every tier (§4); Rust lexer + item-level parser (bodies initially token trees) + item index + clause parsing/comment attachment for both Verus forms; checked Verus grammar inventory (§5.3); GUMBOX doc-comment shape inventory (§5.4); per-language inventory of the constructs and marker forms codegen emits, with pinned language versions (§7); check of which GUMBO nodes hamr/sysml keeps with positions (§7.11); C feasibility samples and performance baseline | Every repo `.rs` file returns a tree/index without crashing; distinguish clean parses from recovered/opaque regions. On test resources, the legacy projection of GUMBO lookups matches the current parser on the fields the two can compare; every intentional difference (newly extracted `#[verus_spec]` contracts, native vs. legacy positions) is listed rather than counted as a failure. Final parity is governed by the reviewed matrix (§8). Report gaps, pinned versions, timings, and revised effort. The spike tests feasibility and revises the estimate; it does not claim broad syntax acceptance |
 | 1. Rust full | Full bodies/expressions/patterns, error recovery, fuzz test | Criteria 1, 3, 6 for Rust |
 | 2. Verus | Complete `verus!` mode, attribute form, proof containers, and Verus index fields, against the Phase 0 inventory | Criteria 2 (recorded corpus run), 4, 8 for Rust |
 | 3. Rust integration | Compatibility matrix (owner-reviewed first), adapter, guarded reporter lookups, flag, parity test | Criteria 5 and 7 for Rust |

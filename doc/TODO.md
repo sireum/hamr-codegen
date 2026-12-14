@@ -23,6 +23,11 @@ once it is done; the changelog records it. Add each new entry to the contents be
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
   - [Notices on successful runs that look like problems](#notices-on-successful-runs-that-look-like-problems)
   - [System tests: injecting a data port for one consumer of a fan-out](#system-tests-injecting-a-data-port-for-one-consumer-of-a-fan-out)
+- Bugs found by the robust-parsers Phase 0 inventory (proposed 2026-12-14):
+  - [Microkit Makefile: a flags assignment that make reads as a recipe line](#microkit-makefile-a-flags-assignment-that-make-reads-as-a-recipe-line)
+  - [hamr/sysml: lost lexer errors, an empty-annex crash, and a tree despite errors](#hamrsysml-lost-lexer-errors-an-empty-annex-crash-and-a-tree-despite-errors)
+  - [Unescaped text in generated doc comments and JSON](#unescaped-text-in-generated-doc-comments-and-json)
+  - [`ReportUtil.parseAadl` misses components and mixes up library annexes](#reportutilparseaadl-misses-components-and-mixes-up-library-annexes)
 
 ## Should `--system-testing` gate the JVM/Slang system tests too?
 
@@ -499,3 +504,75 @@ state does not substitute when, as here, the consumer has no state variable for 
 input slot after test injections are applied and before it is frozen. Building it before
 then needs a per-reader injection region, a test-variant change to every consumer's C
 getter, and the checks' and latch cursors following it -- plumbing D1 replaces.
+
+## Bugs found by the robust-parsers Phase 0 inventory
+
+**Status:** proposed (2026-12-14).
+
+The Phase 0 inventories for `RobustParsers-requirements.md` (`RobustParsers-phase0-*.md`)
+turned up these defects in existing code. They are independent of the parser work, which
+only has to tolerate them; fix them separately.
+
+### Microkit Makefile: a flags assignment that make reads as a recipe line
+
+`MakefileTemplate.scala` (the `all:` rule, about line 180) emits
+
+```make
+all: $(IMAGE_FILE)
+	CHECK_FLAGS_BOARD_MD5:=.hamr_flags-$(shell echo -- ${CFLAGS} ${MICROKIT_BOARD} ${MICROKIT_CONFIG}| shasum | sed 's/ *-//')
+
+${CHECK_FLAGS_BOARD_MD5}:
+```
+
+with the assignment indented by a tab. GNU make reads a tab-indented line after a rule as a
+recipe line of `all`, not as an assignment, so `CHECK_FLAGS_BOARD_MD5` is never set at parse
+time and the following rule's target expands to empty (reproduced with GNU make 4.4.1). It is
+in 23 generated `system.mk` files inside the expected-result bundles and 22 on disk in the test
+models (19 with the current header, 3 older copies), e.g.
+`INSPECTA-models/isolette/hamr/microkit/system.mk:45-46`. It is probably latent only because
+the top Makefile builds `loader.img` rather than `all`; not yet confirmed with a full build. The test-scheduler template's copy of the same assignment (about line 351) is at top
+level and correct. Fix: drop the tab, then check that the flags-change rebuild works.
+Regenerating the expected outputs needs the owner's approval.
+
+### hamr/sysml: lost lexer errors, an empty-annex crash, and a tree despite errors
+
+In hamr/sysml (`hamr/sysml/parser/jvm/.../SysMLParser_Ext.scala`, `SysMLAstBuilder.scala`):
+- The lexer keeps ANTLR's console error listener, so lexer errors go only to stderr and the
+  offending character is dropped; the reporter never sees them. Verified with a stray
+  character in a model.
+- `language "GUMBO" /*{ }*/` (an empty annex) throws `IllegalArgumentException` in
+  `toPosOpt`: the rule's stop token precedes its start, so the length is negative.
+- `SysMLAstBuilder.build` returns `Some(root)` while forwarding builder errors, and `parseH`
+  returns `None()` whenever the passed reporter already holds errors (even unrelated ones).
+- `toPosOpt` uses 0-based columns and a length that excludes the last token
+  (`stop.startIndex - start.startIndex`), so every rule position is short.
+
+Fix: install a lexer error listener that reports, guard empty contexts in `toPosOpt`, make
+`build` return `None()` (or a flagged result) on errors, check only errors added during the
+parse in `parseH`, and decide whether to correct the position convention (a change visible to
+every consumer of SysML positions).
+
+### Unescaped text in generated doc comments and JSON
+
+- GUMBO descriptors are copied into Rust doc comments (`GumboRustUtil.processDescriptor`, used
+  by `GumboXRustPlugin`) without escaping, so a descriptor containing `*/` ends the comment
+  early and breaks the generated crate. None in the corpus.
+- Some JSON is built from string templates that interpolate names and paths without escaping
+  (`VerusVCSerializer.scala` around lines 497-500, `AttestationPlugin.scala` around lines
+  113-126): a `"` or `\` in an id or path produces invalid JSON.
+
+Fix: escape (`*/` → `*\/` or similar in doc comments; JSON string escaping), or generate the
+JSON with the JSON printer.
+
+### `ReportUtil.parseAadl` misses components and mixes up library annexes
+
+The AADL scanner behind the Microkit report's AADL links
+(`microkit/plugins/reporting/ReportUtil.scala`) records only lower-case `system`, `thread`,
+and `data` types and implementations, and only an exact `annex GUMBO`; matches `end <name>`
+as a substring; starts each component's span one line before its header; can take a GUMBO
+annex's end line from a following non-GUMBO annex; keeps `libraryAnnexes` in one global map
+(keyed only `"GUMBO"`) and stores in each package a snapshot holding the last library seen
+*so far* in an unsorted walk, so earlier packages miss later libraries; and halts on two assertions (`package ` substring, more than one GUMBO subclause).
+The robust AADL parser (`RobustParsers-requirements.md` §7.1, §8 step 6) replaces it; fix it
+here only if the reports need to be right sooner.
+
