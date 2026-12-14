@@ -97,6 +97,22 @@ object GumboCTypes {
     }
   }
 
+  /** Whether t is a float or holds one (records and arrays, recursively): `==` on it observes float bits. */
+  @pure def containsFloat(t: AadlType): B = {
+    t match {
+      case b: BaseType => return b.name == "Base_Types::Float_32" || b.name == "Base_Types::Float_64"
+      case a: ArrayType => return containsFloat(a.baseType)
+      case r: RecordType =>
+        for (f <- r.fields.values) {
+          if (containsFloat(f)) {
+            return T
+          }
+        }
+        return F
+      case _ => return F
+    }
+  }
+
   /** What makes `t` fall outside the profile, if anything (the first problem found). */
   @pure def outsideProfile(t: AadlType): Option[String] = {
     t match {
