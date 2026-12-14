@@ -49,6 +49,9 @@ object Ros2Codegen {
 
     // the reserved `rosout` port name must agree with the platform built-in it denotes
     RosUtil.validateRosoutPorts(threadComponents, reporter)
+    // Native_Name on a platform-provided node's port, and the remap rules it gives rise to; topic
+    // bindings read it, so it is checked before they are resolved
+    RosUtil.validatePortNativeNames(threadComponents, reporter)
     RosUtil.validateRosNamespaces(threadComponents, reporter)
     // the interfaces package is built for every node language, so its messages are checked for all
     RosUtil.validateGeneratedMessages(datatypeMap, reporter)

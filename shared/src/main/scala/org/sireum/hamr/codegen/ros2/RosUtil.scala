@@ -301,13 +301,221 @@ object RosUtil {
     }
   }
 
-  // An explicitly modeled topic name for the port, or None() when the port takes the
-  // path-derived default.  The frontend has already collapsed a usage-site port refinement over
-  // the port definition, so at most one value reaches AIR.
-  @pure def getExplicitTopicName(port: AadlPort): Option[String] = {
+  // The port's Ros_Topic_Name, or None().  The frontend has already collapsed a usage-site port
+  // refinement over the port definition, so at most one value reaches AIR.
+  @pure def topicNameProperty(port: AadlPort): Option[String] = {
     PropertyUtil.getDiscreetPropertyValue(port.feature.properties, Hamr_Ros_Properties.HAMR_ROS__Ros_Topic_Name) match {
       case Some(ir.ValueProp(name)) => return Some(name)
       case _ => return None()
+    }
+  }
+
+  // The topic name a platform-provided node's own executable gives this port (Native_Name on the
+  // port), or None() when the model does not state it.  Validated by validatePortNativeNames.
+  @pure def getNativeTopicName(port: AadlPort): Option[String] = {
+    PropertyUtil.getDiscreetPropertyValue(port.feature.properties, HamrProperties.HAMR__NATIVE_NAME) match {
+      case Some(ir.ValueProp(name)) => return Some(name)
+      case _ => return None()
+    }
+  }
+
+  // The topic a port is bound to in the ROS graph when the model names one: Ros_Topic_Name, or
+  // else the port's Native_Name -- on a platform-provided node's port, the name its executable
+  // uses, left unremapped.  None() when the port takes the path-derived default.
+  //
+  // The fallback applies to any port; a Native_Name on a generated node's port is rejected by
+  // validatePortNativeNames, and generation stops before any file is written.
+  @pure def getExplicitTopicName(port: AadlPort): Option[String] = {
+    topicNameProperty(port) match {
+      case Some(name) => return Some(name)
+      case _ => return getNativeTopicName(port)
+    }
+  }
+
+  // A platform-provided node's port as (native name, graph name).  The native name is what the
+  // stock executable calls the topic; the graph name is the topic the port is bound to.
+  // Ros_Topic_Name alone is assumed to be the native name too (the reading every model used
+  // before Native_Name was allowed on ports), and Native_Name alone is left unremapped.  None()
+  // for a port with neither.
+  @pure def portTopicNames(port: AadlPort): Option[(String, String)] = {
+    (getNativeTopicName(port), topicNameProperty(port)) match {
+      case (Some(nativeName), Some(graph)) => return Some((nativeName, graph))
+      case (Some(nativeName), _) => return Some((nativeName, nativeName))
+      case (_, Some(graph)) => return Some((graph, graph))
+      case _ => return None()
+    }
+  }
+
+  // Prefix that limits a remap rule to topics.  rcl gives an unprefixed rule both the topic and
+  // the service flag, so `can_tx:=...` would also move a service named can_tx, which the model
+  // knows nothing about.  It goes on the match side only.
+  val TOPIC_REMAP_PREFIX: String = "rostopic://"
+
+  // rmw's limit on the length of a fully-qualified topic name (RMW_TOPIC_MAX_NAME_LENGTH)
+  val MAX_TOPIC_NAME_LENGTH: Z = 247
+
+  // The (from, to) remap rules a platform-provided node's launch entry carries: one per native
+  // topic whose graph name resolves to a different topic under the node's namespace.  Ports whose
+  // native names resolve to the same topic share one rule, spelled as the first such port in model
+  // order spells it (validatePortNativeNames rejects ports that disagree on the target).  A port
+  // with only Ros_Topic_Name never yields a rule, since its two names are equal.  The rules are
+  // returned unprefixed; the launch emitters add TOPIC_REMAP_PREFIX to the match side.
+  def platformProvidedRemaps(thread: AadlThread): ISZ[(String, String)] = {
+    val ns = getRosNamespace(thread)
+    var rules: ISZ[(String, String)] = ISZ()
+    var covered: Set[String] = Set.empty // resolved native names that already have a rule
+    for (port <- thread.getPorts()) {
+      portTopicNames(port) match {
+        case Some((nativeName, graph)) =>
+          val nativeTopic = absolutizeTopicName(nativeName, ns)
+          if (nativeTopic != absolutizeTopicName(graph, ns) && !covered.contains(nativeTopic)) {
+            rules = rules :+ ((nativeName, graph))
+            covered = covered + nativeTopic
+          }
+        case _ =>
+      }
+    }
+    return rules
+  }
+
+  // Why the given topic name cannot appear in a generated remap rule, or None() when it can.
+  //
+  // The lexical rules are those rcl (rcl_validate_topic_name, before expansion) and rmw
+  // (rmw_validate_full_topic_name, after it) apply to a topic name.  Two classes that ROS does
+  // accept are refused: private names (~) and substitutions ({node}), which expand against the
+  // node name, which the comparisons here do not model.  A token beginning with "__" is refused
+  // too: as the match side of a rule, __node, __name and __ns are rcl's node-rename and
+  // namespace commands rather than topic names.  Keeping to these rules is also what makes it
+  // safe to emit the name unescaped into an XML attribute, a Python string literal, and the
+  // from:=to form.
+  def remapTopicNameProblem(name: String, namespace: String): Option[String] = {
+    val nameOps = ops.StringOps(name)
+    if (name == "") {
+      return Some("it is empty")
+    }
+    if (nameOps.contains("~")) {
+      return Some("private names (~) are not supported in a remap rule")
+    }
+    if (nameOps.contains("{") || nameOps.contains("}")) {
+      return Some("substitutions ({...}) are not supported in a remap rule")
+    }
+    val cs = conversions.String.toCis(name)
+    var i: Z = 0
+    var tokenStart: Z = 0
+    while (i <= cs.size) {
+      if (i == cs.size || cs(i) == '/') {
+        if (i == tokenStart) {
+          if (i == cs.size) {
+            return Some("it ends with '/'")
+          } else if (i != 0) {
+            return Some("it contains '//'")
+          }
+          // else the leading '/' of an absolute name
+        } else {
+          val token = nameOps.substring(tokenStart, i)
+          if ('0' <= cs(tokenStart) && cs(tokenStart) <= '9') {
+            return Some(s"its token '$token' begins with a digit")
+          }
+          if (ops.StringOps(token).startsWith("__")) {
+            return Some(s"its token '$token' begins with '__', which rcl reserves for its own remap commands (__node, __name, __ns)")
+          }
+        }
+        tokenStart = i + 1
+      } else {
+        val c = cs(i)
+        if (!(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_')) {
+          return Some(s"it contains '$c'; a topic name has only letters, digits, '_' and '/'")
+        }
+      }
+      i = i + 1
+    }
+    val resolved = absolutizeTopicName(name, namespace)
+    if (resolved.size > MAX_TOPIC_NAME_LENGTH) {
+      return Some(s"it resolves to '$resolved', ${resolved.size} characters, more than the ${MAX_TOPIC_NAME_LENGTH} ROS allows")
+    }
+    return None()
+  }
+
+  // Checks Native_Name on ports, which names the topic a platform-provided node's own executable
+  // uses, and the remap rules it gives rise to.  Every error is reported before returning.
+  def validatePortNativeNames(threads: ISZ[AadlThread], reporter: Reporter): Unit = {
+    for (thread <- threads) {
+      val platformProvided = isPlatformProvidedComponent(thread)
+      val ns = getRosNamespace(thread)
+      for (port <- thread.getPorts()) {
+        PropertyUtil.getDiscreetPropertyValue(port.feature.properties, HamrProperties.HAMR__NATIVE_NAME) match {
+          case Some(ir.ValueProp(nativeName)) =>
+            if (!platformProvided) {
+              reporter.error(port.posOpt, toolName,
+                st"""${HamrProperties.HAMR__NATIVE_NAME} on port ${thread.identifier}.${port.identifier} names a stock executable's
+                    |topic, but ${thread.identifier} is generated.  Use ${Hamr_Ros_Properties.HAMR_ROS__Ros_Topic_Name} to name a generated node's topic.""".render)
+            } else if (isRosoutPort(port)) {
+              reporter.error(port.posOpt, toolName,
+                s"${HamrProperties.HAMR__NATIVE_NAME} on the reserved port ${thread.identifier}.${ROSOUT_PORT_ID}: the platform pins its topic to ${ROSOUT_TOPIC}")
+            } else {
+              remapTopicNameProblem(nativeName, ns) match {
+                case Some(why) =>
+                  reporter.error(port.posOpt, toolName,
+                    s"The ${HamrProperties.HAMR__NATIVE_NAME} '$nativeName' of port ${thread.identifier}.${port.identifier} cannot be used: $why")
+                case _ =>
+              }
+              // the target side goes into the launch file too, when a rule is emitted for it
+              topicNameProperty(port) match {
+                case Some(graph) if absolutizeTopicName(nativeName, ns) != absolutizeTopicName(graph, ns) =>
+                  remapTopicNameProblem(graph, ns) match {
+                    case Some(why) =>
+                      reporter.error(port.posOpt, toolName,
+                        s"The ${Hamr_Ros_Properties.HAMR_ROS__Ros_Topic_Name} '$graph' of port ${thread.identifier}.${port.identifier} cannot be the target of a remap rule: $why")
+                    case _ =>
+                  }
+                case _ =>
+              }
+            }
+          case Some(x) =>
+            reporter.error(port.posOpt, toolName,
+              s"Expecting a string value for ${HamrProperties.HAMR__NATIVE_NAME} on port ${thread.identifier}.${port.identifier} but found: $x")
+          case _ =>
+        }
+      }
+      if (platformProvided) {
+        validateNativeTopicAliases(thread, ns, reporter)
+      }
+    }
+  }
+
+  // One native topic cannot be remapped to two topics.  Ports of a platform-provided node are
+  // grouped by the topic their native names resolve to (portTopicNames, so a port with only
+  // Ros_Topic_Name takes part under that name), and within a group the graph names must resolve
+  // to the same topic.
+  def validateNativeTopicAliases(thread: AadlThread, ns: String, reporter: Reporter): Unit = {
+    var first: Map[String, (AadlPort, String)] = Map.empty // resolved native topic -> (port, resolved graph)
+    for (port <- thread.getPorts() if !isRosoutPort(port)) {
+      portTopicNames(port) match {
+        case Some((nativeName, graph)) =>
+          val nativeTopic = absolutizeTopicName(nativeName, ns)
+          val graphTopic = absolutizeTopicName(graph, ns)
+          first.get(nativeTopic) match {
+            case Some((other, otherGraphTopic)) =>
+              if (otherGraphTopic != graphTopic) {
+                // a port with only Ros_Topic_Name is in the conflict under the legacy reading, which
+                // the modeler may not have meant; say so
+                val legacy: ISZ[AadlPort] = for (p <- ISZ(other, port) if getNativeTopicName(p).isEmpty) yield p
+                val hint: ISZ[ST] =
+                  if (legacy.isEmpty) ISZ()
+                  else ISZ(
+                    st"${(for (p <- legacy) yield st"${thread.identifier}.${p.identifier}", " and ")} ${if (legacy.size == 1) "has" else "have"} only ${Hamr_Ros_Properties.HAMR_ROS__Ros_Topic_Name}, which is read as the",
+                    st"executable's own topic name; add ${HamrProperties.HAMR__NATIVE_NAME} if the executable calls it something else.")
+                val lines: ISZ[ST] = ISZ[ST](
+                  st"Ports ${thread.identifier}.${other.identifier} and ${thread.identifier}.${port.identifier} of the platform-provided component both name the",
+                  st"executable's topic '$nativeTopic' but bind it to different topics ('$otherGraphTopic' and '$graphTopic');",
+                  st"one topic of the executable cannot be remapped to two.") ++ hint
+                reporter.error(port.posOpt, toolName, st"${(lines, "\n")}".render)
+              }
+            case _ =>
+              first = first + (nativeTopic ~> ((port, graphTopic)))
+          }
+        case _ =>
+      }
     }
   }
 

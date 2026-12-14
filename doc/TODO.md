@@ -15,6 +15,10 @@ once it is done; the changelog records it. Add each new entry to the contents be
   (design accepted 2026-12-01; milestones 1-7 done 2026-12-07; follow-ups below)
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
   (proposed 2026-11-10; verus-lang/verus#3583 fixed upstream, waits on the Verus bump below)
+- [ROS 2 lax C++ nodes: unsynchronized data-port storage](#ros-2-lax-c-nodes-unsynchronized-data-port-storage)
+  (found 2026-12-14; a crash in 2 of 13 launches)
+- [ROS 2 platform-provided topic remaps: follow-ups](#ros-2-platform-provided-topic-remaps-follow-ups)
+  (2026-12-14; the remaps themselves are done, C13)
 - [Microkit dependency updates held back by upstream](#microkit-dependency-updates-held-back-by-upstream)
   (2026-12-07; R2U2 added and every blocker rechecked 2026-12-10, none has moved)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
@@ -116,6 +120,59 @@ Until the backport is released, the generated Makefile of a workspace with lax P
 `Generator.laxPythonRmw`). Once it is released: run the checks on Fast DDS again, and drop the
 Makefile default, the readme's Middleware section, the note in the design doc and the notes in the
 HAMR website's ROS 2 chapters (component development and build and run).
+
+## ROS 2 lax C++ nodes: unsynchronized data-port storage
+
+**What.** A lax C++ node's subscription handlers and its period timer share one Reentrant
+callback group under a `MultiThreadedExecutor` (`Generator.scala`, the node constructor and
+runner). A handler stores the latest message by assigning the node's `std::shared_ptr` holder
+(`pose_msg_holder = msg`, emitted around `Generator.scala:2367`), while `timeTriggered` copies the
+same holder through `get_<port>()` (around line 2580), with no synchronization. Concurrent
+unsynchronized access to one `shared_ptr` object, with at least one write, is undefined
+behavior.
+
+**Why.** It crashes. In a live run of the `platform-provided-remap` test model (Jazzy,
+2026-12-14), the generated `proc_pilot_exe` died with SIGSEGV (exit -11) in 2 of 13 launches,
+within its first ~5 s, while sampling turtlesim's `pose` (about 60 Hz) and `color_sensor` every
+100 ms. The pattern is not new: the existing expected trees have it, e.g.
+`expected/ros2/isolette/lax/.../temperature_sensor_cpi_thermostat_base_src.cpp`.
+The existing tests' publishers are slower, which is plausibly why it was not seen before. Strict
+C++ nodes and Python nodes were not examined.
+
+**Design.** One of the following, for the data-port holders and every getter and handler that
+touches them:
+- a `std::mutex` per node, or per port, held for the assignment and the copy;
+- `std::atomic<std::shared_ptr<T>>` (C++20), or `std::atomic_load`/`std::atomic_store` on the
+  holder (C++11, deprecated in C++20);
+- a MutuallyExclusive callback group for the data-port handlers and the timer, which also
+  serializes the handlers.
+
+Check the event and event-data port paths too, which store into the same kind of holder or a
+queue. Confirm the diagnosis before and after: a ThreadSanitizer build, or a repeat run (the
+live-check script launches 8 times) with the fix showing no crash. Every lax C++ expected tree
+changes, so the regenerated trees need review.
+
+## ROS 2 platform-provided topic remaps: follow-ups
+
+The remaps are done (2026-12-14): `HAMR::Native_Name` on a
+platform-provided node's port names the executable's own topic, and a differing `Ros_Topic_Name`
+yields a topic-only remap rule on the node's launch entry. Left for later:
+
+- **Lint the preserved blocks.** A hand-written `<remap>` or `remappings=` in a node's preserved
+  launch block, for a native name the model remaps, is shadowed by the generated rule, silently
+  (it is documented in a generated comment). Codegen does not read preserved text when it
+  generates; the merge happens later, in the resource writer. A general lint of preserved blocks
+  (launch files and `node_options`) could report such shadowing. The `nodeOptionsMarker` comment in
+  `Generator.scala` already describes such a report, but it does not exist.
+- **Multi-node executables.** An unqualified rule applies to every node in the executable's
+  process. A component container, or an executable creating several nodes, would need
+  node-qualified rules (`<node>:rostopic://from:=to`).
+- **Private and substitution names.** `~` and `{node}` are valid ROS but refused in a remap rule
+  (`RosUtil.remapTopicNameProblem`), because the comparisons do not model the node name. Add them
+  if a stock node needs one.
+- **The turtle models.** `turtle-control-naming` and `-logging` declare turtlesim's own names with
+  `Ros_Topic_Name` on the definition. `Native_Name` is now the recommended form for that. Moving
+  them changes their AIR goldens (source offsets).
 
 ## Microkit dependency updates held back by upstream
 

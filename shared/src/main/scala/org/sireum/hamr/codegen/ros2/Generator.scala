@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.ros2
 
 import org.sireum._
 import org.sireum.hamr.codegen.common.containers.{BlockMarker, Marker}
-import org.sireum.hamr.codegen.common.properties.Hamr_Ros_Properties
+import org.sireum.hamr.codegen.common.properties.{HamrProperties, Hamr_Ros_Properties}
 import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlDataPort, AadlEventDataPort, AadlEventPort, AadlPort, AadlProcess, AadlSystem, AadlThread, Dispatch_Protocol}
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types.{AadlType, ArrayType, BaseType, EnumType, RecordType}
@@ -474,7 +474,7 @@ object Generator {
               case _ => None()
             }
             reporter.error(posOpt, RosUtil.toolName,
-              st"""Connected ports declare different ${Hamr_Ros_Properties.HAMR_ROS__Ros_Topic_Name} values,
+              st"""Connected ports declare different topic names (${Hamr_Ros_Properties.HAMR_ROS__Ros_Topic_Name}, or ${HamrProperties.HAMR__NATIVE_NAME} on a platform-provided port),
                   |so the model both asserts they communicate and configures them not to:
                   |  ${(outPath, ".")} publishes to '${outName}'
                   |  ${(inPath, ".")} subscribes to '${inName}'""".render)
@@ -969,10 +969,16 @@ object Generator {
 
   // The launch entry for a platform-provided component.  Nothing else is generated for it, so
   // every field is derived from the model: package/executable from the classifier (or
-  // Native_Name), node name from the subcomponent usage name, namespace from Ros_Namespace.
+  // Native_Name), node name from the subcomponent usage name, namespace from Ros_Namespace, and
+  // a topic-only remap rule for each port whose Native_Name and Ros_Topic_Name resolve to
+  // different topics (RosUtil.platformProvidedRemaps).
   //
-  // The body carries a preserved block for parameters, remappings and launch arguments.  Simple
-  // constant parameters could have been model properties, but launch-time dynamics
+  // The generated rules come before the preserved block: rcl applies the first rule that
+  // matches, so for a modeled native name the model wins over a hand-written <remap>, which is
+  // what the topic bindings and consistency checks assume.
+  //
+  // The body carries a preserved block for parameters, further remappings and launch arguments.
+  // Simple constant parameters could have been model properties, but launch-time dynamics
   // (DeclareLaunchArgument and substitutions) are launch-language features that should not be
   // shadowed in the model -- the node_options philosophy applied to the launch layer.
   def genXmlFormatPlatformProvidedNodeDecl(thread: AadlThread, reporter: Reporter): ST = {
@@ -980,12 +986,17 @@ object Generator {
     RosUtil.getNativeExecutable(thread, reporter) match {
       case Some((nativePackage, nativeExecutable)) =>
         val marker = launchNodeConfigMarker(thread)
+        val rules = RosUtil.platformProvidedRemaps(thread)
+        val remapLines: ISZ[ST] =
+          if (rules.isEmpty) ISZ()
+          else ISZ[ST](st"<!-- from the model (Native_Name -> Ros_Topic_Name); these take precedence over a remap of the same name below -->") ++
+            (for (r <- rules) yield st"""<remap from="${RosUtil.TOPIC_REMAP_PREFIX}${r._1}" to="${r._2}"/>""")
+        val body: ISZ[ST] = remapLines ++ ISZ[ST](st"${marker.beginMarker}", st"${marker.endMarker}")
         return (
           st"""
               |<!-- realized by `ros2 run ${nativePackage} ${nativeExecutable}` - no code is generated for it -->
               |<node pkg="${nativePackage}" exec="${nativeExecutable}" name="${nodeName}"${genXmlLaunchNamespaceAttr(thread)}>
-              |    ${marker.beginMarker}
-              |    ${marker.endMarker}
+              |    ${(body, "\n")}
               |</node>
             """)
       case _ => return st""
@@ -1267,6 +1278,10 @@ object Generator {
   // and remappings= go; a trailing comma before the closing paren keeps it editable without
   // touching generated lines.  The outer one sits after the call, where the variable can be
   // rebound to something else entirely.
+  //
+  // Codegen therefore never emits parameters= or remappings= itself: a second one in the block
+  // would be a repeated keyword argument, a SyntaxError.  The remap rules generated for a
+  // platform-provided node use ros_arguments= instead (genPyFormatPlatformProvidedNodeDecl).
   def genPyLaunchNodeEntry(declName: String, args: ISZ[ST], thread: AadlThread, leadComment: ST): ST = {
     val configMarker = pyLaunchNodeConfigMarker(thread)
     val overrideMarker = pyLaunchOverrideMarker(thread)
@@ -1302,14 +1317,26 @@ object Generator {
     return genPyLaunchNodeEntry(declName, args, thread, st"")
   }
 
+  // The Python counterpart of genXmlFormatPlatformProvidedNodeDecl.  Its remap rules go in
+  // ros_arguments= rather than remappings=, which stays free for the user's own rules in the
+  // preserved block (see genPyLaunchNodeEntry).  launch_ros puts ros_arguments on the command
+  // line before the rules it builds from name, namespace and remappings, so here too the model's
+  // rules come first and win.
   def genPyFormatPlatformProvidedNodeDecl(thread: AadlThread, reporter: Reporter): ST = {
     RosUtil.getNativeExecutable(thread, reporter) match {
       case Some((nativePackage, nativeExecutable)) =>
         val declName = genPyFormatLaunchNodeDeclName(genNodeName(thread))
+        val rules = RosUtil.platformProvidedRemaps(thread)
+        val remapArgs: ISZ[ST] =
+          if (rules.isEmpty) ISZ()
+          else ISZ(
+            st"""# from the model (Native_Name -> Ros_Topic_Name); these take precedence over remappings= below.
+                |# Add your own rules with remappings= below, not a second ros_arguments=
+                |ros_arguments=[${(for (r <- rules) yield st""""-r", "${RosUtil.TOPIC_REMAP_PREFIX}${r._1}:=${r._2}"""", ", ")}]""")
         val args: ISZ[ST] = ISZ(
           st"""package="${nativePackage}"""",
           st"""executable="${nativeExecutable}"""",
-          st"""name="${thread.identifier}"""") ++ genPyLaunchNamespaceArg(thread)
+          st"""name="${thread.identifier}"""") ++ genPyLaunchNamespaceArg(thread) ++ remapArgs
         return genPyLaunchNodeEntry(declName, args, thread,
           st"""# realized by `ros2 run ${nativePackage} ${nativeExecutable}` - no code is generated for it
               |""")
