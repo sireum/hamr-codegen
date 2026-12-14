@@ -258,9 +258,15 @@ object RustLexer {
       }
     }
 
+    // byte-order mark
+    if (n >= 1 && cis(0) == '\uFEFF') {
+      i = 1
+      addTrivia(TriviaKind.Bom, 0)
+    }
     // shebang (not an inner attribute `#![`)
-    if (n >= 2 && cis(0) == '#' && cis(1) == '!') {
-      var k: Z = 2
+    if (n >= i + 2 && cis(i) == '#' && cis(i + 1) == '!') {
+      val shebangStart = i
+      var k: Z = i + 2
       while (k < n && (cis(k) == ' ' || cis(k) == '\t')) {
         k = k + 1
       }
@@ -268,7 +274,7 @@ object RustLexer {
         while (i < n && cis(i) != '\n') {
           i = i + 1
         }
-        addTrivia(TriviaKind.Shebang, 0)
+        addTrivia(TriviaKind.Shebang, shebangStart)
       }
     }
 

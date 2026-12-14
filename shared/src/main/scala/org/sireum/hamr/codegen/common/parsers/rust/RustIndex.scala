@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.rust
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{SourceText, Span}
+import org.sireum.hamr.codegen.common.parsers.{Region, SourceText, Span}
 
 /* Phase 0 spike model of the Rust/Verus source index (RobustParsers-requirements.md §5.5).
  * It covers items, signatures, fields, clauses, GUMBO ids, markers, and GUMBOX doc ids; bodies
@@ -97,7 +97,10 @@ import org.sireum.hamr.codegen.common.parsers.{SourceText, Span}
                          val selfType: String,
                          val traitOpt: Option[String],
                          val children: ISZ[RustItem],
-                         val inVerus: B) {
+                         val inVerus: B,
+                         /** its extent or nesting depends on damage, such as an unclosed delimiter
+                           * (§4, recovery envelope); never present it as exact */
+                         val uncertain: B) {
 
   @strictpure def pathString: String = st"${(path, "::")}".render
 }
@@ -131,26 +134,45 @@ import org.sireum.hamr.codegen.common.parsers.{SourceText, Span}
                           val docIds: ISZ[GumboDocId],
                           val lexErrors: Z,
                           val parseErrors: Z,
-                          val opaqueMacroCalls: Z) {
+                          val opaqueMacroCalls: Z,
+                          /** opaque, recovered, and uncertain regions (§4, §10 criterion 2) */
+                          val regions: ISZ[Region]) {
 
   @memoize def allItems: ISZ[RustItem] = {
-    var r = ISZ[RustItem]()
+    val r = Buffer.create[RustItem]()
     def rec(is: ISZ[RustItem]): Unit = {
       for (i <- is) {
-        r = r :+ i
+        r.append(i)
         rec(i.children)
       }
     }
     rec(items)
-    return r
+    return r.toIS
   }
 
   @memoize def functions: ISZ[RustItem] = {
     return for (i <- allItems if i.kind == RustItemKind.Fn) yield i
   }
 
+  /** functions by path, built once (§4: repeated lookups do not rescan) */
+  @memoize def functionsByPath: HashSMap[String, ISZ[RustItem]] = {
+    var m = HashSMap.empty[String, ISZ[RustItem]]
+    for (f <- functions) {
+      val k = f.pathString
+      m.get(k) match {
+        case Some(fs) => m = m + k ~> (fs :+ f)
+        case _ => m = m + k ~> ISZ(f)
+      }
+    }
+    return m
+  }
+
+  /** every function at path `p` (several when duplicated or conditional), in source order */
   @pure def fnsByPath(p: String): ISZ[RustItem] = {
-    return for (f <- functions if f.pathString == p) yield f
+    functionsByPath.get(p) match {
+      case Some(fs) => return fs
+      case _ => return ISZ()
+    }
   }
 
   /** every clause entry of function `fnPath` carrying GUMBO id `id`, in source order */

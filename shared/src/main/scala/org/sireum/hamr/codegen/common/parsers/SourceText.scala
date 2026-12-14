@@ -113,6 +113,29 @@ object SourceText {
   "Shebang"
   /** a character no token can start with, kept so the token stream stays lossless */
   "Unknown"
+  /** a byte-order mark at the start of the input */
+  "Bom"
 }
 
 @datatype class Trivia(val kind: TriviaKind.Type, val span: Span)
+
+/** Region classes for coverage reporting and the recovery envelope (§4, §10 criterion 2). */
+@enum object RegionKind {
+  /** kept as a token tree on purpose (bodies at the structural tier, macro invocations) */
+  "Opaque"
+  /** skipped by error recovery */
+  "Recovered"
+  /** parsed, but its extent or nesting depends on damage (e.g. an unclosed delimiter) */
+  "Uncertain"
+}
+
+@datatype class Region(val kind: RegionKind.Type, val span: Span, val reason: String)
+
+object ParserLimits {
+  /** maximum item nesting depth (§4); deeper input is reported and kept as one opaque region */
+  val maxNesting: Z = 128
+
+  /** how far down the delimiter or marker stack a mismatched closer is matched; bounds the
+    * delimiter and marker passes to O(n · maxSearch) (§4, linear time) */
+  val maxSearch: Z = 256
+}

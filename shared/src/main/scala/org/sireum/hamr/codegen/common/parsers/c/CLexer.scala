@@ -39,6 +39,8 @@ import org.sireum.message.Reporter
   /** a backslash-newline between tokens */
   "Splice"
   "Unknown"
+  /** a byte-order mark at the start of the input */
+  "Bom"
 }
 
 @datatype class CTrivia(val kind: CTriviaKind.Type, val span: Span)
@@ -209,6 +211,10 @@ object CLexer {
       }
     }
 
+    if (n >= 1 && cis(0) == '\uFEFF') {
+      i = 1
+      addTrivia(CTriviaKind.Bom, 0)
+    }
     while (i < n) {
       val start = i
       val c = cis(i)
@@ -234,6 +240,18 @@ object CLexer {
             i = i + s
           } else if (cis(i) == '\n') {
             done = T
+          } else if (cis(i) == '"' || cis(i) == '\'') {
+            // a string or character literal in a directive (`#define X "*/*"`): comment
+            // delimiters inside it are literal text
+            val q = cis(i)
+            i = i + 1
+            while (i < n && cis(i) != q && cis(i) != '\n') {
+              val s3 = spliceLen(i)
+              i = if (s3 > 0) i + s3 else if (cis(i) == '\\' && i + 1 < n) i + 2 else i + 1
+            }
+            if (i < n && cis(i) == q) {
+              i = i + 1
+            }
           } else if (cis(i) == '/' && lc(i + 1) == '*') {
             i = i + 2
             while (i < n && !(cis(i) == '*' && lc(i + 1) == '/')) {
@@ -387,6 +405,38 @@ object CTopLevel {
       while (i < ts.size && (ts(i).isPunct("}") || ts(i).isPunct(";"))) {
         i = i + 1
       }
+      // a bare macro invocation used as a statement, without `;` (§6.2, macros used as syntax):
+      // `NAME(…)` whose next token starts on a later line and cannot continue a declaration
+      var macroSkipped = T
+      while (macroSkipped) {
+        macroSkipped = F
+        if (i + 1 < ts.size && ts(i).kind == CTokenKind.Ident && ts(i + 1).isPunct("(")) {
+          var d: Z = 0
+          var k = i + 1
+          var closed = F
+          while (!closed && k < ts.size && ts(k).kind != CTokenKind.Eof) {
+            if (ts(k).isPunct("(")) {
+              d = d + 1
+            } else if (ts(k).isPunct(")")) {
+              d = d - 1
+              if (d == 0) {
+                closed = T
+              }
+            }
+            if (!closed) {
+              k = k + 1
+            }
+          }
+          if (closed && k + 1 < ts.size) {
+            val nt = ts(k + 1)
+            val newLine = toks.source.lineOf(nt.span.offset) > toks.source.lineOf(ts(k).span.offset)
+            if (newLine && (nt.kind == CTokenKind.Ident || nt.kind == CTokenKind.Eof)) {
+              i = k + 1
+              macroSkipped = T
+            }
+          }
+        }
+      }
       val start = i
       var depth: Z = 0
       var firstParen: Z = -1
@@ -459,9 +509,12 @@ object CTopLevel {
           } else {
             lastIdent
           }
-          val nt = ts(nameIdx)
-          decls.append(CDecl(isFunction = F, isDefinition = T, name = nt.text, nameSpan = nt.span,
-            span = Span(ts(start).span.offset, ts(i - 1).span.end - ts(start).span.offset)))
+          // guard: `= x;` or `[0] y;` at a declaration's start has no name before `=`/`[`
+          if (nameIdx >= start && nameIdx < ts.size && ts(nameIdx).kind == CTokenKind.Ident) {
+            val nt = ts(nameIdx)
+            decls.append(CDecl(isFunction = F, isDefinition = T, name = nt.text, nameSpan = nt.span,
+              span = Span(ts(start).span.offset, ts(i - 1).span.end - ts(start).span.offset)))
+          }
         }
       }
       if (i <= start) {
