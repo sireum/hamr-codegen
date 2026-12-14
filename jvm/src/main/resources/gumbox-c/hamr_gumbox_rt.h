@@ -408,4 +408,33 @@ static inline float hamr_u32_to_f32(uint32_t x) { return (float) x; }
 static inline double hamr_u64_to_f64(uint64_t x) { return (double) x; }
 static inline double hamr_f32_to_f64(float x) { return (double) x; }
 
+/* ---------------------------------------------------------------------------------------------
+ * UTF-8 validity, for the portable String (whose value must be valid UTF-8): well-formed
+ * sequences only -- no overlong forms, no surrogates (U+D800..U+DFFF), nothing above U+10FFFF.
+ * ------------------------------------------------------------------------------------------- */
+
+static inline bool hamr_utf8_valid(const uint8_t *s, uint32_t len) {
+  uint32_t i = 0;
+  while (i < len) {
+    uint8_t c = s[i];
+    uint32_t n;
+    uint32_t cp;
+    if (c < 0x80u) { i++; continue; }
+    else if (c >= 0xC2u && c <= 0xDFu) { n = 1; cp = c & 0x1Fu; }
+    else if (c >= 0xE0u && c <= 0xEFu) { n = 2; cp = c & 0x0Fu; }
+    else if (c >= 0xF0u && c <= 0xF4u) { n = 3; cp = c & 0x07u; }
+    else return false;
+    if (len - i <= n) return false;
+    for (uint32_t k = 1; k <= n; k++) {
+      uint8_t d = s[i + k];
+      if ((d & 0xC0u) != 0x80u) return false;
+      cp = (cp << 6) | (d & 0x3Fu);
+    }
+    if ((n == 2 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) || (n == 3 && (cp < 0x10000u || cp > 0x10FFFFu)))
+      return false;
+    i += n + 1;
+  }
+  return true;
+}
+
 #endif /* HAMR_GUMBOX_RT_H */

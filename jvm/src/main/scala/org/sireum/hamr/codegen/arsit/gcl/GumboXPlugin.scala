@@ -13,7 +13,7 @@ import org.sireum.hamr.codegen.arsit.{EntryPoints, Port, ProjectDirectories}
 import org.sireum.hamr.codegen.common.CommonUtil.{IdPath, Store, StoreValue}
 import org.sireum.hamr.codegen.common.containers.Resource
 import org.sireum.hamr.codegen.common.symbols._
-import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArraySizeKind, ArrayType}
+import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArraySizeKind, ArrayType, RecordType}
 import org.sireum.hamr.codegen.common.util.NameUtil.NameProvider
 import org.sireum.hamr.codegen.common.util.ResourceUtil
 import org.sireum.hamr.ir.GclSubclause
@@ -167,6 +167,25 @@ object GumboXPluginStore {
       }
     }
 
+    // Invariants are recursive (CppPythonTestingAndMonitoring-design.md, section 1; milestone 1,
+    // step 2c0): a record with a field, or an array with elements, of a type that has an invariant
+    // has one too, at any depth.  Iterated to a fixpoint over the model's types.
+    var changed: B = T
+    while (changed) {
+      changed = F
+      for (e <- aadlTypes.typeMap.entries if !gumboStore.datatypesWithInvariants.contains(e._2.nameProvider.classifier)) {
+        val inner: ISZ[AadlType] = e._2 match {
+          case r: RecordType => r.fields.values
+          case a: ArrayType => ISZ(a.baseType)
+          case _ => ISZ()
+        }
+        if (ops.ISZOps(inner).exists((f: AadlType) => gumboStore.datatypesWithInvariants.contains(f.nameProvider.classifier))) {
+          gumboStore = gumboStore(datatypesWithInvariants = gumboStore.datatypesWithInvariants + e._2.nameProvider.classifier)
+          changed = T
+        }
+      }
+    }
+
     for (thread <- symbolTable.getThreads() if symbolTable.annexClauseInfos.contains(thread.path);
          annex <- symbolTable.annexClauseInfos.get(thread.path).get) {
       if (annex.isInstanceOf[GclAnnexClauseInfo]) {
@@ -205,7 +224,9 @@ object GumboXPluginStore {
       else None()
     }
 
-    assert(!c.isEmpty || aadlType.isInstanceOf[ArrayType] && aadlType.asInstanceOf[ArrayType].kind == ArraySizeKind.Fixed)
+    // a type gets here with its own GUMBO annex, as a fixed array, or as a record or array holding a
+    // type with an invariant (handleArsitInitializePlugin's fixpoint)
+    assert(!c.isEmpty || aadlType.isInstanceOf[ArrayType] || aadlType.isInstanceOf[RecordType])
 
     val ret = gumboXGen.processDatatype(aadlType, c, basePackageName, symbolTable, aadlTypes, projectDirectories, GumboXPluginStore.getGumboStore(store), store, ReporterUtil.reporter)
 

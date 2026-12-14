@@ -1131,6 +1131,53 @@ object GumboXGen {
       case _ =>
     }
 
+    // Recursive invariants (milestone 1, step 2c0): after the size check and the type's own clauses,
+    // each field of a type with an invariant, in declaration order, and each element of an array
+    // whose element type has one, in index order.  Every part is evaluated (`&` is eager, and `map`
+    // evaluates every element), so the first exception, in this order, is the result.
+    aadlType match {
+      case r: RecordType =>
+        for (f <- r.fields.entries if gumboStore.datatypesWithInvariants.contains(f._2.nameProvider.classifier)) {
+          val methodName = s"__field_${f._1}_Invariant"
+          methodNames = methodNames :+ methodName
+          val (fieldInv, _) = createInvariantMethodName(f._2)
+          datatypeSingletonBlocks = datatypeSingletonBlocks :+
+            st"""/** invariant of field ${f._1}, a ${f._2.nameProvider.qualifiedReferencedTypeName}
+                |  */
+                |@strictpure def $methodName(value: ${aadlType.nameProvider.qualifiedReferencedTypeName}): B =
+                |  ${(fieldInv, ".")}(value.${f._1})
+                |"""
+        }
+      case a: ArrayType if gumboStore.datatypesWithInvariants.contains(a.baseType.nameProvider.classifier) =>
+        val methodName = "__elementsInvariant"
+        methodNames = methodNames :+ methodName
+        val (elemInv, _) = createInvariantMethodName(a.baseType)
+        // a loop, not map/filter: the C transpiler does not support function values
+        datatypeSingletonBlocks = datatypeSingletonBlocks :+
+          st"""/** invariant of every element, a ${a.baseType.nameProvider.qualifiedReferencedTypeName}, in index order:
+              |  * every element is checked, so the first exception is the result
+              |  */
+              |@pure def $methodName(value: ${aadlType.nameProvider.qualifiedReferencedTypeName}): B = {
+              |  var ok: B = T
+              |  for (e <- value.value) {
+              |    ok = ${(elemInv, ".")}(e) & ok
+              |  }
+              |  return ok
+              |}
+              |"""
+      case _ =>
+    }
+
+    // an own invariant's method name (derived from its id) must not be a generated helper's
+    var seenMethodNames: Set[String] = Set.empty
+    for (m <- methodNames) {
+      if (seenMethodNames.contains(m)) {
+        reporter.error(aadlType.container.flatMap((c: org.sireum.hamr.ir.Component) => c.identifier.pos), "GUMBOX",
+          s"${aadlType.name}: the invariant method $m is generated twice -- an invariant's id collides with a generated helper (__fixedArraySizeInvariant, __field_<field>_Invariant, __elementsInvariant); rename the invariant")
+      }
+      seenMethodNames = seenMethodNames + m
+    }
+
     val (d_inv_method_name, d_inv_guard_method_name) = createInvariantMethodName(aadlType)
 
     val simple = ops.ISZOps(d_inv_method_name).last
