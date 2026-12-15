@@ -5,17 +5,17 @@
 ## Problem
 
 A common ROS 2 node reacts to messages as they arrive and also runs on a timer, with state shared
-between the two. AADL has a dispatch protocol for this, **Hybrid**. HAMR supports only Periodic and
-Sporadic (`AadlSymbols.scala`, `Dispatch_Protocol`), so a modeler has to distort such a node:
+between the two. AADL has a dispatch protocol for this, **Hybrid**. Before step 1, HAMR supported only
+Periodic and Sporadic (`AadlSymbols.scala`, `Dispatch_Protocol`), so a modeler had to distort such a node:
 
 - **As Periodic**, with the message handling folded into the period, arrivals between two dispatches
   collapse into one. A short button press can be lost.
 - **As two threads**, the shared state is split across two nodes, which can then fail or reorder
   independently.
 
-Declaring Hybrid today is worse than an error. `PropertyUtil.getDispatchProtocol` returns `None` for
-it, and `SymbolResolver` warns "Dispatch Protocol not specified for thread …, assuming Sporadic". The
-generated node has no timer.
+Declaring Hybrid was worse than an error. `PropertyUtil.getDispatchProtocol` returned `None` for
+it, and `SymbolResolver` warned "Dispatch Protocol not specified for thread …, assuming Sporadic". The
+generated node had no timer.
 
 ## Scope
 
@@ -82,8 +82,13 @@ if the model gives it any of these:
 - `Dispatch_Trigger`, even if it lists every event port;
 - a provided subprogram access, whose calls would trigger dispatches;
 - a Behavior Annex dispatch condition that names triggers or frozen ports;
-- `Urgency`, `Dispatch_Offset`, or an input time, dequeue, queue-processing or overflow protocol other than
-  the default. (`Queue_Size` above 1 is already rejected.)
+- `Urgency`, `Dispatch_Offset`, `First_Dispatch_Time`, `Dequeued_Items`, `Input_Time` (even the default), a
+  false `Dispatch_Able`, or a dequeue, queue-processing or overflow protocol other than the default.
+  (`Queue_Size` above 1 is already rejected.) On an out port these do not affect dispatch and are accepted.
+
+**Gap:** only properties that reach AIR can be checked. The SysML front end drops every property missing from
+`InstantiateUtil.handledProperties` without a message, these among them, so a SysML model that states one is
+generated as if it did not. Models from OSATE are checked.
 
 In AADL an event can be consumed by a tick in two ways, after which its handler does not run for it: the
 port is left out of `Dispatch_Trigger`, or the code requests the port's input explicitly during the tick.
@@ -145,6 +150,13 @@ State that a handler saved from an event is readable in a tick. That is the inte
   `initialize()`, as in periodic nodes. If `initialize()` takes longer than a period, the first tick is due as
   soon as the node starts spinning.
 - **After a late tick** the timer keeps its original phase, so the next tick can follow sooner than a period.
+- **Executor:** single-threaded, unlike other C++ nodes. More threads could not run more dispatches, since all
+  are in one group, and in rclcpp 28.1 a multi-threaded executor spins while a message waits behind a running
+  tick: with ticks of 10 ms every 20 ms it used 41 % of a core, against 1 %.
+  **Restriction:** nothing else in the node runs during a dispatch either, such as its parameter services or a
+  callback group the user creates. An entry point that calls a service and waits for the reply waits forever,
+  even if the client has its own group; take the reply in a callback instead. A thread the user starts is outside
+  the dispatch rules and needs its own synchronization and shutdown.
 - **Shutdown:** as in other nodes, the executor stops and its callbacks finish before the node is destroyed.
   A Hybrid lax node starts no threads of its own.
 
@@ -175,7 +187,8 @@ Existing models' expected trees should not change. Text added to the readme appe
 a Hybrid thread.
 
 **Changing an existing thread to Hybrid** adds methods that its user source, generated once, does not
-define. The build fails until they are written; the readme says which ones.
+define. The build fails until they are written. The readme and the user source are never regenerated, so the
+note that explains this is in the user header, which is, and which declares the methods.
 
 ### Acceptance
 
@@ -186,11 +199,12 @@ The new expected trees are for the maintainer to review. Tests that force each s
 - a data port written during a dispatch reads the same at its start and end;
 - the base class has no getter or holder for an event port, and an event that waits during a tick is handled
   after it;
-- while a dispatch blocks for ten periods no tick runs, and afterwards the number of ticks matches one
-  collapsed tick plus the timer's later phase points, not ten more;
+- while a dispatch blocks for ten periods no tick runs, and afterwards there is one collapsed tick and then none
+  before the timer's next phase point (the dispatch ends halfway between two, to tell them apart);
 - messages on one subscription are handled in order;
 - fan-in with default binding shares one waiting message; with inverted binding each topic keeps its own;
-- on an idle machine, one message per period over a full sweep of its phase against the timer: none lost;
+- on an idle machine, one message per period over a full sweep of its phase against the timer: none lost (the
+  test allows three attempts, since a busy machine can hold the node up);
 - a stop signal while messages arrive ends the process cleanly.
 
 ThreadSanitizer and phase sweeps add confidence. They do not replace the forced cases.

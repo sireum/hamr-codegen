@@ -15,6 +15,8 @@ object OsateProperties {
   val THREAD_PROPERTIES__DISPATCH_PROTOCOL: String = "Thread_Properties::Dispatch_Protocol"
   val THREAD_PROPERTIES__DISPATCH_TRIGGER: String = "Thread_Properties::Dispatch_Trigger"
   val THREAD_PROPERTIES__DEQUEUE_PROTOCOL: String = "Thread_Properties::Dequeue_Protocol"
+  val THREAD_PROPERTIES__DEQUEUED_ITEMS: String = "Thread_Properties::Dequeued_Items"
+  val THREAD_PROPERTIES__DISPATCH_ABLE: String = "Thread_Properties::Dispatch_Able"
   val THREAD_PROPERTIES__PRIORITY: String = "Thread_Properties::Priority"
   val THREAD_PROPERTIES__URGENCY: String = "Thread_Properties::Urgency"
 
@@ -34,6 +36,7 @@ object OsateProperties {
   val TIMING_PROPERTIES__COMPUTE_EXECUTION_TIME: String = "Timing_Properties::Compute_Execution_Time"
   val TIMING_PROPERTIES__DISPATCH_OFFSET: String = "Timing_Properties::Dispatch_Offset"
   val TIMING_PROPERTIES__CLOCK_PERIOD: String = "Timing_Properties::Clock_Period"
+  val TIMING_PROPERTIES__FIRST_DISPATCH_TIME: String = "Timing_Properties::First_Dispatch_Time"
   val TIMING_PROPERTIES__FRAME_PERIOD: String = "Timing_Properties::Frame_Period"
   val TIMING_PROPERTIES__PERIOD: String = "Timing_Properties::Period"
   val TIMING_PROPERTIES__SLOT_TIME: String = "Timing_Properties::Slot_Time"

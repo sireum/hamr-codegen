@@ -69,12 +69,15 @@ object RosLinter {
     }
   }
 
-  // Thread and port properties that change how arrivals dispatch a thread or are queued, each with the
+  // Thread and in port properties that change how arrivals dispatch a thread or are queued, each with the
   // value a Hybrid thread may state: the AADL default, or None() if any use is rejected
   val hybridUnsupportedProperties: ISZ[(String, Option[String])] = ISZ(
     (OsateProperties.THREAD_PROPERTIES__DISPATCH_TRIGGER, None()),
     (OsateProperties.THREAD_PROPERTIES__URGENCY, None()),
     (OsateProperties.THREAD_PROPERTIES__DEQUEUE_PROTOCOL, Some("OneItem")),
+    (OsateProperties.THREAD_PROPERTIES__DEQUEUED_ITEMS, None()),
+    (OsateProperties.THREAD_PROPERTIES__DISPATCH_ABLE, Some("true")),
+    (OsateProperties.TIMING_PROPERTIES__FIRST_DISPATCH_TIME, None()),
     (OsateProperties.TIMING_PROPERTIES__DISPATCH_OFFSET, None()),
     (OsateProperties.COMMUNICATION_PROPERTIES__INPUT_TIME, None()),
     (OsateProperties.COMMUNICATION_PROPERTIES__QUEUE_PROCESSING_PROTOCOL, Some("FIFO")),
@@ -82,7 +85,9 @@ object RosLinter {
 
   // Hybrid threads are generated only as lax C++ nodes, and only for the part of AADL's dispatch
   // semantics those nodes realize (doc/HybridDispatch-design.md).  Anything else is an error, since the
-  // alternative is a node that silently does something other than the model says.  A platform-provided
+  // alternative is a node that silently does something other than the model says.  Only what reaches AIR
+  // can be checked: the SysML frontend drops the properties it does not handle
+  // (InstantiateUtil.handledProperties), these included.  A platform-provided
   // thread may be Hybrid whatever the options: nothing is generated from the annotation.
   def checkHybridThreads(options: HamrCli.CodegenOption, symbolTable: SymbolTable, reporter: Reporter): Unit = {
     val hybrids: ISZ[AadlThread] =
@@ -107,7 +112,7 @@ object RosLinter {
         if (isUnsupported(thread.properties, name, allowed)) {
           reject(thread, s"together with $name")
         }
-        for (p <- thread.getPorts() if isUnsupported(p.feature.properties, name, allowed)) {
+        for (p <- thread.getPorts() if p.direction != Direction.Out && isUnsupported(p.feature.properties, name, allowed)) {
           reject(thread, s"together with $name (on port ${p.identifier})")
         }
       }
@@ -137,7 +142,8 @@ object RosLinter {
       }
     }
 
-    // a composition's schema counts dispatches per slot, which a Hybrid thread does not fix
+    // a composition's schema counts dispatches per slot, which a Hybrid thread does not fix.  It may name
+    // the thread, something in it, or something around it.
     for (e <- symbolTable.annexClauseInfos.entries; info <- e._2) {
       info match {
         case g: GclAnnexClauseInfo =>
@@ -153,7 +159,7 @@ object RosLinter {
               val root: ISZ[String] = components.getOrElse(path(0), e._1 :+ path(0))
               referenced = referenced :+ (root ++ ops.ISZOps(path).drop(1))
             }
-            for (thread <- hybrids if ops.ISZOps(referenced).exists((r: ISZ[String]) => isPrefix(thread.path, r))) {
+            for (thread <- hybrids if ops.ISZOps(referenced).exists((r: ISZ[String]) => isPrefix(thread.path, r) || isPrefix(r, thread.path))) {
               reject(thread, s"in a GUMBO composition (${comp.id})")
             }
           }
@@ -162,13 +168,15 @@ object RosLinter {
     }
   }
 
+  // Whether the property is stated with another value than the allowed one.  Case is ignored, as AADL does:
+  // OSATE exports a literal as its property set spells it (Fifo, for example)
   @pure def isUnsupported(properties: ISZ[ir.Property], name: String, allowed: Option[String]): B = {
     val values = PropertyUtil.getPropertyValues(properties, name)
     if (values.isEmpty) {
       return F
     }
     (values, allowed) match {
-      case (ISZ(ir.ValueProp(v)), Some(a)) => return v != a
+      case (ISZ(ir.ValueProp(v)), Some(a)) => return ops.StringOps(v).toLower != ops.StringOps(a).toLower
       case _ => return T
     }
   }

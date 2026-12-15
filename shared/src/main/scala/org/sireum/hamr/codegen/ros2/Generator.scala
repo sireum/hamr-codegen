@@ -2660,8 +2660,9 @@ object Generator {
     return timeTriggeredHeader
   }
 
-  // hybrid: the node's event inputs dispatch their handlers, so the stub says how to get at them here
-  def genCppTimeTriggeredMethod(nodeName: String, hybrid: B, inDataPorts: ISZ[AadlPort], examplePublishers: ISZ[ST],
+  // hasHandlers: the node (Hybrid) also has event inputs, which dispatch their handlers, so the stub says
+  // how to get at them here
+  def genCppTimeTriggeredMethod(nodeName: String, hasHandlers: B, inDataPorts: ISZ[AadlPort], examplePublishers: ISZ[ST],
                                 packageName: String, datatypeMap: Map[AadlType, Ros2Datatype],
                                 strictAADLMode: B, reporter: Reporter): ST = {
     var exampleUsage: ST = st""
@@ -2686,7 +2687,7 @@ object Generator {
     }
 
     var timeTriggered: ST =
-      if (hybrid)
+      if (hasHandlers)
         st"""void ${nodeName}::timeTriggered()
             |{
             |    // Runs every period, never at the same time as a handle_<port> method.  Events are not
@@ -3548,12 +3549,20 @@ object Generator {
         """
 
     if (subscriptionHandlers.size > 0) {
+      // This header is regenerated, unlike the readme and the user file, so a thread that becomes Hybrid
+      // in an existing workspace is explained here
+      val entryPoints: ISZ[ST] =
+        if (component.isHybrid())
+          st"""// Hybrid thread: handle_<port> runs for each message on an event or event data port, and
+              |// timeTriggered every period, one at a time.  Events have no get_<port>.  Define all of
+              |// these in ${nodeName}_src.cpp; if this thread was not always Hybrid, some may be missing.""" +: subscriptionHandlers
+        else subscriptionHandlers
       fileBody =
         st"""${fileBody}
             |    //=================================================
             |    //  C o m p u t e    E n t r y    P o i n t
             |    //=================================================
-            |    ${(subscriptionHandlers, "\n")}
+            |    ${(entryPoints, "\n")}
           """
     }
 
@@ -3630,7 +3639,7 @@ object Generator {
     }
     if (component.hasPeriodicDispatch()) {
       subscriptionHandlers = subscriptionHandlers :+
-        genCppTimeTriggeredMethod(nodeName, component.isHybrid(), inDataPorts, examplePublishers, packageName, datatypeMap,
+        genCppTimeTriggeredMethod(nodeName, subscriptionHandlers.nonEmpty, inDataPorts, examplePublishers, packageName, datatypeMap,
           strictAADLMode, reporter)
     }
 
@@ -3710,6 +3719,12 @@ object Generator {
   // semantics.  An
   // init_<port> call in the user's initialize() still overrides the default: in lax mode it replaces
   // the holder, and in strict mode enqueue keeps only the newest value.
+  //
+  // The executor is multi-threaded, except for a Hybrid node, all of whose dispatches are in one mutually
+  // exclusive group: more threads could run no more of them, and while a message waits behind a running
+  // tick they spin (rclcpp 28.1: 41 % of a core against 1 % with a tick of 10 ms in 20).  What else the
+  // node has, its parameter services and groups the user creates, waits for a running dispatch too
+  // (doc/HybridDispatch-design.md).
   def genCppNodeRunnerFile(packageName: String, component: AadlThread,
                            datatypeMap: Map[AadlType, Ros2Datatype], reporter: Reporter): (ISZ[String], ST, B, ISZ[Marker]) = {
     val nodeName = genNodeName(component)
@@ -3743,7 +3758,7 @@ object Generator {
           |int main(int argc, char **argv)
           |{
           |    rclcpp::init(argc, argv);
-          |    auto executor = rclcpp::executors::MultiThreadedExecutor();
+          |    auto executor = rclcpp::executors::${if (component.isHybrid()) "SingleThreadedExecutor" else "MultiThreadedExecutor"}();
           |    auto node = std::make_shared<${nodeName}>();
           |    executor.add_node(node);
           |    executor.spin();
@@ -6519,7 +6534,9 @@ object Generator {
       notes = notes :+
         st"""- When a thread of an existing workspace becomes Hybrid, or gains an event port, regenerating
             |  declares the new methods in the node's header but does not add them to your user file: the
-            |  build fails until you define them there."""
+            |  build fails until you define them there.  A periodic thread that becomes Hybrid also loses
+            |  `get_<port>` for its event and event data ports: move the code that used it to
+            |  `handle_<port>`."""
     }
     if (hasMicroRos) {
       notes = notes :+
