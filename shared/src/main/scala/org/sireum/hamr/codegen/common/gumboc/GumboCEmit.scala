@@ -57,17 +57,20 @@ object GumboCEmit {
   /** A GUMBO function called, and where it is first called. */
   @datatype class Called(val path: ISZ[String], val posOpt: Option[Position])
 
-  /** An emitted clause or function: its prototype and definition, and the GUMBO functions it calls
-    * directly. */
-  @datatype class CFun(val proto: ST, val defn: ST, val callees: ISZ[ISZ[String]])
+  /** An emitted clause or function: its prototype and definition, the GUMBO functions it calls
+    * directly, and the aggregate types its NaN observations test (`nanHelpers` of the surviving ones
+    * only: a helper only a dropped clause or pruned function needed would be an unused function). */
+  @datatype class CFun(val proto: ST, val defn: ST, val callees: ISZ[ISZ[String]], val nanTypes: ISZ[AadlType])
 
   /** The GUMBO functions emitted: those that emitted (with everything they call), by path in order,
-    * with their prototypes, definitions and direct callees, and those that did not -- a clause that
-    * calls one of `failed` must be dropped. `reachable` keeps only what the surviving clauses call. */
+    * with their prototypes, definitions, direct callees and NaN-tested types, and those that did not
+    * -- a clause that calls one of `failed` must be dropped. `reachable` keeps only what the surviving
+    * clauses call. */
   @datatype class Functions(val paths: ISZ[ISZ[String]],
                             val protos: ISZ[ST],
                             val defs: ISZ[ST],
                             val callees: ISZ[ISZ[ISZ[String]]],
+                            val nanTypes: ISZ[ISZ[AadlType]],
                             val failed: ISZ[ISZ[String]]) {
 
     /** The functions `roots` (the GUMBO functions the surviving clauses call) reach: a function only
@@ -90,6 +93,7 @@ object GumboCEmit {
         protos = for (i <- keep) yield protos(i),
         defs = for (i <- keep) yield defs(i),
         callees = for (i <- keep) yield callees(i),
+        nanTypes = for (i <- keep) yield nanTypes(i),
         failed = failed)
     }
   }
@@ -175,14 +179,16 @@ import GumboCEmit._
   * type no port, state variable or signature uses).
   * Order of use: every clause (`function`), then `functions` (the closure of the GUMBO functions
   * called), dropping each clause that `callsFailed`, then `Functions.reachable` from the surviving
-  * clauses' callees, then `nanHelpers` (they precede the functions and clauses in the C file), and
-  * the portable header with `exprTypes`/`usesString`. A clause that fails to emit leaves no trace
-  * (no functions, helpers or types requested). */
+  * clauses' callees, then `nanHelpers` of the surviving clauses' and reachable functions' `nanTypes`
+  * (they precede the functions and clauses in the C file), and the portable header with
+  * `exprTypes`/`usesString`. A clause that fails to emit leaves no trace (no functions or types
+  * requested). */
 @record class GumboCEmitter(val aadlTypes: AadlTypes, val stringCapacity: Z, val nz: GumboCNormalizer, val reporter: Reporter) {
 
   var nextTemp: Z = 0
   var nextSite: Z = 0
   var called: ISZ[Called] = ISZ()
+  // the aggregate types the NaN observations of the clause or function being emitted test
   var nanTypes: ISZ[AadlType] = ISZ()
   var sites: ISZ[SiteInfo] = ISZ()
   // the enum, record and array types the emitted C names, and whether it names hamr_String
@@ -339,7 +345,12 @@ import GumboCEmit._
       case s: NState =>
         return Some(Em(ISZ(), st"${if (s.pre) env.preState else env.postState}${GumboCTypes.fieldName(s.name)}"))
       case l: NLocal => return Some(Em(ISZ(), st"${localName(l.name)}"))
-      case _: NValue => return Some(Em(ISZ(), st"${env.value}"))
+      case v: NValue =>
+        // the datatype of an invariant's value: recorded like any type the C names
+        cType(v.ty, v.posOpt) match {
+          case Some(_) => return Some(Em(ISZ(), st"${env.value}"))
+          case _ => return None()
+        }
       case f: NField =>
         emit(f.base, env) match {
           case Some(b) => return Some(Em(b.stmts, st"(${b.value}).${GumboCTypes.fieldName(f.field)}"))
@@ -472,30 +483,40 @@ import GumboCEmit._
   }
 
   def needNan(t: AadlType): Unit = {
-    if (ops.ISZOps(nanTypes).contains(t)) {
-      return
+    if (!ops.ISZOps(nanTypes).contains(t)) {
+      nanTypes = nanTypes :+ t
     }
-    t match {
-      case r: RecordType =>
-        for (f <- r.fields.values if GumboCTypes.containsFloat(f)) {
-          f match {
-            case _: BaseType =>
-            case _ => needNan(f)
-          }
-        }
-      case a: ArrayType =>
-        a.baseType match {
-          case _: BaseType =>
-          case b => needNan(b)
-        }
-      case _ =>
-    }
-    // after its parts, so that the helpers are defined in dependency order
-    nanTypes = nanTypes :+ t
   }
 
-  /** `bool <T>_has_nan(const T *v, bool signalling)` for every aggregate type a site needed */
-  def nanHelpers(): ISZ[ST] = {
+  /** `bool <T>_has_nan(const T *v, bool signalling)` for each of `roots` (the surviving clauses' and
+    * reachable functions' `nanTypes`) and the aggregate parts they test, parts first */
+  def nanHelpers(roots: ISZ[AadlType]): ISZ[ST] = {
+    var ordered = ISZ[AadlType]()
+    def visit(t: AadlType): Unit = {
+      if (ops.ISZOps(ordered).contains(t)) {
+        return
+      }
+      t match {
+        case r: RecordType =>
+          for (f <- r.fields.values if GumboCTypes.containsFloat(f)) {
+            f match {
+              case _: BaseType =>
+              case _ => visit(f)
+            }
+          }
+        case a: ArrayType =>
+          a.baseType match {
+            case _: BaseType =>
+            case b => visit(b)
+          }
+        case _ =>
+      }
+      // after its parts, so that the helpers are defined in dependency order
+      ordered = ordered :+ t
+    }
+    for (t <- roots) {
+      visit(t)
+    }
     @pure def test(t: AadlType, lv: String): ST = {
       t.name match {
         case "Base_Types::Float_32" => return st"(signalling ? hamr_f32_is_snan($lv) : hamr_f32_is_nan($lv))"
@@ -504,7 +525,7 @@ import GumboCEmit._
       }
     }
     var r = ISZ[ST]()
-    for (t <- nanTypes) {
+    for (t <- ordered) {
       val n = GumboCTypes.cName(t)
       t match {
         case rec: RecordType =>
@@ -818,12 +839,12 @@ import GumboCEmit._
     * error. The result is the body's type, or `declared` (a function's declared result type), which
     * must have the same C type. On failure nothing it requested remains. */
   def function(name: String, params: ISZ[ST], body: NExp, env: Env, isStatic: B, declared: Option[CTy]): Option[CFun] = {
-    val (called0, nanTypes0, sites0, exprTypes0, usesString0) = (called, nanTypes, sites, exprTypes, usesString)
+    val (called0, sites0, exprTypes0, usesString0) = (called, sites, exprTypes, usesString)
     callees = ISZ()
+    nanTypes = ISZ()
     val r = functionH(name, params, body, env, isStatic, declared)
     if (r.isEmpty) {
       called = called0
-      nanTypes = nanTypes0
       sites = sites0
       exprTypes = exprTypes0
       usesString = usesString0
@@ -856,7 +877,7 @@ import GumboCEmit._
               |  ${(em.stmts, "\n")}
               |  *out = ${em.value};
               |  return true;
-              |}""", callees))
+              |}""", callees, nanTypes))
       case _ => return None()
     }
   }
@@ -871,6 +892,7 @@ import GumboCEmit._
     var protos = HashSMap.empty[ISZ[String], ST]
     var defs = HashSMap.empty[ISZ[String], ST]
     var graph = HashSMap.empty[ISZ[String], ISZ[ISZ[String]]]
+    var nans = HashSMap.empty[ISZ[String], ISZ[AadlType]]
     var failed = ISZ[ISZ[String]]()
     var cNames = HashSMap.empty[String, ISZ[String]]
     while (done < called.size) {
@@ -890,6 +912,7 @@ import GumboCEmit._
               protos = protos + path ~> f.proto
               defs = defs + path ~> f.defn
               graph = graph + path ~> f.callees
+              nans = nans + path ~> f.nanTypes
             case _ => failed = failed :+ path
           }
       }
@@ -938,6 +961,7 @@ import GumboCEmit._
       protos = for (p <- ok) yield protos.get(p).get,
       defs = for (p <- ok) yield defs.get(p).get,
       callees = for (p <- ok) yield graph.get(p).get,
+      nanTypes = for (p <- ok) yield nans.get(p).get,
       failed = failed)
   }
 

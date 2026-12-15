@@ -291,8 +291,36 @@ object GclResolverUtil {
               val n = receiver :+ o.ident.id.value
               scope.resolveName(typeHierarchy.nameMap, n) match {
                 case Some(info: Info.Method) =>
-                  // this is a gumbo method.  It may return an array but we wouldn't want to
-                  // wrap its arguments with the return type's fingerprint
+                  // a GUMBO function call. Its arguments are not indices (no fingerprint), but
+                  // ordinary expressions: rewrite them here, then leave the function's result
+                  // type (not the last argument's) for a following field or index
+                  var fargs = ISZ[Exp]()
+                  var fchanged = F
+                  for (a <- o.args) {
+                    currType = None()
+                    transform_langastExp(a) match {
+                      case MSome(e) =>
+                        fargs = fargs :+ e
+                        fchanged = T
+                      case _ => fargs = fargs :+ a
+                    }
+                  }
+                  currType = None()
+                  info.ast.sig.returnType match {
+                    case t: AST.Type.Named =>
+                      aadlTypes.getTypeByPathOpt(for (i <- t.name.ids) yield i.value) match {
+                        case Some(r: RecordType) => currType = Some(r)
+                        case Some(a: ArrayType) => currType = Some(a)
+                        case _ =>
+                      }
+                    case _ =>
+                  }
+                  if (fchanged || receiverOpt.nonEmpty) {
+                    return irMTransformer.PreResult(F, MSome(o(receiverOpt = receiverOpt.getOrElse(o.receiverOpt), args = fargs)))
+                  }
+                  return irMTransformer.PreResult(F, MNone())
+                case _ if o.receiverOpt.nonEmpty =>
+                  // a member of a receiver of unknown type: never a port or state variable
                 case _ =>
                   ident = transform_langastExpIdent(o.ident)
                   if (currType.nonEmpty) {
@@ -374,6 +402,12 @@ object GclResolverUtil {
     return irMTransformer.PreResult(T, MNone())
   }
 
+  override def post_langastExpQuantRange(o: Exp.QuantRange): MOption[Exp.Quant] = {
+    // the binders leave scope
+    quantifierParams = ops.ISZOps(quantifierParams).dropRight(o.fun.params.size)
+    return MNone()
+  }
+
   override def pre_langastExpSelect(o: Exp.Select): irMTransformer.PreResult[Exp] = {
     assert(o.receiverOpt.nonEmpty)
 
@@ -441,6 +475,28 @@ object GclResolverUtil {
     }
     */
 
+    // parameters and quantifier binders shadow ports and state variables of the same name
+    // is it a param
+    ops.ISZOps(params).filter(p => p.id.value == o.id.value) match {
+      case ISZ(p) =>
+        p.tipe match {
+          case n: AST.Type.Named =>
+            val typeName: ISZ[String] = for (id <- n.name.ids) yield id.value
+            pushType(aadlTypes.getTypeByPath(typeName))
+            return irMTransformer.PreResult(F, MNone())
+          case _ =>
+        }
+      case ISZ() =>
+      case _ => halt("Infeasible")
+    }
+
+    // is it a quantifier param
+    // (the innermost binder of that name: quantifiers in one clause may reuse a name)
+    if (ops.ISZOps(quantifierParams).exists(p => p.idOpt.get.value == o.id.value)) {
+      pushType(aadlTypes.typeMap.get("Base_Types::Integer").get)
+      return irMTransformer.PreResult(F, MNone())
+    }
+
     context match {
       case Some(component) =>
         // is it a port
@@ -453,7 +509,9 @@ object GclResolverUtil {
               case port: AadlEventDataPort =>
                 pushType(port.aadlType)
                 return irMTransformer.PreResult(F, MNone())
-              case _ => halt("Need to handle user accessing event ports")
+              case _ =>
+                // an event port has no payload to index; the type checker reports misuse
+                return irMTransformer.PreResult(F, MNone())
             }
           case ISZ() =>
           case _ => halt("Infeasible")
@@ -490,30 +548,6 @@ object GclResolverUtil {
           case _ =>
         }
       case _ =>
-    }
-
-    // is it a param
-    ops.ISZOps(params).filter(p => p.id.value == o.id.value) match {
-      case ISZ(p) =>
-        p.tipe match {
-          case n: AST.Type.Named =>
-            val typeName: ISZ[String] = for (id <- n.name.ids) yield id.value
-            pushType(aadlTypes.getTypeByPath(typeName))
-            return irMTransformer.PreResult(F, MNone())
-          case _ =>
-        }
-      case ISZ() =>
-      case _ => halt("Infeasible")
-    }
-
-    // is it a quantifier param
-    ops.ISZOps(quantifierParams).filter(p => p.idOpt.get.value == o.id.value) match {
-      case ISZ(p) =>
-        assert(p.tipeOpt.isEmpty)
-        pushType(aadlTypes.typeMap.get("Base_Types::Integer").get)
-        return irMTransformer.PreResult(F, MNone())
-      case ISZ() =>
-      case _ => halt(st"Infeasible: ${(for (q <- quantifierParams) yield q.idOpt.get.value, ",")}".render)
     }
 
     scope.resolveName(typeHierarchy.nameMap, ISZ(o.id.value)) match {

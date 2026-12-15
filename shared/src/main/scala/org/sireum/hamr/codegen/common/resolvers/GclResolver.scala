@@ -14,7 +14,7 @@ import org.sireum.lang.symbol.Resolver.{NameMap, QName, TypeMap, resolverKind, t
 import org.sireum.lang.symbol.{Info, Resolver, Scope, TypeInfo}
 import org.sireum.lang.tipe.{TypeChecker, TypeHierarchy, TypeOutliner}
 import org.sireum.lang.{ast => AST}
-import org.sireum.message.{Position, Reporter, ReporterImpl}
+import org.sireum.message.{Message, Position, Reporter, ReporterImpl}
 
 object GclResolver {
 
@@ -1093,6 +1093,17 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                     mode: TypeChecker.ModeContext.Type,
                     scope: Scope.Local, typeHierarchy: TypeHierarchy, reporter: Reporter): Option[(AST.Exp, Option[AST.Typed])] = {
 
+    // every GUMBO expression is type checked here (thread clauses, functions, invariants,
+    // composition properties): MaySend is rejected first, as its type error would be opaque
+    val maySend = MaySendScan()
+    maySend.transform_langastExp(exp)
+    for (p <- maySend.positions) {
+      reportError(p, "MaySend(p) is not supported: say what the port must do with MustSend(p), MustSend(p, v) or NoSend(p)", reporter)
+    }
+    if (maySend.positions.nonEmpty) {
+      return Some((exp, None()))
+    }
+
     val typeChecker: TypeChecker = TypeChecker(typeHierarchy, context, F, mode, F)
 
     val typeChecked = typeChecker.checkExp(None(), scope, exp, reporter)
@@ -1145,20 +1156,17 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                    scope: Scope.Local,
                    typeHierarchy: TypeHierarchy,
                    reporter: Reporter): Exp = {
-    val maySend = MaySendScan()
-    maySend.transform_langastExp(exp)
-    for (p <- maySend.positions) {
-      reportError(p, "MaySend(p) is not supported: say what the port must do with MustSend(p), MustSend(p, v) or NoSend(p)", reporter)
-    }
-    if (maySend.positions.nonEmpty) {
-      return exp
-    }
-
     val _exp: AST.Exp = {
       if (modelContainsBoundArrays) {
         val rewriter = ArrayIndexRewriter(component, params, stateVars, specFuns, scope, typeHierarchy, symbolTable, aadlTypes)
         val r = rewriter.transform_langastExp(exp)
-        reporter.reports(rewriter.reporter.messages)
+        // the rewriter can visit a subexpression twice (e.g. a Select's receiver), so report each
+        // of its messages once
+        var seen = ISZ[Message]()
+        for (m <- rewriter.reporter.messages if !ops.ISZOps(seen).contains(m)) {
+          seen = seen :+ m
+        }
+        reporter.reports(seen)
         if (r.nonEmpty) r.get
         else exp
       }

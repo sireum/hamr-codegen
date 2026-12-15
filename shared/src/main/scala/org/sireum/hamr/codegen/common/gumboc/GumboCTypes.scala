@@ -409,7 +409,14 @@ object GumboCTypes {
       }
       ordered = ordered :+ t
     }
-    for (t <- used ++ exprTypes) {
+    for (t <- exprTypes) {
+      // defensive: the emitter names only types the profile admits
+      outsideProfile(t) match {
+        case Some(why) => reporter.error(None(), toolName, s"an expression names ${t.name}, which uses $why, outside the C GUMBOX profile")
+        case _ =>
+      }
+    }
+    for (t <- used ++ (for (t <- exprTypes if outsideProfile(t).isEmpty) yield t)) {
       visit(t)
     }
     val capacity: Z = stringCapacity(universe, maxStringSize)
