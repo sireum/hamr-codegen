@@ -61,9 +61,38 @@ object GumboCEmit {
     * directly. */
   @datatype class CFun(val proto: ST, val defn: ST, val callees: ISZ[ISZ[String]])
 
-  /** The GUMBO functions emitted: prototypes and definitions of those that emitted (with everything
-    * they call), and those that did not -- a clause that calls one of `failed` must be dropped. */
-  @datatype class Functions(val protos: ISZ[ST], val defs: ISZ[ST], val failed: ISZ[ISZ[String]])
+  /** The GUMBO functions emitted: those that emitted (with everything they call), by path in order,
+    * with their prototypes, definitions and direct callees, and those that did not -- a clause that
+    * calls one of `failed` must be dropped. `reachable` keeps only what the surviving clauses call. */
+  @datatype class Functions(val paths: ISZ[ISZ[String]],
+                            val protos: ISZ[ST],
+                            val defs: ISZ[ST],
+                            val callees: ISZ[ISZ[ISZ[String]]],
+                            val failed: ISZ[ISZ[String]]) {
+
+    /** The functions `roots` (the GUMBO functions the surviving clauses call) reach: a function only
+      * a dropped clause or function called would be an unused static function in the C file. */
+    @pure def reachable(roots: ISZ[ISZ[String]]): Functions = {
+      var seen = ISZ[ISZ[String]]()
+      var work = roots
+      while (work.nonEmpty) {
+        val p = work(0)
+        work = ops.ISZOps(work).drop(1)
+        val i = ops.ISZOps(paths).indexOf(p)
+        if (i < paths.size && !ops.ISZOps(seen).contains(p)) {
+          seen = seen :+ p
+          work = work ++ callees(i)
+        }
+      }
+      val keep: ISZ[Z] = for (i <- paths.indices if ops.ISZOps(seen).contains(paths(i))) yield i
+      return Functions(
+        paths = for (i <- keep) yield paths(i),
+        protos = for (i <- keep) yield protos(i),
+        defs = for (i <- keep) yield defs(i),
+        callees = for (i <- keep) yield callees(i),
+        failed = failed)
+    }
+  }
 
   @pure def describe(t: CTy): String = {
     t match {
@@ -118,6 +147,8 @@ object GumboCEmit {
   }
 
   /** an int64_t literal */
+  val uint64Max: Z = z"18446744073709551615"
+
   @pure def i64Lit(v: Z): String = {
     return if (v == GumboCTyping.int64Min) "INT64_MIN" else s"INT64_C($v)"
   }
@@ -138,10 +169,15 @@ object GumboCEmit {
 import GumboCEmit._
 
 /** One emission run over the expressions of a model: numbers temporaries and failure sites, and
-  * collects the GUMBO functions called and the aggregate types whose NaN observations need a helper.
+  * collects the GUMBO functions called, the aggregate types whose NaN observations need a helper,
+  * and the model types its C names (`exprTypes`, `usesString`), which the portable header must
+  * define (`GumboCTypes.generate`'s `exprTypes`/`exprString`: a String or enum literal can name a
+  * type no port, state variable or signature uses).
   * Order of use: every clause (`function`), then `functions` (the closure of the GUMBO functions
-  * called), then `nanHelpers` (they precede the functions and clauses in the C file). A clause that
-  * fails to emit leaves no trace (no functions or helpers requested). */
+  * called), dropping each clause that `callsFailed`, then `Functions.reachable` from the surviving
+  * clauses' callees, then `nanHelpers` (they precede the functions and clauses in the C file), and
+  * the portable header with `exprTypes`/`usesString`. A clause that fails to emit leaves no trace
+  * (no functions, helpers or types requested). */
 @record class GumboCEmitter(val aadlTypes: AadlTypes, val stringCapacity: Z, val nz: GumboCNormalizer, val reporter: Reporter) {
 
   var nextTemp: Z = 0
@@ -149,6 +185,9 @@ import GumboCEmit._
   var called: ISZ[Called] = ISZ()
   var nanTypes: ISZ[AadlType] = ISZ()
   var sites: ISZ[SiteInfo] = ISZ()
+  // the enum, record and array types the emitted C names, and whether it names hamr_String
+  var exprTypes: ISZ[AadlType] = ISZ()
+  var usesString: B = F
   // the functions called by the clause or function being emitted
   var callees: ISZ[ISZ[String]] = ISZ()
 
@@ -185,6 +224,13 @@ import GumboCEmit._
           |}""")
   }
 
+  def needType(t: AadlType): Unit = {
+    if (!ops.ISZOps(exprTypes).contains(t)) {
+      exprTypes = exprTypes :+ t
+    }
+  }
+
+  /** the C type of t; records the model type it names (`exprTypes`, `usesString`) */
   def cType(t: CTy, posOpt: Option[Position]): Option[String] = {
     t match {
       case _: CTy.Bool => return Some("bool")
@@ -193,15 +239,21 @@ import GumboCEmit._
       case _: CTy.NonWrapped => return Some("int64_t")
       case _: CTy.Char => return Some("uint32_t")
       case f: CTy.Float => return Some(if (f.width == 32) "float" else "double")
-      case _: CTy.Str => return Some("hamr_String")
+      case _: CTy.Str =>
+        usesString = T
+        return Some("hamr_String")
       case e: CTy.EnumT =>
         aadlTypeOf(e.name, aadlTypes) match {
-          case Some(a) => return Some(GumboCTypes.cName(a))
+          case Some(a) =>
+            needType(a)
+            return Some(GumboCTypes.cName(a))
           case _ =>
             reporter.error(posOpt, toolName, s"the enum ${st"${(e.name, "::")}".render} is not a model type")
             return None()
         }
-      case a: CTy.Aggregate => return Some(GumboCTypes.cName(a.aadlType))
+      case a: CTy.Aggregate =>
+        needType(a.aadlType)
+        return Some(GumboCTypes.cName(a.aadlType))
       case _ =>
         reporter.error(posOpt, toolName, s"no C representation: ${describe(t)}")
         return None()
@@ -271,6 +323,7 @@ import GumboCEmit._
         if (bytes.size > stringCapacity) {
           return err(l.posOpt, s"the String literal needs ${bytes.size} bytes, over the String capacity $stringCapacity")
         }
+        usesString = T
         val n = fresh()
         val bs: ISZ[ST] = for (b <- bytes) yield st"${conversions.U8.toZ(b)}"
         val init: ST = if (bytes.isEmpty) st"{ 0u, { 0 } }" else st"{ ${bytes.size}u, { ${(bs, ", ")} } }"
@@ -364,6 +417,7 @@ import GumboCEmit._
             if (l.ordinal < 0 || l.ordinal >= en.values.size) {
               return err(l.posOpt, s"the enum ${st"${(l.enumName, "::")}".render} has no literal ${l.ordinal}")
             }
+            needType(en)
             return Some(Em(ISZ(), st"${GumboCTypes.cName(en)}_${GumboCTypes.mangle(ISZ(en.values(l.ordinal)))}"))
           case _ => return err(l.posOpt, s"the enum ${st"${(l.enumName, "::")}".render} is not a model type")
         }
@@ -508,12 +562,26 @@ import GumboCEmit._
         case _ =>
       }
       // leaving int64_t: a value Slang has (Z_LIMIT) unless the type's own bounds both lie within
-      // int64_t, where Slang throws (Z64, U63, ...).  N and N64 overflow only upwards, past
-      // INT64_MAX: Z_LIMIT, although an N64 result past its own maximum (2^64 - 1) would throw too.
+      // int64_t, where Slang throws (Z64, U63, ...).  A type whose maximum lies between INT64_MAX and
+      // 2^64 - 1 (N64): a sum or product of non-negative operands past that maximum is first
+      // reported as Slang's TYPE_RANGE (decided without overflow, in uint64_t); only one that Slang
+      // holds but int64_t cannot is Z_LIMIT. (Its other operations on non-negative operands cannot
+      // leave int64_t upwards; their results below the type's minimum are TYPE_RANGE below.)
       val overflow: String = o.ty match {
         case nw: CTy.NonWrapped if nw.typeLo.nonEmpty && nw.typeLo.get >= GumboCTyping.int64Min &&
           nw.typeHi.nonEmpty && nw.typeHi.get <= GumboCTyping.int64Max => "TYPE_RANGE"
         case _ => "Z_LIMIT"
+      }
+      o.ty match {
+        case nw: CTy.NonWrapped if nw.typeHi.nonEmpty && nw.typeHi.get > GumboCTyping.int64Max &&
+          nw.typeHi.get <= uint64Max && (name == "add" || name == "mul") =>
+          val hi = st"UINT64_C(${nw.typeHi.get})"
+          val past: ST =
+            if (name == "add") st"(uint64_t) ${values(0)} > $hi - (uint64_t) ${values(1)}"
+            else st"(uint64_t) ${values(0)} > $hi / (uint64_t) ${values(1)}"
+          ss = ss :+ check(st"!(${values(0)} > 0 && ${values(1)} > 0 && $past)", "TYPE_RANGE", o.posOpt,
+            s"${o.op} past the maximum of ${st"${(nw.name, ".")}".render}")
+        case _ =>
       }
       ss = ss :+ check(st"hamr_z_$name($args2, &$n)", overflow, o.posOpt, s"${o.op} beyond int64_t")
       o.ty match {
@@ -750,13 +818,15 @@ import GumboCEmit._
     * error. The result is the body's type, or `declared` (a function's declared result type), which
     * must have the same C type. On failure nothing it requested remains. */
   def function(name: String, params: ISZ[ST], body: NExp, env: Env, isStatic: B, declared: Option[CTy]): Option[CFun] = {
-    val (called0, nanTypes0, sites0) = (called, nanTypes, sites)
+    val (called0, nanTypes0, sites0, exprTypes0, usesString0) = (called, nanTypes, sites, exprTypes, usesString)
     callees = ISZ()
     val r = functionH(name, params, body, env, isStatic, declared)
     if (r.isEmpty) {
       called = called0
       nanTypes = nanTypes0
       sites = sites0
+      exprTypes = exprTypes0
+      usesString = usesString0
     }
     return r
   }
@@ -793,7 +863,9 @@ import GumboCEmit._
 
   /** The GUMBO functions called by what was emitted, and those they call, each emitted once. A
     * function fails on its own (a parameter, result or body outside the profile, no body, recursion,
-    * a C name shared with another function) or through a function it calls; the others are emitted. */
+    * a C name shared with another function) or through a function it calls; the others are emitted.
+    * Some of those may be called only by a clause dropped for calling a failed one: keep
+    * `reachable` from the surviving clauses. */
   def functions(symbolTable: SymbolTable, store: Store): Functions = {
     var done = 0
     var protos = HashSMap.empty[ISZ[String], ST]
@@ -861,7 +933,12 @@ import GumboCEmit._
       }
     }
     val ok: ISZ[ISZ[String]] = for (p <- protos.keys if !ops.ISZOps(failed).contains(p)) yield p
-    return Functions(for (p <- ok) yield protos.get(p).get, for (p <- ok) yield defs.get(p).get, failed)
+    return Functions(
+      paths = ok,
+      protos = for (p <- ok) yield protos.get(p).get,
+      defs = for (p <- ok) yield defs.get(p).get,
+      callees = for (p <- ok) yield graph.get(p).get,
+      failed = failed)
   }
 
   /** Whether a clause calling `callees` must be dropped because one of them failed. */

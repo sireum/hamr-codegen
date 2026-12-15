@@ -341,6 +341,19 @@ object GclResolver {
 
       if (o.receiverOpt.isEmpty) {
         if (!uifs.contains(o.ident.id.value)) {
+          // the arguments are ordinary expressions (e.g. an index naming a state variable or a
+          // port): rewrite them as any other, since PreResult(F, ..) below stops the transformer
+          // from descending into them
+          def rewrittenArgs(): ISZ[Exp] = {
+            var r = ISZ[Exp]()
+            for (a <- o.args) {
+              transform_langastExp(a) match {
+                case MSome(e) => r = r :+ e
+                case _ => r = r :+ a
+              }
+            }
+            return r
+          }
           // e.g. assuming RxIn is an incoming event data port with an array payload
           //      RxIn(0)
           post_langastExpIdent(o.ident) match {
@@ -348,7 +361,7 @@ object GclResolver {
               // 'port' must be an event data port
               // port(..) --> api.port.get(..)
               return org.sireum.hamr.ir.MTransformer.PreResult(F, MSome(
-                o(receiverOpt = receiverOpt, ident = Exp.Ident(id, emptyRAttr))))
+                o(receiverOpt = receiverOpt, ident = Exp.Ident(id, emptyRAttr), args = rewrittenArgs())))
 
             case MSome(e : Exp.Select) =>
               // e.g. could be a call to a gumbo function or an array indexing
@@ -356,7 +369,7 @@ object GclResolver {
               // myArrayInt32(i) --> api.myArrayInt32(i)
 
               return org.sireum.hamr.ir.MTransformer.PreResult(F, MSome(
-                o(receiverOpt = e.receiverOpt, ident = Exp.Ident(e.id, e.attr))))
+                o(receiverOpt = e.receiverOpt, ident = Exp.Ident(e.id, e.attr), args = rewrittenArgs())))
 
             case MSome(e : Exp.Input) =>
               o match {
@@ -367,7 +380,7 @@ object GclResolver {
                       ident = AST.Exp.Ident(AST.Id("apply", emptyAttr), emptyRAttr),
                       rTypes = ISZ(),
                       targs = targs,
-                      args = args,
+                      args = rewrittenArgs(),
                       attr = AST.ResolvedAttr(posOpt = o.posOpt, resOpt = o.attr.resOpt, typedOpt = o.attr.typedOpt))))
                 case x =>
                   halt(s"Not expecting ${x} for rewritten state var: ${e}")
@@ -2545,6 +2558,16 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
           val simpleName = qualifiedName(qualifiedName.lastIndex)
 
           val baseTypeFQN: ISZ[String] = GclResolverUtil.getSlangName(a.baseType, reporter)
+          // the element's actual type: an array element's alias is expanded (as for record fields,
+          // resolveTypeH), so that an element can itself be indexed: x(i)(j) is IS[..](i).apply(j)
+          val baseTyped: AST.Typed.Name = a.baseType match {
+            case b: ArrayType =>
+              buildTypeInfo(b, posOpt) match {
+                case bta: TypeInfo.TypeAlias => bta.ast.tipe.typedOpt.get.asInstanceOf[AST.Typed.Name]
+                case _ => AST.Typed.Name(ids = baseTypeFQN, rTypeOpt = AST.Typed.noRType, args = ISZ())
+              }
+            case _ => AST.Typed.Name(ids = baseTypeFQN, rTypeOpt = AST.Typed.noRType, args = ISZ())
+          }
 
           val adtScope = scope(packageName, globalImports(packageName), qualifiedTypeName)
 
@@ -2586,7 +2609,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                     typeArgs = ISZ(),
                     attr = AST.TypedAttr(
                       posOpt = posOpt,
-                      typedOpt = Some(AST.Typed.Name(ids = baseTypeFQN, rTypeOpt = AST.Typed.noRType, args = ISZ()))))),
+                      typedOpt = Some(baseTyped)))),
                 attr = AST.TypedAttr(
                   posOpt = posOpt,
                   typedOpt = Some(AST.Typed.Name(
@@ -2594,7 +2617,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                     rTypeOpt = AST.Typed.noRType,
                     args = ISZ(
                       indexingType,
-                      AST.Typed.Name(ids = baseTypeFQN, rTypeOpt = AST.Typed.noRType, args = ISZ())
+                      baseTyped
                     ))))),
               attr = attr))
 

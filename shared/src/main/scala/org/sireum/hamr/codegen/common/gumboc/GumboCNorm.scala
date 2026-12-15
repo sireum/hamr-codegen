@@ -169,17 +169,52 @@ object GumboCNorm {
   val conversionTypes: Set[String] = Set.empty[String] ++ ISZ[String]("B", "C", "Z", "Z8", "Z16", "Z32", "Z64", "N", "N8",
     "N16", "N32", "N64", "S8", "S16", "S32", "S64", "F32", "F64") ++ (for (i <- 1 to 64) yield s"U$i")
 
-  /** Whether `conversions.<from>.<method>` is one the C core implements: a `to<T>` or `toRaw<T>` of
-    * the runtime between two conversion types, other than `toCodePoints`.  These are exactly the
-    * conversions step 1's conformance test checks against the JVM (555 of them; GumboCNormTest checks
-    * this predicate against the runtime by reflection). */
+  /** The conversion methods `conversions.<from>` has towards conversion types (`to<T>`, `toRaw<T>`),
+    * as the runtime (conversions.scala) defines them: every integer type and B convert to B, Z, the
+    * Z<n>, N, the N<n>, S<n> and U8..U64; B also to F32 and F64; a signed S<n> raw to U<n> and U<n>
+    * raw to S<n>; U8, U16, U32 and U64 narrow to the U<k> below them down to the previous one; U32
+    * converts to C and F32 (and raw), U64 to F64 (and raw); C only to S32 and U32; a float to B,
+    * the wider float and its raw bits; a U<k> other than U8/16/32/64 only widens to those above it. */
+  @pure def conversionMethods(from: String): ISZ[String] = {
+    val ints: ISZ[String] = ISZ("toB", "toZ", "toZ8", "toZ16", "toZ32", "toZ64", "toN", "toN8", "toN16", "toN32", "toN64",
+      "toS8", "toS16", "toS32", "toS64", "toU8", "toU16", "toU32", "toU64")
+    @strictpure def us(lo: Z, hi: Z): ISZ[String] = for (i <- lo to hi) yield s"toU$i"
+    from match {
+      case "B" => return ints ++ ISZ[String]("toF32", "toF64")
+      case "C" => return ISZ("toS32", "toU32")
+      case "F32" => return ISZ("toB", "toF32", "toF64", "toRawU32")
+      case "F64" => return ISZ("toB", "toF64", "toRawU64")
+      case "S8" => return ints :+ "toRawU8"
+      case "S16" => return ints :+ "toRawU16"
+      case "S32" => return ints :+ "toRawU32"
+      case "S64" => return ints :+ "toRawU64"
+      case "U8" => return ints ++ (ISZ[String]("toRawS8") ++ us(1, 7))
+      case "U16" => return ints ++ (ISZ[String]("toRawS16") ++ us(9, 15))
+      case "U32" => return ints ++ (ISZ[String]("toRawS32", "toC", "toF32", "toRawF32") ++ us(17, 31))
+      case "U64" => return ints ++ (ISZ[String]("toRawS64", "toF64", "toRawF64") ++ us(33, 63))
+      case _ =>
+    }
+    if ((ops.StringOps(from).startsWith("Z") || ops.StringOps(from).startsWith("N")) && conversionTypes.contains(from)) {
+      return ints
+    }
+    if (ops.StringOps(from).startsWith("U") && conversionTypes.contains(from)) {
+      Z(ops.StringOps(from).substring(1, from.size)) match {
+        case Some(w) if w < 8 => return ISZ("toU8", "toU16", "toU32", "toU64")
+        case Some(w) if w < 16 => return ISZ("toU16", "toU32", "toU64")
+        case Some(w) if w < 32 => return ISZ("toU32", "toU64")
+        case Some(_) => return ISZ("toU64")
+        case _ =>
+      }
+    }
+    return ISZ()
+  }
+
+  /** Whether `conversions.<from>.<method>` is one the C core implements: exactly the runtime's
+    * conversions between two conversion types (`conversionMethods`), which step 1's conformance test
+    * checks against the JVM (555 of them; GumboCNormTest checks this predicate against the runtime by
+    * reflection, both ways). */
   @pure def isSupportedConversion(from: String, method: String): B = {
-    val mops = ops.StringOps(method)
-    val to: String =
-      if (mops.startsWith("toRaw")) mops.substring(5, method.size)
-      else if (mops.startsWith("to")) mops.substring(2, method.size)
-      else ""
-    return method != "toCodePoints" && conversionTypes.contains(from) && conversionTypes.contains(to)
+    return ops.ISZOps(conversionMethods(from)).contains(method)
   }
 
   /** The C representation of a model type (a port payload): the same CTy GumboCTyping gives the

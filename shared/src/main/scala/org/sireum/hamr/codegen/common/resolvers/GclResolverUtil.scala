@@ -200,7 +200,18 @@ object GclResolverUtil {
                 case x => halt(s"Unexpected: ${x}")
               }
             case x =>
-              GclResolver.reportError(o.posOpt, s"Could not resolve '$identv'", reporter)
+              // e.g. g(1)(2): an element of an indexed array is itself an array (the inner
+              // indexing leaves its element type in currType)
+              currType = None()
+              receiverOpt = irMTransformer.transformOption(o.receiverOpt, transform_langastExp _)
+              currType match {
+                case Some(a: ArrayType) =>
+                  arrayType = Some(a)
+                  currType = None()
+                case _ =>
+                  currType = None()
+                  GclResolver.reportError(o.posOpt, s"Could not resolve '$identv'", reporter)
+              }
           }
         case Some(Exp.Input(AST.Exp.Ident(id))) =>
           // only state vars can be wrapped in In
@@ -313,6 +324,17 @@ object GclResolverUtil {
               ident = ident.getOrElse(o.ident),
               args = args)
 
+        // an element that is an array or a record can be indexed or selected further:
+        // x(i)(j), x(i).f(j), x(i).f
+        currType = None()
+        if (!constructingArray) {
+          a.baseType match {
+            case e: ArrayType => currType = Some(e)
+            case e: RecordType => currType = Some(e)
+            case _ =>
+          }
+        }
+
         return irMTransformer.PreResult(F, MSome(mod))
       case _ =>
         return irMTransformer.PreResult(T, MNone())
@@ -330,8 +352,7 @@ object GclResolverUtil {
     val receiver = irMTransformer.transformOption(o.receiverOpt, transform_langastExp _)
 
     currType match {
-      case Some(a: ArrayType) =>
-        assert(o.id.value == "size")
+      case Some(a: ArrayType) if o.id.value == "size" =>
         currType = None()
         return org.sireum.hamr.ir.MTransformer.PreResult(F, MSome(o(receiverOpt = receiver.getOrElse(o.receiverOpt))))
 
@@ -363,8 +384,13 @@ object GclResolverUtil {
           case _ =>
             GclResolver.reportError(o.posOpt, s"'${o.id.value}' is a not a field of ${r.name}", reporter)
         }
-        return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
+        // keep the rewritten receiver (e.g. an indexed record element x(i).f)
+        receiver match {
+          case MSome(newReceiver) => return org.sireum.hamr.ir.MTransformer.PreResult(F, MSome(o(receiverOpt = newReceiver)))
+          case _ => return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
+        }
       case _ =>
+        currType = None()
         //halt(
         //  st"""TODO: ${o.prettyST.render}
         //      |      $x""".render)

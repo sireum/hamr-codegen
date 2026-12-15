@@ -310,9 +310,14 @@ object GumboCTypes {
   }
 
   /** `extraTypes`: types a platform always generates, which count towards the String capacity
-    * (Microkit's force-touched types). */
+    * (Microkit's force-touched types). `exprTypes` and `exprString`: the model types the emitted
+    * expressions name and whether they name `hamr_String` (`GumboCEmitter.exprTypes`/`usesString`),
+    * e.g. an enum or String literal whose type no port, state variable or signature uses; they are
+    * defined but do not change the String capacity (a literal has no dimension, and every aggregate
+    * an expression reaches is part of a port, state or signature type), so the capacity the emitter
+    * needs can come from a call without them. */
   def generate(aadlTypes: AadlTypes, symbolTable: SymbolTable, maxStringSize: Z, extraTypes: ISZ[AadlType],
-               reporter: Reporter): PortableTypes = {
+               exprTypes: ISZ[AadlType], exprString: B, reporter: Reporter): PortableTypes = {
     var used: ISZ[AadlType] = ISZ()
     var accepted: ISZ[IdPath] = ISZ()
     // every type the model uses, for the capacity: all threads' data ports, all GUMBO state and
@@ -404,11 +409,11 @@ object GumboCTypes {
       }
       ordered = ordered :+ t
     }
-    for (t <- used) {
+    for (t <- used ++ exprTypes) {
       visit(t)
     }
     val capacity: Z = stringCapacity(universe, maxStringSize)
-    val usesString: B = seen.contains(stringTypeName)
+    val usesString: B = exprString || seen.contains(stringTypeName)
     checkNames(ordered, reporter)
 
     val defs: ISZ[ST] = for (t <- ordered if baseCName(t.name).isEmpty) yield typeDefinition(t)
