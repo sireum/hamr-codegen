@@ -101,7 +101,8 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          /** its extent or nesting depends on damage, such as an unclosed delimiter
                            * (§4, recovery envelope); never present it as exact */
                          val uncertain: B,
-                         /** functions: parameter bindings and scopes, and the parsed body when there is one */
+                         /** functions: parameter bindings and scopes, and the parsed body when there is one; constants:
+                           * the parsed initializer */
                          val body: Option[BodyResult]) {
 
   @strictpure def pathString: String = st"${(path, "::")}".render
@@ -260,7 +261,7 @@ object RustIndex {
 
   @memoize def allScopes: ISZ[Scope] = {
     val r = Buffer.create[Scope]()
-    for (f <- functions) {
+    for (f <- allItems) {
       f.body match {
         case Some(b) =>
           for (sc <- b.scopes) {
@@ -274,7 +275,7 @@ object RustIndex {
 
   @memoize def allBindings: ISZ[Binding] = {
     val r = Buffer.create[Binding]()
-    for (f <- functions) {
+    for (f <- allItems) {
       f.body match {
         case Some(b) =>
           for (x <- b.bindings) {

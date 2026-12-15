@@ -161,7 +161,7 @@ a regression test built from the review's minimal input (`RustParserUnitTest`).
   corrected (25).
 
 Results: all 42 parser tests pass. Corpus 6,826 files and 2,151 bundles with 0 errors; Verus at the pin
-82 of 288 files with errors (all Phase 2 syntax: `assert … by`, `assert forall`, `broadcast use`,
+82 of 288 files with errors (mostly Phase 2 syntax; some were `const exec fn` and `!is`, found later: `assert … by`, `assert forall`, `broadcast use`,
 `atomically`, `=~~=`, `global`, atomic signatures), down from 86.
 
 ## Codex review p2 fixes (2026-12-15)
@@ -169,8 +169,8 @@ Results: all 42 parser tests pass. Corpus 6,826 files and 2,151 bundles with 0 e
 Codex re-reviewed the p1 fixes (`codex-p2-review.md`): the original examples are repaired; 7 P2 and
 2 P3 remained or were introduced by the fixes. All nine are fixed, each with a regression test.
 
-- **Item recovery.** A damaged item never swallows the next one, even with nothing between them
-  (`fn a() fn b() {}`). The same gap existed for `use`, `mod`, `type`, `struct`, `trait`, `impl`,
+- **Item recovery** (incomplete: see the next section, which replaced it). A damaged item no longer
+  swallows a plain `fn` after it, even with nothing between them (`fn a() fn b() {}`). The same gap existed for `use`, `mod`, `type`, `struct`, `trait`, `impl`,
   `const`, and `static`: their header and tail scans now stop at an unmistakable item start
   (`isStrongItemStart`), and a missing `{` or `;` or name is diagnosed with a recovered region.
 - **Verus types.** `proof_fn<G>[options](…) -> T` types, and `tracked` return modes at every level
@@ -195,4 +195,80 @@ Codex re-reviewed the p1 fixes (`codex-p2-review.md`): the original examples are
 
 Results: all 47 parser tests pass. Corpus 6,826 files and 2,151 bundles with 0 errors; parity 51,120
 functions matched, 0 failures; fuzz 1,200 mutations, 0 crashes; lookup-map construction 4N/N ratios
-3.1–5.4; Verus at the pin unchanged at 82 of 288 files with errors (Phase 2 syntax).
+3.1–5.4; Verus at the pin unchanged at 82 of 288 files with errors (mostly Phase 2 syntax).
+
+## Claude review of the p2 fixes (2026-12-15)
+
+A fresh Claude reviewer, able to run inputs through the compiled parser, found 3 P1, 7 P2, and 4 P3
+(`claude-review-p2-fixes.md` in the review archive). Its main point: three rounds had found the same
+class of defect because every scan decided for itself where an item or a generic list ends. Those
+scans are gone:
+
+- **`RustStream`** is one read-only token view with precomputed delimiter matches and *angle*
+  matches (`matchAngles`, one linear pass; a list never spans a `;` or a block, and `{` after `<`,
+  `,`, `=` is a const argument). It holds the only definition of where an item starts
+  (`beginsItem`), attributes, visibility, and qualifiers included, and of which words are reserved.
+- **`RustBodyParser.itemHead`** parses the header of every item kind by its grammar (types, bounds,
+  where clauses, clause entries, and constant initializers with the real type and expression
+  parsers) and determines the item's extent. The item parser and function bodies both use it, so
+  nested items end where top-level ones do. A missing part is diagnosed and recovered, and the item
+  is meant to end at its own terminator or at the next item, whichever comes first (the next section
+  lists where it did not yet).
+- Reserved words are no longer accepted as types, paths, or patterns, and an error node does not
+  consume a separator or an item keyword.
+- An unclosed generic list is always diagnosed, recovers after its first argument, and does not merge
+  the parameters or fields after it. Member types of structs, unions, and enums are checked.
+- Valid syntax that was misread: `const exec fn` and `const proof fn`, braces in generic lists,
+  spec keywords as path segments, `!is`/`!has`, `proof_fn` closures, `for<'a>` closures, half-open
+  patterns, attributed match arms, inner attributes in `match` bodies and before nested items,
+  `S { a, .. } = x`, generic `assume_specification` with its clauses, `broadcast use` statements.
+- Tests: the deletion grid is permanent (28 items with each token deleted, before 20 kinds of next
+  item, at the top level, in an impl, and in a body: 14,880 cases, next item always intact; it only
+  deletes, and never a delimiter); calibration of legacy positions uses the text, not the new parser's span; parity
+  exclusions are bounded; doc-id owners are compared by position; `CMask` knows `(*name)`
+  declarators and conditional branches.
+
+Results: all 51 parser tests pass. Corpus and bundles 0 errors; parity 51,120 functions, 0 failures.
+Verus at the pin: 70 of 288 files with errors, all from `assert … by`, `assert forall`,
+`atomically`, `=~~=`, `global`, and atomic signatures. On 4,000 other files (cargo
+registry, Verus sources) the only remaining errors outside Verus syntax are nightly-only Rust
+(`gen`/`try` blocks, default field values) and `box` patterns, which §5.1 requires (fixed next).
+
+## Claude review of the header rewrite (2026-12-15)
+
+A second fresh reviewer compared the rewrite with real `syn` and `verus_syn` on about 62,000 files and
+ran about 2.8 million damaged inputs (`claude-review-header-rewrite.md`; its tools are in
+`review3-tools/` in the review archive). On valid files, about 3.3 million items had no wrong name,
+kind, end, return type, header, or field list. It found 5 P1, 9 P2, and 6 P3, mostly in recovery that
+the deletion grid cannot see. All 20 are fixed:
+
+- **Certainty.** A stray closer makes what precedes it in its group uncertain (an opener may be missing
+  there, or an earlier closer may have ended the wrong group); before, only unclosed openers did.
+- **Item starts** are computed once per token (`RustStream.itemStarts`). `impl` counts after any token
+  except where a type may start, and an item start is never taken as a name, path segment, operand,
+  field, or pattern (`pub fn` before `proof fn next`); attributes stay with the next item.
+- **Unclosed groups.** An unclosed `(` or `[` stops at the next item, an unclosed parameter list at the
+  rest of its header, and an unclosed member list at the next item, so the items after it are indexed,
+  as uncertain. Generic lists never pair across an item start.
+- **Constants own their initializers.** Items, scopes, and bindings in `const _: () = { … };` are
+  indexed; they were lost without a diagnostic.
+- **Smaller recovery:** a missing closure `|` ends the parameters at what cannot be one; statement
+  recovery stops at `let`; a missing comma between two `name: T` members keeps both; at most
+  `ParserLimits.maxReported` errors per file go to the reporter (it copies its list per report), and
+  all are counted.
+- **Valid syntax:** item macros with a leading `::`; `m! { … }` as a whole statement; `if let` guards;
+  closure heads in any legal combination (`for<'a> async move`, `move proof_fn[…]`), closure and loop
+  contracts parsed as clauses in expression context, and a block body after `->` or a contract; bullet
+  lists as one `BulletList` node; `box` patterns; `pub (crate::A, u8)` in tuple structs; `args: ...`;
+  `Self` patterns; attributed, `ref`, and `name @ pattern` parameters in `RustParam`.
+- **Tests:** the edit grid inserts, deletes, and replaces tokens, delimiters included, at every
+  position of 28 kinds of item before 21 kinds of next item in three contexts: 539,280 cases. The next
+  item is either exactly what it was (458,598) or inside an uncertain region with a diagnostic
+  (80,682); none is wrong but exact. The grid found a crash and two pairing errors in these fixes
+  while they were written.
+
+Results: all 56 parser tests pass. Corpus and bundles 0 errors; parity 51,120 functions, 0 failures;
+Verus at the pin unchanged at 70 of 288 files with errors (Phase 2 syntax). Against `syn` and
+`verus_syn` on the reviewer's five lists (62,578 files; those either parser rejects are skipped):
+3,328,721 items, none missing, with no difference in names, ends, parameters, or return types. The 783
+items we find and its dump does not are all inside constant initializers, which the dump skips.

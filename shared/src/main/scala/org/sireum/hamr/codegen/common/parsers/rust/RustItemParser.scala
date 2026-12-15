@@ -15,26 +15,18 @@ import org.sireum.message.Reporter
   *
   * Recovery envelope (§4): damage inside a matched group is confined to that group. An unclosed
   * opener makes the rest of its enclosing group an `Uncertain` region; an item starting in it, or
-  * whose own extent runs into it, is flagged `uncertain`. A function signature that does not reach
-  * a body or `;` resynchronizes at the next item boundary. */
+  * whose own extent runs into it, is flagged `uncertain`. Headers are parsed by
+  * `RustBodyParser.itemHead` for items at every level; where a required part is missing, the item
+  * ends at its own terminator or the start of the next item, whichever is first, with a diagnostic
+  * and a recovered region, so it never swallows its successor. */
 object RustItemParser {
 
   val kind: String = "RustItemParser"
-
-  /** Spec keywords that start a clause after a signature (§5.3) or inside `#[verus_spec]`. */
-  val specKeywords: ISZ[String] = ISZ("requires", "recommends", "ensures", "default_ensures", "returns",
-    "decreases", "opens_invariants", "no_unwind", "invariant", "invariant_except_break", "invariant_ensures",
-    "with", "by", "atomically")
 
   /** clauses whose entries are plain expressions (the rest have their own grammar, §5.5, e.g.
     * `recommends … via f`) */
   val listClauses: ISZ[String] = ISZ("requires", "ensures", "default_ensures", "returns",
     "invariant", "invariant_except_break", "invariant_ensures")
-
-  val itemStartKeywords: ISZ[String] = ISZ("fn", "struct", "enum", "union", "impl", "trait", "mod", "use",
-    "extern", "const", "static", "type", "pub", "macro_rules", "verus", "unsafe", "async", "spec", "proof",
-    "exec", "axiom", "open", "closed", "uninterp", "broadcast", "assume_specification", "global", "tracked",
-    "ghost")
 
   val syntheticIds: ISZ[String] = ISZ("AADL_Requirement", "Monitor_Requirement")
 
@@ -119,6 +111,28 @@ object RustItemParser {
     return r.toIS
   }
 
+  /** For each stray closer (unmatched in `m`), the index of the first token of its enclosing group:
+    * the one after the nearest matched opener around it, or the first of the file. Linear. */
+  @pure def strayClosers(tokens: ISZ[RustToken], m: ISZ[Z]): ISZ[(Z, Z)] = {
+    val r = Buffer.create[(Z, Z)]()
+    val stack = Buffer.createWithCapacity[Z](64, 0)
+    var i: Z = 0
+    while (i < tokens.size) {
+      val t = tokens(i)
+      if (m(i) >= 0 && isOpener(t)) {
+        stack.append(i)
+      } else if (m(i) >= 0 && isCloser(t)) {
+        if (stack.size > 0) {
+          stack.len = stack.size - 1
+        }
+      } else if (isCloser(t)) {
+        r.append((i, if (stack.size > 0) stack.data(stack.size - 1) + 1 else 0))
+      }
+      i = i + 1
+    }
+    return r.toIS
+  }
+
   @strictpure def trimmed(s: String): String = CommentMeta.trimmed(s)
 
   @pure def firstWordAndRest(s: String): (String, String) = {
@@ -182,6 +196,13 @@ object RustItemParser {
       diff(u._1) = diff(u._1) + 1
       diff(u._2 + 1) = diff(u._2 + 1) - 1
     }
+    // a stray closer makes what precedes it in its group uncertain: an opener may be missing there, or
+    // an earlier closer may have ended the wrong group
+    val strays = strayClosers(toks.tokens, m)
+    for (u <- strays) {
+      diff(u._2) = diff(u._2) + 1
+      diff(u._1 + 1) = diff(u._1 + 1) - 1
+    }
     val covered = MSZ.create[Z](n + 1, 0)
     var run: Z = 0
     var acc: Z = 0
@@ -196,7 +217,7 @@ object RustItemParser {
     }
     covered(n) = acc
     val unclosedSorted = ops.ISZOps(unclosed).sortWith((x: (Z, Z), y: (Z, Z)) => x._1 < y._1)
-    val p = RustItemParser(toks = toks, matchIdx = m, markerIndex = MarkerIndex.create(markers), reporter = reporter,
+    val p = RustItemParser(stream = RustStream.create(toks, m, unclosedSorted), markerIndex = MarkerIndex.create(markers), reporter = reporter,
       limits = limits, covered = covered.toIS, unclosed = unclosedSorted, errors = 0, opaque = 0, docIds = Buffer.create[GumboDocId](),
       regions = regions, scopeCount = 0)
     // unmatched delimiters: reported once each
@@ -206,14 +227,12 @@ object RustItemParser {
       val endOff = toks.tokens(u._2).span.end
       p.regions.append(Region(RegionKind.Uncertain, Span(t.span.offset, endOff - t.span.offset), st"unclosed '${t.text}'".render))
     }
-    i = 0
-    while (i < n) {
-      val t = toks.tokens(i)
-      if (m(i) < 0 && isCloser(t)) {
-        p.error(i, s"Unmatched '${t.text}'")
-        p.regions.append(Region(RegionKind.Recovered, t.span, st"unmatched '${t.text}'".render))
-      }
-      i = i + 1
+    for (u <- strays) {
+      val t = toks.tokens(u._1)
+      p.error(u._1, s"Unmatched '${t.text}'")
+      p.regions.append(Region(RegionKind.Recovered, t.span, st"unmatched '${t.text}'".render))
+      val from = toks.tokens(u._2).span.offset
+      p.regions.append(Region(RegionKind.Uncertain, Span(from, t.span.end - from), st"unmatched '${t.text}'".render))
     }
     val items = p.parseItems(start = 0, end = n - 1, modPath = ISZ(), verus = F, uncertain = F, depth = 0)
     return RustIndex(source = toks.source, tokens = toks, items = items, markers = markers, placeholders = meta.placeholders,
@@ -286,8 +305,7 @@ object MarkerIndex {
   }
 }
 
-@record class RustItemParser(val toks: RustTokens,
-                             val matchIdx: ISZ[Z],
+@record class RustItemParser(val stream: RustStream,
                              val markerIndex: MarkerIndex,
                              val reporter: Reporter,
                              val limits: ParserLimits,
@@ -331,133 +349,42 @@ object MarkerIndex {
   }
 
   @pure def tok(i: Z): RustToken = {
-    val ts = toks.tokens
-    return if (i < ts.size) ts(i) else ts(ts.size - 1)
+    return stream.tok(i)
   }
 
   @pure def isP(i: Z, p: String): B = {
-    return tok(i).isPunct(p)
+    return stream.isP(i, p)
   }
 
   @pure def isId(i: Z, name: String): B = {
-    return tok(i).isIdent(name)
+    return stream.isId(i, name)
   }
 
   @pure def spanOf(a: Z, b: Z): Span = {
-    if (b <= a) {
-      return Span(tok(a).span.offset, 0)
-    }
-    val first = tok(a).span
-    val last = tok(b - 1).span
-    return Span(first.offset, last.offset + last.length - first.offset)
+    return stream.spanOf(a, b)
   }
 
   @pure def textOf(a: Z, b: Z): String = {
-    return toks.source.text(spanOf(a, b))
+    return stream.textOf(a, b)
   }
 
-  /** index just past the token tree starting at `i`, never beyond `limit` */
   @pure def skipTree(i: Z, limit: Z): Z = {
-    if (RustItemParser.isOpener(tok(i))) {
-      val m = matchIdx(i)
-      return if (m >= 0 && m < limit) m + 1 else limit
-    }
-    return i + 1
-  }
-
-  /** index of the closer for the opener at `i`, or `limit` when unclosed within `limit` */
-  @pure def closeOf(i: Z, limit: Z): Z = {
-    val m = matchIdx(i)
-    return if (m >= 0 && m < limit) m else limit
-  }
-
-  /** index just past a generic list `<…>` starting at `i` (which must be `<`) */
-  @pure def skipAngles(i: Z, limit: Z): Z = {
-    var depth: Z = 0
-    var k = i
-    while (k < limit) {
-      val t = tok(k)
-      if (t.kind == RustTokenKind.Punct) {
-        if (t.text == "<") {
-          depth = depth + 1
-        } else if (t.text == "<<") {
-          depth = depth + 2
-        } else if (t.text == ">") {
-          // the lexer splits `>>`, `>=`, `>>=`, so a closer is always one `>`
-          depth = depth - 1
-        } else if (t.text == ";" || t.text == "{") {
-          return k
-        }
-      }
-      k = skipTree(k, limit)
-      if (depth <= 0) {
-        return k
-      }
-    }
-    return k
+    return stream.skipTree(i, limit)
   }
 
   def error(i: Z, msg: String): Unit = {
+    report(tok(i).span, RustItemParser.kind, msg)
+  }
+
+  /** Count every error and report the first `limits.maxReported`: a reporter copies its list on each
+    * report, so reporting all of them in a hopeless file would take quadratic time. */
+  def report(span: Span, kind: String, msg: String): Unit = {
     errors = errors + 1
-    reporter.error(Some(toks.source.pos(tok(i).span)), RustItemParser.kind, msg)
-  }
-
-  @pure def isItemBoundary(i: Z): B = {
-    val t = tok(i)
-    if (t.kind == RustTokenKind.Eof) {
-      return T
+    if (errors <= limits.maxReported) {
+      reporter.error(Some(stream.toks.source.pos(span)), kind, msg)
+    } else if (errors == limits.maxReported + 1) {
+      reporter.error(Some(stream.toks.source.pos(span)), kind, s"More than ${limits.maxReported} errors; the rest are only counted")
     }
-    if (t.isPunct("#")) {
-      return T
-    }
-    return t.kind == RustTokenKind.Ident && ops.ISZOps(RustItemParser.itemStartKeywords).contains(t.text)
-  }
-
-  /** Split `[a, b)` at top-level `sep` tokens; angle brackets count as nesting when `angles`. */
-  @pure def splitTop(a: Z, b: Z, sep: String, angles: B): ISZ[(Z, Z)] = {
-    val r = Buffer.create[(Z, Z)]()
-    var start = a
-    var depth: Z = 0
-    var k = a
-    while (k < b) {
-      val t = tok(k)
-      if (depth == 0 && t.isPunct(sep)) {
-        r.append((start, k))
-        start = k + 1
-        k = k + 1
-      } else {
-        if (angles && t.kind == RustTokenKind.Punct) {
-          if (t.text == "<") {
-            depth = depth + 1
-          } else if (t.text == "<<") {
-            depth = depth + 2
-          } else if (t.text == ">" && depth > 0) {
-            depth = depth - 1
-          }
-        }
-        k = skipTree(k, b)
-      }
-    }
-    if (start < b) {
-      r.append((start, b))
-    }
-    return r.toIS
-  }
-
-  /** first index in `[a, b)` of a top-level token satisfying the keyword/punct test, or `b` */
-  @pure def findTop(a: Z, b: Z, words: ISZ[String], puncts: ISZ[String]): Z = {
-    var k = a
-    while (k < b) {
-      val t = tok(k)
-      if (t.kind == RustTokenKind.Ident && ops.ISZOps(words).contains(t.text)) {
-        return k
-      }
-      if (t.kind == RustTokenKind.Punct && ops.ISZOps(puncts).contains(t.text)) {
-        return k
-      }
-      k = skipTree(k, b)
-    }
-    return b
   }
 
   @pure def markerAt(offset: Z): Option[String] = {
@@ -485,12 +412,12 @@ object MarkerIndex {
     var k = a
     var done = F
     while (k < b && !done) {
-      val tr = toks.trivia(k)
-      if (!last && found.nonEmpty && k > a && toks.trivia(k - 1).span.end != tr.span.offset) {
+      val tr = stream.toks.trivia(k)
+      if (!last && found.nonEmpty && k > a && stream.toks.trivia(k - 1).span.end != tr.span.offset) {
         // a token separates this trivia from the first id's comment: its description has ended
         done = T
       } else if (tr.kind == TriviaKind.LineComment) {
-        val raw = RustItemParser.lineCommentBody(toks.source, tr)
+        val raw = RustItemParser.lineCommentBody(stream.toks.source, tr)
         val body = RustItemParser.trimmed(raw)
         val meta = RustItemParser.metaBody(raw)
         val (w, rest): (String, String) = meta match {
@@ -532,168 +459,30 @@ object MarkerIndex {
     }
   }
 
-  /** Parse spec clauses starting at `k` (a spec keyword) up to `limit`. In macro form a top-level
-    * `{` that does not continue an expression ends the specs (it is the body). Returns the clauses
-    * and the index where scanning stopped. */
-  def parseSpecs(k0: Z, limit: Z, form: SpecForm.Type, depth: Z): (ISZ[Clause], Z) = {
-    val clauses = Buffer.create[Clause]()
-    var k = k0
-    var stop = F
-    while (!stop && k < limit && tok(k).kind == RustTokenKind.Ident &&
-      ops.ISZOps(RustItemParser.specKeywords).contains(tok(k).text)) {
-      val kw = tok(k).text
-      val kwSpan = tok(k).span
-      k = k + 1
-      if (kw == "by" || kw == "atomically") {
-        // prover `by(…)`; atomic spec `atomically (…) { … }`
-        while (k < limit && RustItemParser.isOpener(tok(k))) {
-          k = skipTree(k, limit)
+  /** The clauses `heads` with their GUMBO ids and markers (§5.4). A synthetic id labels the entries
+    * after it until the next id or marker line. */
+  def clausesOf(heads: ISZ[ClauseHead], form: SpecForm.Type): ISZ[Clause] = {
+    val r = Buffer.create[Clause]()
+    for (h <- heads) {
+      val entries = Buffer.create[ClauseEntry]()
+      var active: Option[GumboId] = None()
+      for (e <- h.entries) {
+        val (gOpt, sawMarker) = gumboComment(e._1, e._2)
+        if (sawMarker) {
+          active = None()
         }
-      } else {
-        val entries = Buffer.create[ClauseEntry]()
-        var active: Option[GumboId] = None()
-        var moreEntries = T
-        while (moreEntries && !stop && k < limit) {
-          val entryStart = k
-          if (isSpecKeyword(k) || isP(k, ";")) {
-            // an empty clause before the next one, or a trailing comma before a bodyless `;`
-          } else if (form == SpecForm.Macro && isP(k, "{") && !isP(skipTree(k, limit), ",")) {
-            // an empty clause before the body (a bare `{…},` entry is an expression)
-            stop = T
-          } else if (!ops.ISZOps(RustItemParser.listClauses).contains(kw)) {
-            // a clause with its own grammar (`with`, `recommends … via`, `decreases … when … via`,
-            // `opens_invariants`, `no_unwind when`): Phase 2 parses it; its extent is scanned
-            k = scanEntryEnd(entryStart, limit, form)
-            if (form == SpecForm.Macro && isP(k, "{")) {
-              stop = T
-            }
-          } else {
-            // §5.4: an entry of a list-shaped clause is one expression (struct literals excluded,
-            // as in Verus); its end is where expression parsing stops, so commas inside generic
-            // arguments or groups never split it
-            val (e, diags, regs) = RustBodyParser.exprEndAt(toks = toks, matchIdx = matchIdx, i = k, end = limit,
-              verus = T, depth0 = depth, limits = limits)
-            val boundary = e >= limit || isP(e, ",") || isP(e, ";") || isSpecKeyword(e) ||
-              (form == SpecForm.Macro && isP(e, "{"))
-            if (diags.isEmpty && boundary) {
-              k = e
-            } else {
-              // recovery: report, then resynchronize at the next `,`, `;`, clause keyword, or body
-              reportAll(diags)
-              for (r <- regs) {
-                regions.append(r)
-              }
-              if (diags.isEmpty) {
-                error(e, s"Unexpected '${textOf(e, e + 1)}' in a clause entry")
-              }
-              val r0: Z = if (diags.isEmpty) e else k
-              k = scanEntryEnd(entryStart, limit, form)
-              if (k > r0) {
-                regions.append(Region(RegionKind.Recovered, spanOf(r0, k), "clause entry"))
-              }
-            }
-            if (form == SpecForm.Macro && isP(k, "{")) {
-              stop = T
-            }
-          }
-          if (k > entryStart) {
-            val (gOpt, sawMarker) = gumboComment(entryStart, k)
-            if (sawMarker) {
-              active = None()
-            }
-            val g: Option[GumboId] = gOpt match {
-              case Some(gid) =>
-                active = if (gid.synthetic) Some(gid) else None()
-                gOpt
-              case _ => active
-            }
-            val sp = spanOf(entryStart, k)
-            entries.append(ClauseEntry(span = sp, gumboOpt = g, markerOpt = markerAt(sp.offset)))
-          }
-          if (!stop && k < limit && tok(k).isPunct(",")) {
-            k = k + 1
-            val nt = tok(k)
-            // a block after the comma is the body, unless a comma follows it: `{…},` is an entry
-            val atBody = form == SpecForm.Macro && nt.isPunct("{") && !isP(skipTree(k, limit), ",")
-            if (k >= limit || isSpecKeyword(k) || atBody) {
-              // a trailing comma before the next clause, the end, or the body
-              if (atBody) {
-                stop = T
-              }
-              moreEntries = F
-            }
-          } else {
-            moreEntries = F
-          }
+        val g: Option[GumboId] = gOpt match {
+          case Some(gid) =>
+            active = if (gid.synthetic) Some(gid) else None()
+            gOpt
+          case _ => active
         }
-        clauses.append(Clause(keyword = kw, form = form, keywordSpan = kwSpan, entries = entries.toIS))
+        val sp = spanOf(e._1, e._2)
+        entries.append(ClauseEntry(span = sp, gumboOpt = g, markerOpt = markerAt(sp.offset)))
       }
-      if (k < limit && tok(k).isPunct(";")) {
-        stop = T
-      }
+      r.append(Clause(keyword = tok(h.keyword).text, form = form, keywordSpan = tok(h.keyword).span, entries = entries.toIS))
     }
-    return (clauses.toIS, k)
-  }
-
-  @pure def isSpecKeyword(k: Z): B = {
-    val t = tok(k)
-    return t.kind == RustTokenKind.Ident && ops.ISZOps(RustItemParser.specKeywords).contains(t.text)
-  }
-
-  /** Recovery for a clause entry that does not parse as an expression: the token scan of the
-    * Phase 0 spike, to the next top-level `,`, `;`, clause keyword, or (macro form) the body's `{`
-    * (a `{` after an operator or control keyword continues the entry). */
-  @pure def scanEntryEnd(entryStart: Z, limit: Z, form: SpecForm.Type): Z = {
-    var k = entryStart
-    var pendingCtl: Z = 0
-    while (k < limit) {
-      val t = tok(k)
-      if (t.isPunct(",") || t.isPunct(";")) {
-        return k
-      } else if (t.kind == RustTokenKind.Ident && k > entryStart &&
-        ops.ISZOps(RustItemParser.specKeywords).contains(t.text) && t.text != "by" && t.text != "with") {
-        return k
-      } else if (form == SpecForm.Macro && t.isPunct("{")) {
-        val prev = tok(k - 1)
-        val continues = (k == entryStart && isP(skipTree(k, limit), ",")) ||
-          (k > entryStart && pendingCtl > 0) ||
-          (k > entryStart && prev.kind == RustTokenKind.Punct && !(prev.text == ")" || prev.text == "]" || prev.text == "}" || prev.text == "?" || prev.text == "@")) ||
-          (k > entryStart && prev.kind == RustTokenKind.Ident && (prev.text == "else" || prev.text == "unsafe" || prev.text == "loop" || prev.text == "proof"))
-        if (!continues) {
-          return k
-        }
-        if (pendingCtl > 0) {
-          pendingCtl = pendingCtl - 1
-        }
-        k = skipTree(k, limit)
-      } else {
-        if (t.kind == RustTokenKind.Ident && (t.text == "if" || t.text == "match" || t.text == "while" || t.text == "for")) {
-          pendingCtl = pendingCtl + 1
-        }
-        k = skipTree(k, limit)
-      }
-    }
-    return k
-  }
-
-  /** the clauses inside `#[verus_spec(…)]` whose `(` is at index `open` */
-  def attrSpecs(open: Z, attrClose: Z, depth: Z): ISZ[Clause] = {
-    // bounded by the attribute's own `]`, so an unbalanced `(` cannot run past the attribute
-    val close = closeOf(open, attrClose)
-    var k = open + 1
-    // named return `r =>`, or typed `r: T =>`
-    if (tok(k).isIdentLike && isP(k + 1, "=>")) {
-      k = k + 2
-    } else if (tok(k).isIdentLike && isP(k + 1, ":")) {
-      val arrow = findTop(a = k + 2, b = close, words = ISZ(), puncts = ISZ("=>"))
-      if (arrow < close && arrow == skipTree(k + 2, close)) {
-        k = arrow + 1
-      }
-    }
-    if (k < close && tok(k).kind == RustTokenKind.Ident && ops.ISZOps(RustItemParser.specKeywords).contains(tok(k).text)) {
-      return parseSpecs(k, close, SpecForm.Attribute, depth)._1
-    }
-    return ISZ()
+    return r.toIS
   }
 
   /** GUMBOX / contracts.rs doc ids in the leading trivia of token `i`, owned by `owner` */
@@ -703,9 +492,9 @@ object MarkerIndex {
     var k = tok(first).triviaStart
     val kEnd = tok(last).triviaEnd
     while (k < kEnd) {
-      val tr = toks.trivia(k)
+      val tr = stream.toks.trivia(k)
       if (tr.kind == TriviaKind.DocBlockComment) {
-        val text = toks.source.text(tr.span)
+        val text = stream.toks.source.text(tr.span)
         val lines = ops.StringOps(text).split((c: C) => c == '\n')
         var section: String = ""
         var li: Z = 0
@@ -750,487 +539,27 @@ object MarkerIndex {
     }
   }
 
-  /** Parse the items in `[start, end)`. */
-  def parseItems(start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, depth: Z): ISZ[RustItem] = {
-    if (depth > limits.maxNesting) {
-      // §4: a documented nesting limit; deeper input is one opaque region, never a stack overflow
-      error(start, s"Item nesting deeper than ${limits.maxNesting}")
-      regions.append(Region(RegionKind.Opaque, spanOf(start, end), "nesting limit"))
-      return ISZ()
-    }
-    val items = Buffer.create[RustItem]()
-    var i = start
-    while (i < end && tok(i).kind != RustTokenKind.Eof) {
-      val itemStart = i
-      val itemsBefore = items.size
-      var transparent = F
-      val attrsB = Buffer.create[RustAttr]()
-      val attrClausesB = Buffer.create[Clause]()
-      // attributes
-      var moreAttrs = T
-      while (moreAttrs && i < end && isP(i, "#")) {
-        val inner = isP(i + 1, "!")
-        val br: Z = if (inner) i + 2 else i + 1
-        if (isP(br, "[")) {
-          val cl = closeOf(br, end)
-          val pathEnd = findTop(a = br + 1, b = cl, words = ISZ(), puncts = ISZ("(", "[", "=", "{"))
-          val path = textOf(br + 1, pathEnd)
-          attrsB.append(RustAttr(path = path, span = spanOf(i, cl + 1), isInner = inner))
-          if (path == "verus_spec" && pathEnd < cl && isP(pathEnd, "(")) {
-            for (c <- attrSpecs(pathEnd, cl, depth)) {
-              attrClausesB.append(c)
-            }
-          }
-          i = if (cl < end) cl + 1 else end
-        } else {
-          moreAttrs = F
-        }
-      }
-      val attrs = attrsB.toIS
-      val attrSpecClauses = attrClausesB.toIS
-      if (i < end && attrs.nonEmpty && ops.ISZOps(attrs).forall((a: RustAttr) => a.isInner) && !isItemBoundary(i) && tok(i).kind == RustTokenKind.Eof) {
-        // only inner attributes left
-        i = end
-      } else if (i < end) {
-        // visibility
-        var vis: String = ""
-        if (isId(i, "pub")) {
-          val vs = i
-          i = i + 1
-          if (isP(i, "(") && (isId(i + 1, "crate") || isId(i + 1, "super") || isId(i + 1, "self") || isId(i + 1, "in"))) {
-            i = skipTree(i, end)
-          }
-          vis = textOf(vs, i)
-        }
-        // qualifiers (Rust and Verus)
-        var quals = ISZ[String]()
-        var moreQuals = T
-        while (moreQuals && i < end) {
-          val t = tok(i)
-          val w = t.text
-          val isVerusMode = w == "open" || w == "closed" || w == "uninterp" || w == "spec" || w == "proof" ||
-            w == "exec" || w == "axiom" || w == "tracked" || w == "ghost"
-          if (t.kind != RustTokenKind.Ident) {
-            moreQuals = F
-          } else if (w == "default" && tok(i + 1).kind == RustTokenKind.Ident) {
-            quals = quals :+ w
-            i = i + 1
-          } else if (w == "const" && (isId(i + 1, "fn") || isId(i + 1, "unsafe") || isId(i + 1, "async") || isId(i + 1, "extern"))) {
-            quals = quals :+ w
-            i = i + 1
-          } else if (w == "async" && !isP(i + 1, "{") && !isId(i + 1, "move")) {
-            quals = quals :+ w
-            i = i + 1
-          } else if (w == "unsafe" && !isP(i + 1, "{")) {
-            quals = quals :+ w
-            i = i + 1
-          } else if (w == "extern" && !isId(i + 1, "crate")) {
-            i = i + 1
-            if (tok(i).kind == RustTokenKind.Str || tok(i).kind == RustTokenKind.RawStr) {
-              quals = quals :+ st"extern ${textOf(i, i + 1)}".render
-              i = i + 1
-            } else {
-              quals = quals :+ "extern"
-            }
-          } else if (verus && (w == "open" || w == "closed" || w == "spec") && isP(i + 1, "(")) {
-            val e = skipTree(i + 1, end)
-            quals = quals :+ textOf(i, e)
-            i = e
-          } else if (verus && isVerusMode) {
-            quals = quals :+ w
-            i = i + 1
-          } else if (verus && w == "broadcast" && !isId(i + 1, "group") && !isId(i + 1, "use")) {
-            quals = quals :+ w
-            i = i + 1
-          } else if (w == "auto" && isId(i + 1, "trait")) {
-            quals = quals :+ w
-            i = i + 1
-          } else {
-            moreQuals = F
-          }
-        }
-        val kwIdx = i
-        val t = tok(i)
-        val docOwnerTok = itemStart
-        val proto = RustItem(kind = RustItemKind.Error, name = "", path = modPath, span = spanOf(itemStart, kwIdx + 1),
-          nameSpanOpt = None(), vis = vis, attrs = attrs, qualifiers = quals, params = ISZ(), retText = "",
-          bodySpanOpt = None(), clauses = ISZ(), fields = ISZ(), selfType = "", traitOpt = None(), children = ISZ(),
-          inVerus = verus, uncertain = uncertain, body = None())
-        if ((t.isIdent("struct") || t.isIdent("enum") || t.isIdent("trait") || t.isIdent("type") ||
-          t.isIdent("const") || t.isIdent("static")) && !hasName(i)) {
-          i = recover(itemStart, i, end)
-          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Error, name = "", nameSpanOpt = None(), endIdx = i))
-        } else if (t.isIdent("fn")) {
-          val (item, next) = parseFn(kwIdx = kwIdx, end = end, item0 = mk(proto = proto, itemStart = itemStart, k = RustItemKind.Fn, name = "", nameSpanOpt = None(), endIdx = kwIdx + 1), verus = verus, depth = depth)
-          val fn = item(clauses = attrSpecClauses ++ item.clauses)
-          collectDocIds(first = docOwnerTok, last = kwIdx, owner = fn.path)
-          items.append(fn)
-          i = next
-        } else if (t.isIdent("struct") || t.isIdent("enum") || (t.isIdent("union") && tok(i + 1).isIdentLike)) {
-          val (item, next) = parseAdt(kwIdx, end, mk(proto = proto, itemStart = itemStart, k = RustItemKind.Struct, name = "", nameSpanOpt = None(), endIdx = kwIdx + 1))
-          items.append(item)
-          i = next
-        } else if (t.isIdent("impl")) {
-          val (item, next) = parseImpl(kwIdx = kwIdx, end = end, item0 = mk(proto = proto, itemStart = itemStart, k = RustItemKind.Impl, name = "", nameSpanOpt = None(), endIdx = kwIdx + 1),
-            modPath = modPath, verus = verus, depth = depth)
-          items.append(item)
-          i = next
-        } else if (t.isIdent("trait")) {
-          val nameIdx = kwIdx + 1
-          val name = tok(nameIdx).text
-          val br = findRequired(from = kwIdx, a = nameIdx + 1, b = end, puncts = ISZ("{", ";"), what = "trait header")
-          if (br < end && isP(br, "{")) {
-            val cl = closeOf(br, end)
-            val unc = uncertain || matchIdx(br) < 0
-            val children = parseItems(start = br + 1, end = cl, modPath = modPath :+ name, verus = verus, uncertain = unc, depth = depth + 1)
-            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Trait, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = cl + 1)(children = children, uncertain = unc,
-              bodySpanOpt = Some(spanOf(br, cl + 1))))
-            i = if (cl < end) cl + 1 else end
-          } else {
-            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Trait, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = pastSemi(br, end)))
-            i = pastSemi(br, end)
-          }
-        } else if (t.isIdent("mod") && tok(i + 1).isIdentLike) {
-          val name = tok(i + 1).text
-          if (isP(i + 2, "{")) {
-            val cl = closeOf(i + 2, end)
-            val unc = uncertain || matchIdx(i + 2) < 0
-            val children = parseItems(start = i + 3, end = cl, modPath = modPath :+ name, verus = verus, uncertain = unc, depth = depth + 1)
-            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = cl + 1)(children = children, uncertain = unc))
-            i = if (cl < end) cl + 1 else end
-          } else {
-            val next = pastSemi(findRequired(from = kwIdx, a = i + 2, b = end, puncts = ISZ(";"), what = "module declaration"), end)
-            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = next))
-            i = next
-          }
-        } else if (t.isIdent("use") || (t.isIdent("extern") && isId(i + 1, "crate")) ||
-          (t.isIdent("broadcast") && isId(i + 1, "use"))) {
-          val pathStart: Z = if (t.isIdent("use")) i + 1 else i + 2
-          val next = pastSemi(findRequired(from = kwIdx, a = pathStart, b = end, puncts = ISZ(";"), what = "use declaration"), end)
-          val k: RustItemKind.Type = if (t.isIdent("use")) RustItemKind.Use else if (t.isIdent("extern")) RustItemKind.ExternCrate else RustItemKind.BroadcastUse
-          items.append(mk(proto = proto, itemStart = itemStart, k = k, name = "", nameSpanOpt = None(), endIdx = next))
-          i = next
-        } else if (isP(i, "{") && ops.ISZOps(quals).exists((q: String) => ops.StringOps(q).startsWith("extern"))) {
-          val cl = closeOf(i, end)
-          val unc = uncertain || matchIdx(i) < 0
-          val children = parseItems(start = i + 1, end = cl, modPath = modPath, verus = verus, uncertain = unc, depth = depth + 1)
-          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.ExternBlock, name = "", nameSpanOpt = None(), endIdx = cl + 1)(children = children, uncertain = unc))
-          i = if (cl < end) cl + 1 else end
-        } else if (t.isIdent("const") || t.isIdent("static")) {
-          var nameIdx = i + 1
-          if (isId(nameIdx, "mut")) {
-            nameIdx = nameIdx + 1
-          }
-          val name = tok(nameIdx).text
-          val next = constEnd(kwIdx, nameIdx + 1, end)
-          items.append(mk(proto = proto, itemStart = itemStart, k = if (t.isIdent("const")) RustItemKind.Const else RustItemKind.Static, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = next))
-          i = next
-        } else if (t.isIdent("type")) {
-          val next = pastSemi(findRequired(from = kwIdx, a = i + 2, b = end, puncts = ISZ(";"), what = "type alias"), end)
-          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.TypeAlias, name = tok(i + 1).text, nameSpanOpt = Some(tok(i + 1).span), endIdx = next))
-          i = next
-        } else if (t.isIdent("macro_rules") && isP(i + 1, "!")) {
-          val name = tok(i + 2).text
-          var next = skipTree(i + 3, end)
-          if (isP(next, ";")) {
-            next = next + 1
-          }
-          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.MacroRules, name = name, nameSpanOpt = Some(tok(i + 2).span), endIdx = next))
-          i = next
-        } else if (t.isIdent("verus") && isP(i + 1, "!") && isP(i + 2, "{")) {
-          // verus! { … } is transparent: its items join this level, in Verus mode
-          val cl = closeOf(i + 2, end)
-          for (vi <- parseItems(start = i + 3, end = cl, modPath = modPath, verus = T,
-            uncertain = uncertain || matchIdx(i + 2) < 0, depth = depth + 1)) {
-            items.append(vi)
-          }
-          transparent = T
-          i = if (cl < end) cl + 1 else end
-        } else if (t.isIdent("broadcast") && isId(i + 1, "group")) {
-          val name = tok(i + 2).text
-          val br = findRequired(from = kwIdx, a = i + 3, b = end, puncts = ISZ("{", ";"), what = "broadcast group")
-          val next: Z = if (br < end && isP(br, "{")) skipTree(br, end) else pastSemi(br, end)
-          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.BroadcastGroup, name = name, nameSpanOpt = Some(tok(i + 2).span), endIdx = next))
-          i = next
-        } else if (t.isIdent("assume_specification")) {
-          val next = constEnd(kwIdx, i + 1, end)
-          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.AssumeSpecification, name = "", nameSpanOpt = None(), endIdx = next))
-          i = next
-        } else if (t.isIdentLike && (isP(i + 1, "!") || isP(i + 1, "::"))) {
-          // macro invocation `path!(…)` / `path! { … }`
-          var k = i
-          while (tok(k).isIdentLike && isP(k + 1, "::")) {
-            k = k + 2
-          }
-          if (tok(k).isIdentLike && isP(k + 1, "!") && RustItemParser.isOpener(tok(k + 2))) {
-            var next = skipTree(k + 2, end)
-            if (isP(next, ";")) {
-              next = next + 1
-            }
-            opaque = opaque + 1
-            regions.append(Region(RegionKind.Opaque, spanOf(i, next), "macro invocation"))
-            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.MacroCall, name = textOf(i, k + 1), nameSpanOpt = None(), endIdx = next))
-            i = next
-          } else {
-            i = recover(itemStart, i, end)
-            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Error, name = "", nameSpanOpt = None(), endIdx = i))
-          }
-        } else if (isP(i, ";")) {
-          i = i + 1
-        } else {
-          i = recover(itemStart, i, end)
-          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Error, name = "", nameSpanOpt = None(), endIdx = i))
-        }
-      }
-      if (i <= itemStart) {
-        // every iteration must advance (§4)
-        i = itemStart + 1
-      }
-      // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
-      // never presented as exact
-      // (the items of a transparent `verus!` block were checked individually)
-      var ii = itemsBefore
-      while (!transparent && ii < items.size) {
-        val it = items.data(ii)
-        if (!it.uncertain && itemUncertain(itemStart, i)) {
-          items.data(ii) = it(uncertain = T)
-        }
-        ii = ii + 1
-      }
-    }
-    return items.toIS
-  }
-
-  /** A token that can only start an item, at the top level of an item's header or tail: unlike
-    * `isItemBoundary`, never a token that types and expressions also use (`fn(u8)`, `impl Tr`,
-    * `unsafe { … }`, `const`). */
-  @pure def isStrongItemStart(i: Z): B = {
-    val t = tok(i)
-    if (t.kind != RustTokenKind.Ident) {
-      return F
-    }
-    val w = t.text
-    if (w == "fn" || w == "struct" || w == "enum" || w == "trait" || w == "mod" || w == "type" || w == "static") {
-      return tok(i + 1).isIdentLike
-    }
-    if (w == "use") {
-      return tok(i + 1).isIdentLike || isP(i + 1, "::") || isP(i + 1, "{")
-    }
-    return w == "pub" || ((w == "macro_rules" || w == "verus") && isP(i + 1, "!"))
-  }
-
-  /** the first top-level token in `[a, b)` that is one of `words` or `puncts`, or an unmistakable
-    * start of the next item (§4: damage never swallows the next item); `b` if none */
-  @pure def scanHeader(a: Z, b: Z, words: ISZ[String], puncts: ISZ[String]): Z = {
-    var k = a
-    while (k < b) {
-      val t = tok(k)
-      if ((t.kind == RustTokenKind.Ident && ops.ISZOps(words).contains(t.text)) ||
-        (t.kind == RustTokenKind.Punct && ops.ISZOps(puncts).contains(t.text)) || isStrongItemStart(k)) {
-        return k
-      }
-      k = skipTree(k, b)
-    }
-    return b
-  }
-
-  /** `scanHeader` for a required punctuation token of `what`: when it is missing, that is diagnosed
-    * and `[from, result)` is recorded as recovered */
-  def findRequired(from: Z, a: Z, b: Z, puncts: ISZ[String], what: String): Z = {
-    val k = scanHeader(a, b, ISZ(), puncts)
-    if (k >= b || tok(k).kind != RustTokenKind.Punct) {
-      missing(from, k, st"${(for (p <- puncts) yield st"'$p'", " or ")}".render, what)
-    }
-    return k
-  }
-
-  def missing(from: Z, k: Z, expected: String, what: String): Unit = {
-    error(k, s"Expected $expected in $what")
-    if (k > from) {
-      regions.append(Region(RegionKind.Recovered, spanOf(from, k), what))
-    }
-  }
-
-  /** just past the `;` at `k`, or `k` itself when there is none there */
-  @pure def pastSemi(k: Z, end: Z): Z = {
-    return if (k < end && isP(k, ";")) k + 1 else k
-  }
-
-  /** whether the item keyword at `i` is followed by a name (after `mut` for a static) */
-  @pure def hasName(i: Z): B = {
-    val n: Z = if (isId(i, "static") && isId(i + 1, "mut")) i + 2 else i + 1
-    return tok(n).isIdentLike && !isStrongItemStart(n)
-  }
-
-  @pure def mk(proto: RustItem, itemStart: Z, k: RustItemKind.Type, name: String, nameSpanOpt: Option[Span], endIdx: Z): RustItem = {
-    return proto(kind = k, name = name, path = if (name == "") proto.path else proto.path :+ name,
-      span = spanOf(itemStart, endIdx), nameSpanOpt = nameSpanOpt)
-  }
-
-  /** error recovery: report, then skip token trees to the next item boundary at this level */
-  def recover(itemStart: Z, at: Z, end: Z): Z = {
-    error(at, s"Expected an item, found '${textOf(at, at + 1)}'")
-    val r = recoverEnd(itemStart, at, end)
-    regions.append(Region(RegionKind.Recovered, spanOf(itemStart, r), "item recovery"))
-    return r
-  }
-
-  @pure def recoverEnd(itemStart: Z, at: Z, end: Z): Z = {
-    var k = skipTree(at, end)
-    var done = F
-    while (!done && k < end) {
-      if (isP(k - 1, ";") || isItemBoundary(k)) {
-        done = T
-      } else {
-        k = skipTree(k, end)
-      }
-    }
-    return if (k <= itemStart) itemStart + 1 else k
-  }
-
-  /** end of a const/static/assume_specification item: after its `;`, or after a block body that is
-    * not followed by `;` (Verus `exec const C: T ensures E { … }`); a missing end is diagnosed */
-  def constEnd(from: Z, a: Z, end: Z): Z = {
-    var k = a
-    var sawEq = F
-    while (k < end && !isStrongItemStart(k)) {
-      val t = tok(k)
-      if (t.isPunct(";")) {
-        return k + 1
-      }
-      if (t.isPunct("=")) {
-        sawEq = T
-      }
-      if (t.isPunct("{") && !sawEq) {
-        return pastSemi(skipTree(k, end), end)
-      }
-      k = skipTree(k, end)
-    }
-    missing(from, k, "';'", "constant or specification item")
-    return k
-  }
-
-  /** The end of a damaged function signature from `k` (§4): this item's `;` or body `{`, but never
-    * past the next item boundary, which may be at `k` itself (`fn a() fn b() {}` keeps `b`). */
-  def resyncFn(k: Z, end: Z): Z = {
-    var r = k
-    while (r < end && !isP(r, ";") && !isP(r, "{") && !isItemBoundary(r)) {
-      r = skipTree(r, end)
-    }
-    if (r > k) {
-      regions.append(Region(RegionKind.Recovered, spanOf(k, r), "function signature"))
-    }
-    return r
-  }
-
-  def parseFn(kwIdx: Z, end: Z, item0: RustItem, verus: B, depth: Z): (RustItem, Z) = {
-    val nameIdx = kwIdx + 1
-    if (!tok(nameIdx).isIdentLike || isStrongItemStart(nameIdx)) {
-      error(nameIdx, "Expected a function name")
-      val r = resyncFn(nameIdx, end)
-      val e: Z = if (r < end && isP(r, "{")) skipTree(r, end) else pastSemi(r, end)
-      return (item0(kind = RustItemKind.Error, span = spanOf(kwIdx, e)), e)
-    }
-    val name = tok(nameIdx).text
-    var k = nameIdx + 1
-    if (isP(k, "<")) {
-      k = skipAngles(k, end)
-    }
-    val params = Buffer.create[RustParam]()
-    val paramRanges = Buffer.create[(Z, Z)]()
-    val sigOpen: Z = if (isP(k, "(")) k else nameIdx
-    if (isP(k, "(")) {
-      val cl = closeOf(k, end)
-      for (r <- splitTop(a = k + 1, b = cl, sep = ",", angles = T) if r._2 > r._1) {
-        params.append(param(r._1, r._2))
-        paramRanges.append(r)
-      }
-      k = if (cl < end) cl + 1 else end
-    } else {
-      error(k, s"Expected '(' after function name '$name'")
-    }
-    var retText: String = ""
-    if (isP(k, "->")) {
-      val (re, diags, regs) = RustBodyParser.returnTypeEndAt(toks = toks, matchIdx = matchIdx, i = k + 1, end = end,
-        verus = verus, depth0 = depth, limits = limits)
-      reportAll(diags)
-      for (r <- regs) {
-        regions.append(r)
-      }
-      retText = textOf(k + 1, re)
-      k = re
-    }
-    if (isId(k, "where")) {
-      k = scanHeader(k + 1, end, RustItemParser.specKeywords, ISZ("{", ";"))
-    }
-    var clauses = ISZ[Clause]()
-    if (verus && isSpecKeyword(k)) {
-      val (cs, next) = parseSpecs(k, end, SpecForm.Macro, depth)
-      clauses = cs
-      k = next
-    }
-    var bodyOpen: Z = -1
-    var next: Z = k
-    if (isP(k, "{")) {
-      bodyOpen = k
-    } else if (isP(k, ";")) {
-      next = k + 1
-    } else {
-      error(k, s"Expected a body or ';' for function '$name', found '${textOf(k, k + 1)}'")
-      val r = resyncFn(k, end)
-      if (r < end && isP(r, "{")) {
-        bodyOpen = r
-      } else {
-        next = pastSemi(r, end)
-      }
-    }
-    var bodyOpt: Option[Span] = None()
-    var unc: B = item0.uncertain
-    val nested = Buffer.create[RustItem]()
-    val bodyClose: Z = if (bodyOpen >= 0) closeOf(bodyOpen, end) else -1
-    if (bodyOpen >= 0) {
-      bodyOpt = Some(spanOf(bodyOpen, bodyClose + 1))
-      next = if (bodyClose < end) bodyClose + 1 else end
-      unc = unc || matchIdx(bodyOpen) < 0
-    }
-    // Phase 1: parameters (also of bodyless functions) and the body are parsed (§5.2, §5.5); items
-    // inside the body are parsed here as nested items, at the depth where the body parser met them
-    val br = RustBodyParser.parseFn(toks = toks, matchIdx = matchIdx, sigOpen = sigOpen, params = paramRanges.toIS,
-      bodyOpen = bodyOpen, bodyClose = bodyClose, sigEnd = next, verus = verus, scopeBase = scopeCount,
-      depth0 = depth, limits = limits)
-    scopeCount = scopeCount + br.scopes.size
-    reportAll(br.diagnostics)
-    for (r <- br.regions) {
-      regions.append(r)
-    }
-    for (r <- br.itemRanges) {
-      for (ni <- parseItems(start = r._1, end = r._2, modPath = item0.path :+ name, verus = verus,
-        uncertain = unc, depth = r._3)) {
-        nested.append(ni)
-      }
-    }
-    val item = item0(kind = RustItemKind.Fn, name = name, path = item0.path :+ name,
-      nameSpanOpt = Some(tok(nameIdx).span), params = params.toIS, retText = retText, bodySpanOpt = bodyOpt,
-      clauses = clauses, uncertain = unc, body = Some(br), children = nested.toIS)
-    return (item(span = Span(item0.span.offset, spanOf(kwIdx, next).end - item0.span.offset)), next)
-  }
-
   /** report diagnostics returned by a body parser */
   def reportAll(diags: ISZ[(Span, String)]): Unit = {
     for (d <- diags) {
-      errors = errors + 1
-      reporter.error(Some(toks.source.pos(d._1)), RustBodyParser.kind, d._2)
+      report(d._1, RustBodyParser.kind, d._2)
     }
   }
 
-  def param(a: Z, b: Z): RustParam = {
-    var s = a
+  def addRegions(rs: ISZ[Region]): Unit = {
+    for (r <- rs) {
+      regions.append(r)
+    }
+  }
+
+  def param(a: Z, b: Z, verus: B): RustParam = {
+    var s = stream.attrsEnd(a, b)
     var tracked = F
-    if (isId(s, "tracked")) {
+    if (verus && isId(s, "tracked") && s + 1 < b && !isP(s + 1, ":")) {
       tracked = T
       s = s + 1
     }
-    val colon = findTop(a = s, b = b, words = ISZ(), puncts = ISZ(":"))
+    val colon = stream.findPunct(s, b, ":")
     val patText = textOf(s, colon)
     val tyText: String = if (colon < b) textOf(colon + 1, b) else ""
     var nameSpanOpt: Option[Span] = None()
@@ -1241,51 +570,18 @@ object MarkerIndex {
         p = p + 1
       }
     }
+    if (isId(p, "ref")) {
+      p = p + 1
+    }
     if (isId(p, "mut")) {
       p = p + 1
     }
-    if (tok(p).isIdentLike && (p + 1 == colon || p + 1 == b)) {
+    // one name for the whole parameter, also in `whole @ (a, b)`
+    if (tok(p).isIdentLike && (p + 1 == colon || p + 1 == b || isP(p + 1, "@"))) {
       nameSpanOpt = Some(tok(p).span)
     }
     return RustParam(patternText = patText, typeText = tyText, tracked = tracked, span = spanOf(a, b),
       nameSpanOpt = nameSpanOpt)
-  }
-
-  def parseAdt(kwIdx: Z, end: Z, item0: RustItem): (RustItem, Z) = {
-    val kw = tok(kwIdx).text
-    val k0: RustItemKind.Type = if (kw == "enum") RustItemKind.Enum else if (kw == "union") RustItemKind.Union else RustItemKind.Struct
-    val nameIdx = kwIdx + 1
-    val name = tok(nameIdx).text
-    var k = nameIdx + 1
-    if (isP(k, "<")) {
-      k = skipAngles(k, end)
-    }
-    // a tuple struct's `(` follows the name/generics directly; otherwise skip a where clause
-    // (whose bounds may contain `Fn(u8)`) to the `{` or `;`
-    if (!isP(k, "(")) {
-      k = findRequired(from = kwIdx, a = k, b = end, puncts = ISZ("{", ";"), what = "type definition")
-    }
-    val fields = Buffer.create[RustField]()
-    var next: Z = k
-    if (isP(k, "{")) {
-      val cl = closeOf(k, end)
-      if (k0 != RustItemKind.Enum) {
-        for (r <- splitTop(a = k + 1, b = cl, sep = ",", angles = T) if r._2 > r._1) {
-          field(r._1, r._2) match {
-            case Some(f) => fields.append(f)
-            case _ =>
-          }
-        }
-      }
-      next = if (cl < end) cl + 1 else end
-    } else if (isP(k, "(")) {
-      next = pastSemi(findRequired(from = kwIdx, a = k, b = end, puncts = ISZ(";"), what = "tuple struct"), end)
-    } else if (isP(k, ";")) {
-      next = k + 1
-    }
-    val item = item0(kind = k0, name = name, path = item0.path :+ name, nameSpanOpt = Some(tok(nameIdx).span),
-      fields = fields.toIS)
-    return (item(span = Span(item0.span.offset, spanOf(kwIdx, next).end - item0.span.offset)), next)
   }
 
   def field(a: Z, b: Z): Option[RustField] = {
@@ -1313,38 +609,187 @@ object MarkerIndex {
     return None()
   }
 
-  def parseImpl(kwIdx: Z, end: Z, item0: RustItem, modPath: ISZ[String], verus: B, depth: Z): (RustItem, Z) = {
-    var k = kwIdx + 1
-    if (isP(k, "<")) {
-      k = skipAngles(k, end)
+  /** Parse the items in `[start, end)`. */
+  def parseItems(start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, depth: Z): ISZ[RustItem] = {
+    if (depth > limits.maxNesting) {
+      // §4: a documented nesting limit; deeper input is one opaque region, never a stack overflow
+      error(start, s"Item nesting deeper than ${limits.maxNesting}")
+      regions.append(Region(RegionKind.Opaque, spanOf(start, end), "nesting limit"))
+      return ISZ()
     }
-    if (isP(k, "!")) {
-      k = k + 1
+    val items = Buffer.create[RustItem]()
+    var i = start
+    while (i < end && tok(i).kind != RustTokenKind.Eof) {
+      val attrsEnd = stream.attrsEnd(i, end)
+      if (isP(attrsEnd, ";") && attrsEnd < end) {
+        i = attrsEnd + 1
+      } else if (attrsEnd >= end || tok(attrsEnd).kind == RustTokenKind.Eof) {
+        // only (inner) attributes are left
+        i = end
+      } else {
+        val (h, br) = RustBodyParser.itemHeadAt(stream = stream, i = i, end = end, verus = verus, scopeBase = scopeCount, depth0 = depth, limits = limits)
+        reportAll(br.diagnostics)
+        addRegions(br.regions)
+        if (h.verusBlock) {
+          // verus! { … } is transparent: its items join this level, in Verus mode
+          for (vi <- parseItems(start = h.bodyOpen + 1, end = stream.closeOf(h.bodyOpen, end), modPath = modPath, verus = T,
+            uncertain = uncertain || stream.matchIdx(h.bodyOpen) < 0, depth = depth + 1)) {
+            items.append(vi)
+          }
+        } else {
+          // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
+          // never presented as exact
+          val item = itemOf(h = h, init = br, start = i, end = end, modPath = modPath, verus = verus, uncertain = uncertain, depth = depth)
+          items.append(if (!item.uncertain && itemUncertain(i, h.end)) item(uncertain = T) else item)
+        }
+        i = h.end
+      }
     }
-    val br = findRequired(from = kwIdx, a = k, b = end, puncts = ISZ("{", ";"), what = "impl header")
-    val whereIdx = findTop(a = k, b = br, words = ISZ("where"), puncts = ISZ())
-    val forIdx = findTop(a = k, b = whereIdx, words = ISZ("for"), puncts = ISZ())
-    val (traitOpt, selfType): (Option[String], String) =
-      if (forIdx < whereIdx) (Some(textOf(k, forIdx)), textOf(forIdx + 1, whereIdx))
-      else (None(), textOf(k, whereIdx))
-    val seg: String = traitOpt match {
-      case Some(tr) => st"<$tr for $selfType>".render
-      case _ => st"<$selfType>".render
+    return items.toIS
+  }
+
+  /** The item with header `h`, starting at token `start`, its members and nested items included.
+    * `init` is what `itemHeadAt` found in the initializer of a constant. */
+  def itemOf(h: ItemHead, init: BodyResult, start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, depth: Z): RustItem = {
+    val attrs = Buffer.create[RustAttr]()
+    val clauses = Buffer.create[Clause]()
+    for (a <- h.attrs) {
+      val inner = isP(a._1 + 1, "!")
+      val br: Z = if (inner) a._1 + 2 else a._1 + 1
+      val close = stream.closeOf(br, a._2)
+      var pathEnd = br + 1
+      while (pathEnd < close && !isP(pathEnd, "(") && !isP(pathEnd, "[") && !isP(pathEnd, "=") && !isP(pathEnd, "{")) {
+        pathEnd = pathEnd + 1
+      }
+      val path = textOf(br + 1, pathEnd)
+      attrs.append(RustAttr(path = path, span = spanOf(a._1, a._2), isInner = inner))
+      if (path == "verus_spec" && pathEnd < close && isP(pathEnd, "(")) {
+        val (cs, diags, regs) = RustBodyParser.attrClausesAt(stream = stream, open = pathEnd, attrClose = close, depth0 = depth, limits = limits)
+        reportAll(diags)
+        addRegions(regs)
+        for (c <- clausesOf(cs, SpecForm.Attribute)) {
+          clauses.append(c)
+        }
+      }
     }
-    var children = ISZ[RustItem]()
-    var unc: B = item0.uncertain
-    var next: Z = br
-    var bodyOpt: Option[Span] = None()
-    if (isP(br, "{")) {
-      val cl = closeOf(br, end)
-      unc = item0.uncertain || matchIdx(br) < 0
-      children = parseItems(start = br + 1, end = cl, modPath = modPath :+ seg, verus = verus, uncertain = unc, depth = depth + 1)
-      bodyOpt = Some(spanOf(br, cl + 1))
-      next = if (cl < end) cl + 1 else end
-    } else {
-      next = pastSemi(br, end)
+    for (c <- clausesOf(h.clauses, SpecForm.Macro)) {
+      clauses.append(c)
     }
-    val item = item0(selfType = selfType, traitOpt = traitOpt, children = children, bodySpanOpt = bodyOpt, uncertain = unc)
-    return (item(span = Span(item0.span.offset, spanOf(kwIdx, next).end - item0.span.offset)), next)
+    var quals = ISZ[String]()
+    for (q <- h.quals) {
+      quals = quals :+ (if (isId(q._1, "extern") && q._2 > q._1 + 1) st"extern ${textOf(q._1 + 1, q._2)}".render else textOf(q._1, q._2))
+    }
+    val named = h.name >= 0 && h.kind != RustItemKind.MacroCall
+    val name: String = if (named) tok(h.name).text else if (h.kind == RustItemKind.MacroCall) textOf(h.keyword, h.name + 1) else ""
+    val path: ISZ[String] = if (name == "") modPath else modPath :+ name
+    val nameSpanOpt: Option[Span] = if (named) Some(tok(h.name).span) else None()
+    val hasBody = h.bodyOpen >= 0 && isP(h.bodyOpen, "{")
+    val unc = uncertain || (hasBody && stream.matchIdx(h.bodyOpen) < 0)
+    val close: Z = if (h.bodyOpen >= 0) stream.closeOf(h.bodyOpen, h.end) else h.end
+    val bodySpanOpt: Option[Span] = if (hasBody) Some(spanOf(h.bodyOpen, stream.skipTree(h.bodyOpen, h.end))) else None()
+    val params = Buffer.create[RustParam]()
+    val paramRanges = Buffer.create[(Z, Z)]()
+    if (h.paramsOpen >= 0) {
+      val (ranges, diags, regs) = RustBodyParser.membersAt(stream = stream, open = h.paramsOpen, close = h.paramsClose, verus = verus, depth0 = depth, limits = limits)
+      reportAll(diags)
+      addRegions(regs)
+      for (r <- ranges if r._2 > r._1) {
+        params.append(param(r._1, r._2, verus))
+        paramRanges.append(r)
+      }
+    }
+    val base = RustItem(kind = h.kind, name = name, path = path, span = spanOf(start, h.end), nameSpanOpt = nameSpanOpt,
+      vis = if (h.vis._2 > h.vis._1) textOf(h.vis._1, h.vis._2) else "", attrs = attrs.toIS, qualifiers = quals,
+      params = params.toIS, retText = if (h.ret._2 > h.ret._1) textOf(h.ret._1, h.ret._2) else "", bodySpanOpt = bodySpanOpt,
+      clauses = clauses.toIS, fields = ISZ(), selfType = "", traitOpt = None(), children = ISZ(), inVerus = verus,
+      uncertain = unc, body = None())
+    if (h.bodyOpen >= 0 && (h.kind == RustItemKind.Struct || h.kind == RustItemKind.Union || h.kind == RustItemKind.Enum)) {
+      val (diags, regs) = RustBodyParser.memberTypesAt(stream = stream, open = h.bodyOpen, end = h.end, isEnum = h.kind == RustItemKind.Enum,
+        verus = verus, depth0 = depth, limits = limits)
+      reportAll(diags)
+      addRegions(regs)
+    }
+    h.kind match {
+      case RustItemKind.Fn =>
+        collectDocIds(start, h.keyword, path)
+        return fnItem(h = h, base = base, params = paramRanges.toIS, bodyClose = close, verus = verus, depth = depth)
+      case RustItemKind.Const => return constItem(h, init, base, verus)
+      case RustItemKind.Static => return constItem(h, init, base, verus)
+      case RustItemKind.Struct => return base(fields = fieldsOf(h, close))
+      case RustItemKind.Union => return base(fields = fieldsOf(h, close))
+      case RustItemKind.Impl =>
+        val selfType: String = if (h.implSelf._2 > h.implSelf._1) textOf(h.implSelf._1, h.implSelf._2) else ""
+        val isTraitImpl = h.implTrait._2 > h.implTrait._1
+        val traitText: String = if (isTraitImpl) textOf(h.implTrait._1, h.implTrait._2) else ""
+        val seg: String = if (isTraitImpl) st"<$traitText for $selfType>".render else st"<$selfType>".render
+        val traitOpt: Option[String] = if (isTraitImpl) Some(traitText) else None()
+        return base(selfType = selfType, traitOpt = traitOpt, children = membersOf(h = h, close = close, path = modPath :+ seg, verus = verus, unc = unc, depth = depth))
+      case RustItemKind.Trait =>
+        return base(children = membersOf(h = h, close = close, path = path, verus = verus, unc = unc, depth = depth))
+      case RustItemKind.Module =>
+        return base(children = membersOf(h = h, close = close, path = path, verus = verus, unc = unc, depth = depth))
+      case RustItemKind.ExternBlock =>
+        return base(children = membersOf(h = h, close = close, path = path, verus = verus, unc = unc, depth = depth))
+      case RustItemKind.MacroCall =>
+        opaque = opaque + 1
+        regions.append(Region(RegionKind.Opaque, spanOf(h.keyword, h.end), "macro invocation"))
+        return base
+      case _ => return base
+    }
+  }
+
+  def membersOf(h: ItemHead, close: Z, path: ISZ[String], verus: B, unc: B, depth: Z): ISZ[RustItem] = {
+    if (h.bodyOpen < 0) {
+      return ISZ()
+    }
+    return parseItems(start = h.bodyOpen + 1, end = close, modPath = path, verus = verus, uncertain = unc, depth = depth + 1)
+  }
+
+  def fieldsOf(h: ItemHead, close: Z): ISZ[RustField] = {
+    val fields = Buffer.create[RustField]()
+    if (h.bodyOpen >= 0 && isP(h.bodyOpen, "{")) {
+      val (ranges, diags, regs) = RustBodyParser.membersAt(stream = stream, open = h.bodyOpen, close = close, verus = h.kind != RustItemKind.Error, depth0 = 0, limits = limits)
+      reportAll(diags)
+      addRegions(regs)
+      for (r <- ranges if r._2 > r._1) {
+        field(r._1, r._2) match {
+          case Some(f) => fields.append(f)
+          case _ =>
+        }
+      }
+    }
+    return fields.toIS
+  }
+
+  /** A function's parameters (also of a bodyless one), body, and the items nested in it, which are
+    * parsed at the depth where the body parser met them (§5.2, §5.5). */
+  def fnItem(h: ItemHead, base: RustItem, params: ISZ[(Z, Z)], bodyClose: Z, verus: B, depth: Z): RustItem = {
+    val br = RustBodyParser.parseFn(stream = stream, sigOpen = if (h.paramsOpen >= 0) h.paramsOpen else h.name, params = params,
+      bodyOpen = h.bodyOpen, bodyClose = bodyClose, sigEnd = h.end, verus = verus, scopeBase = scopeCount,
+      depth0 = depth, limits = limits)
+    scopeCount = scopeCount + br.scopes.size
+    reportAll(br.diagnostics)
+    addRegions(br.regions)
+    return base(body = Some(br), children = nestedItems(br, base, verus))
+  }
+
+  /** a constant with the scopes, bindings, and items of its initializer, which often holds whole
+    * impls (`const _: () = { … };`) */
+  def constItem(h: ItemHead, init: BodyResult, base: RustItem, verus: B): RustItem = {
+    if (h.init._2 <= h.init._1) {
+      return base
+    }
+    scopeCount = scopeCount + init.scopes.size
+    return base(body = Some(init), children = nestedItems(init, base, verus))
+  }
+
+  def nestedItems(br: BodyResult, base: RustItem, verus: B): ISZ[RustItem] = {
+    val nested = Buffer.create[RustItem]()
+    for (r <- br.itemRanges) {
+      for (ni <- parseItems(start = r._1, end = r._2, modPath = base.path, verus = verus, uncertain = base.uncertain, depth = r._3)) {
+        nested.append(ni)
+      }
+    }
+    return nested.toIS
   }
 }

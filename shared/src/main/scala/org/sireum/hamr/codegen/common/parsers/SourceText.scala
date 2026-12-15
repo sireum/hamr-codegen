@@ -157,9 +157,10 @@ object SourceText {
 /** Per-parse limits (§4: documented and configurable). `maxNesting` bounds item, statement,
   * expression, pattern, and type nesting together; deeper input is reported and kept as one opaque
   * region, never a stack overflow. `maxSearch` is how far down the delimiter or marker stack a
-  * mismatched closer is matched, bounding those passes to O(n · maxSearch). */
-@datatype class ParserLimits(val maxNesting: Z, val maxSearch: Z)
+  * mismatched closer is matched, bounding those passes to O(n · maxSearch). `maxReported` is how many
+  * parse errors of a file go to the reporter; all are counted. */
+@datatype class ParserLimits(val maxNesting: Z, val maxSearch: Z, val maxReported: Z)
 
 object ParserLimits {
-  val default: ParserLimits = ParserLimits(maxNesting = 128, maxSearch = 256)
+  val default: ParserLimits = ParserLimits(maxNesting = 128, maxSearch = 256, maxReported = 10000)
 }

@@ -1,0 +1,594 @@
+// #Sireum
+package org.sireum.hamr.codegen.common.parsers.rust
+
+import org.sireum._
+import org.sireum.hamr.codegen.common.parsers.Span
+
+/** A token stream with its delimiter and angle-bracket matches, shared by the item and body
+  * parsers. It is the only place that decides where an item can start (`beginsItem`) and where a
+  * generic list ends (`angleIdx`), so recovery at every level agrees (§4). Read-only. */
+@datatype class RustStream(val toks: RustTokens,
+                           /** the matching delimiter of each `(`, `[`, `{` and closer, -1 if none */
+                           val matchIdx: ISZ[Z],
+                           /** the closing `>` of each `<`, if read as a generic list, -1 if none; for
+                             * `<<` that of the outer list. Only meaningful where the grammar expects
+                             * a generic list: a comparison's `<` may have an entry too */
+                           val angleIdx: ISZ[Z],
+                           /** for an unclosed `(` or `[`, where its contents stop: the first item start
+                             * after it in its enclosing group, or that group's end; -1 otherwise */
+                           val stopIdx: ISZ[Z],
+                           /** whether an item starts at each token, in plain Rust and in Verus */
+                           val itemStarts: ISZ[B],
+                           val verusItemStarts: ISZ[B]) {
+
+  @pure def tok(i: Z): RustToken = {
+    val ts = toks.tokens
+    return if (i >= 0 && i < ts.size) ts(i) else ts(ts.size - 1)
+  }
+
+  @pure def isP(i: Z, s: String): B = {
+    return tok(i).isPunct(s)
+  }
+
+  @pure def isId(i: Z, s: String): B = {
+    return tok(i).isIdent(s)
+  }
+
+  @pure def spanOf(a: Z, b: Z): Span = {
+    if (b <= a) {
+      return Span(tok(a).span.offset, 0)
+    }
+    val first = tok(a).span
+    val last = tok(b - 1).span
+    return Span(first.offset, last.offset + last.length - first.offset)
+  }
+
+  @pure def textOf(a: Z, b: Z): String = {
+    return toks.source.text(spanOf(a, b))
+  }
+
+  @pure def isOpener(i: Z): B = {
+    return RustItemParser.isOpener(tok(i))
+  }
+
+  /** index just past the token tree starting at `i`, never beyond `limit` */
+  @pure def skipTree(i: Z, limit: Z): Z = {
+    if (isOpener(i)) {
+      val m = matchIdx(i)
+      return if (m >= 0 && m < limit) m + 1 else closeOf(i, limit)
+    }
+    return i + 1
+  }
+
+  /** Index of the closer for the opener at `i`, or `limit` when unclosed within `limit`. An unclosed
+    * `(` or `[` stops before the next item, so damage in a header or an expression does not hide
+    * the items after it. Use `skipTree` for the index after the group: there may be no closer. */
+  @pure def closeOf(i: Z, limit: Z): Z = {
+    val m = matchIdx(i)
+    val e: Z = if (m >= 0) m else stopIdx(i)
+    return if (e >= 0 && e < limit) e else limit
+  }
+
+  /** `<`, or `<<` opening a generic list whose first argument is a qualified path
+    * (`Option<<I as Iterator>::Item>`) */
+  @pure def isAngleOpen(k: Z): B = {
+    return isP(k, "<") || isP(k, "<<")
+  }
+
+  /** index just past the generic list starting at `i`, or -1 when it is not closed before `limit` */
+  @pure def angleEnd(i: Z, limit: Z): Z = {
+    val m = angleIdx(i)
+    return if (m >= 0 && m < limit) m + 1 else -1
+  }
+
+  /** an identifier that can name something: not a reserved word */
+  @pure def nameable(i: Z): B = {
+    val t = tok(i)
+    return t.kind == RustTokenKind.RawIdent || (t.kind == RustTokenKind.Ident && !RustStream.isReserved(t.text))
+  }
+
+  /** an identifier that can name something here: not a reserved word, nor the start of an item whose
+    * first word is only a keyword in context (`pub fn` before `proof fn next`) */
+  @pure def namesHere(i: Z, verus: B): B = {
+    return nameable(i) && !beginsItem(i, verus)
+  }
+
+  @pure def isSpecKeyword(k: Z): B = {
+    val t = tok(k)
+    // not a path segment (`invariant::Alignment`)
+    return t.kind == RustTokenKind.Ident && RustStream.isSpecWord(t.text) && !isP(k + 1, "::") && !isP(k - 1, "::")
+  }
+
+  /** index past the attribute `#[…]` or `#![…]` at `i`, or `i` when there is none */
+  @pure def attrEnd(i: Z, limit: Z): Z = {
+    if (i + 1 < limit && isP(i, "#")) {
+      if (isP(i + 1, "[")) {
+        return skipTree(i + 1, limit)
+      }
+      if (isP(i + 1, "!") && isP(i + 2, "[")) {
+        return skipTree(i + 2, limit)
+      }
+    }
+    return i
+  }
+
+  /** index past the attributes starting at `i` */
+  @pure def attrsEnd(i: Z, limit: Z): Z = {
+    var k = i
+    var n = attrEnd(k, limit)
+    while (n > k) {
+      k = n
+      n = attrEnd(k, limit)
+    }
+    return k
+  }
+
+  /** index past the visibility at `i`, or `i` when there is none */
+  @pure def visEnd(i: Z, limit: Z): Z = {
+    if (!isId(i, "pub")) {
+      return i
+    }
+    // `pub (crate)`, but not a tuple field's type `pub (crate::A, u8)`
+    if (isP(i + 1, "(") && (isId(i + 2, "in") || ((isId(i + 2, "crate") || isId(i + 2, "super") || isId(i + 2, "self")) && isP(i + 3, ")")))) {
+      return skipTree(i + 1, limit)
+    }
+    return i + 1
+  }
+
+  /** Index past the item qualifier at `j`, or `j` when there is none: a word of
+    * `isQualifierWord`, with the argument of `open(…)`, `closed(…)`, `spec(checked)`, or the ABI
+    * of `extern "C"`, that is followed by another qualifier or an item keyword (or `{` for an
+    * extern block). So `const C: T`, `unsafe { … }`, `async move`, and a variable named `proof` are
+    * not qualifiers. */
+  @pure def qualifierEnd(j: Z, verus: B, limit: Z): Z = {
+    val t = tok(j)
+    if (j >= limit || t.kind != RustTokenKind.Ident || !RustStream.isQualifierWord(t.text, verus)) {
+      return j
+    }
+    val w = t.text
+    var k = j + 1
+    if (w == "extern" && (tok(k).kind == RustTokenKind.Str || tok(k).kind == RustTokenKind.RawStr)) {
+      k = k + 1
+    } else if ((w == "open" || w == "closed" || w == "spec") && isP(k, "(")) {
+      k = skipTree(k, limit)
+    }
+    if (w == "extern" && isP(k, "{")) {
+      return k
+    }
+    val n = tok(k)
+    val follows = k < limit && n.kind == RustTokenKind.Ident &&
+      (RustStream.isQualifierWord(n.text, verus) || RustStream.isQualifiedItemWord(n.text))
+    // `broadcast group`/`broadcast use` are items of their own, and `const`/`broadcast` needs `fn`
+    return if (follows && !isP(k + 1, ":") && !(w == "const" && n.text == "const")) k else j
+  }
+
+  /** the item keyword after the attributes, visibility, and qualifiers starting at `k`; the run is
+    * examined at most `RustStream.maxPrefix` parts far, so asking at every token stays linear */
+  @pure def itemKeyword(k: Z, verus: B): Z = {
+    val limit = toks.tokens.size
+    var j = k
+    var n: Z = 0
+    var next = attrEnd(j, limit)
+    while (next > j && n < RustStream.maxPrefix) {
+      j = next
+      n = n + 1
+      next = attrEnd(j, limit)
+    }
+    j = visEnd(j, limit)
+    next = qualifierEnd(j, verus, limit)
+    while (next > j && n < RustStream.maxPrefix) {
+      j = next
+      n = n + 1
+      next = qualifierEnd(j, verus, limit)
+    }
+    return j
+  }
+
+  /** whether token `kw` is an item keyword with the token after it that makes it one, after
+    * qualifiers when `qualified` */
+  @pure def isItemKeyword(kw: Z, verus: B, qualified: B): B = {
+    val t = tok(kw)
+    if (t.isPunct("{")) {
+      return qualified && (isId(kw - 1, "extern") || isId(kw - 2, "extern"))
+    }
+    if (t.kind != RustTokenKind.Ident) {
+      return F
+    }
+    t.text match {
+      case "fn" => return nameable(kw + 1)
+      case "struct" => return nameable(kw + 1)
+      case "enum" => return nameable(kw + 1)
+      case "trait" => return nameable(kw + 1)
+      case "mod" => return nameable(kw + 1)
+      case "type" => return nameable(kw + 1)
+      case "union" => return nameable(kw + 1) && (isP(kw + 2, "{") || isP(kw + 2, "<") || isId(kw + 2, "where"))
+      case "static" => return nameable(kw + 1) || isId(kw + 1, "mut")
+      case "const" => return nameable(kw + 1) && isP(kw + 2, ":")
+      case "impl" => return T
+      case "use" => return nameable(kw + 1) || isP(kw + 1, "::") || isP(kw + 1, "{") || isP(kw + 1, "*")
+      case "extern" => return isId(kw + 1, "crate")
+      case "macro_rules" => return isP(kw + 1, "!")
+      case "verus" => return isP(kw + 1, "!") && isP(kw + 2, "{")
+      case "broadcast" => return verus && (isId(kw + 1, "group") || isId(kw + 1, "use"))
+      case "assume_specification" => return isP(kw + 1, "[") || isP(kw + 1, "<")
+      case _ => return F
+    }
+  }
+
+  /** Whether an item starts at `k`, its attributes, visibility, and qualifiers included (looked up;
+    * see `computeBeginsItem`). Where a type may start, use `beginsItemNotType`. */
+  @pure def beginsItem(k: Z, verus: B): B = {
+    if (k < 0 || k >= itemStarts.size) {
+      return F
+    }
+    return if (verus) verusItemStarts(k) else itemStarts(k)
+  }
+
+  /** `beginsItem` where a type may also start: a bare `impl` is then a type */
+  @pure def beginsItemNotType(k: Z, verus: B): B = {
+    return beginsItem(k, verus) && !isId(k, "impl")
+  }
+
+  /** Whether an item starts at `k`. Tokens that types and expressions also use are not mistaken for
+    * one: `fn(u8)`, `unsafe { … }`. `impl` always counts: only a type can start with it too. The
+    * first `const` parameter of a generic list is excluded in `create`. */
+  @pure def computeBeginsItem(k: Z, verus: B): B = {
+    val t = tok(k)
+    if (t.isPunct("#")) {
+      val kw = itemKeyword(k, verus)
+      return isP(k + 1, "[") && kw > k && isItemKeyword(kw, verus, T)
+    }
+    if (t.kind != RustTokenKind.Ident || !RustStream.isItemWord(t.text, verus)) {
+      return F
+    }
+    val kw = itemKeyword(k, verus)
+    return isItemKeyword(kw, verus, kw > k)
+  }
+
+  /** `beginsItem`, or a macro invocation `path!(…)` that the code before it does not continue into.
+    * For recovery only: valid types and expressions contain macro invocations. */
+  @pure def beginsItemOrMacro(k: Z, verus: B): B = {
+    if (beginsItem(k, verus)) {
+      return T
+    }
+    var j = k
+    if (isP(j, "#")) {
+      j = itemKeyword(k, verus)
+    }
+    if (isP(j, "::") && k > 0 && (isP(k - 1, ";") || isP(k - 1, "}"))) {
+      j = j + 1
+    } else if (!nameable(j) || expectsOperand(j)) {
+      return F
+    }
+    return macroBang(j) >= 0 && isOpener(macroBang(j) + 1)
+  }
+
+  /** the index of the `!` of a macro invocation whose path starts at `j`, or -1 */
+  @pure def macroBang(j0: Z): Z = {
+    var j: Z = if (isP(j0, "::")) j0 + 1 else j0
+    var n: Z = 0
+    while (n < RustStream.maxPrefix && nameable(j) && isP(j + 1, "::")) {
+      j = j + 2
+      n = n + 1
+    }
+    return if (nameable(j) && isP(j + 1, "!")) j + 1 else -1
+  }
+
+  /** whether the token before `k` leaves a type or expression incomplete, so `k` continues it */
+  @pure def expectsOperand(k: Z): B = {
+    if (k <= 0) {
+      return F
+    }
+    val p = tok(k - 1)
+    if (p.kind == RustTokenKind.Punct) {
+      return !(p.text == ")" || p.text == "]" || p.text == "}" || p.text == "{" || p.text == ">" || p.text == "?" || p.text == ";")
+    }
+    if (p.kind == RustTokenKind.Lifetime) {
+      return T
+    }
+    if (p.kind != RustTokenKind.Ident) {
+      return F
+    }
+    p.text match {
+      case "mut" => return T
+      case "dyn" => return T
+      case "impl" => return T
+      case "for" => return T
+      case "as" => return T
+      case "in" => return T
+      case "if" => return T
+      case "match" => return T
+      case "while" => return T
+      case "return" => return T
+      case "break" => return T
+      case "else" => return T
+      case "move" => return T
+      case "unsafe" => return T
+      case "where" => return T
+      case "tracked" => return T
+      case "ghost" => return T
+      case "const" => return T
+      case _ => return F
+    }
+  }
+
+  /** Split `[a, b)` at top-level `sep` tokens; a closed generic list counts as nesting, and an
+    * unclosed `<` does not, so damage in one element leaves the others. */
+  @pure def splitTop(a: Z, b: Z, sep: String): ISZ[(Z, Z)] = {
+    val r = Buffer.create[(Z, Z)]()
+    var start = a
+    var k = a
+    while (k < b) {
+      if (isP(k, sep)) {
+        r.append((start, k))
+        start = k + 1
+        k = k + 1
+      } else {
+        val e: Z = if (isAngleOpen(k)) angleEnd(k, b) else -1
+        k = if (e >= 0) e else skipTree(k, b)
+      }
+    }
+    if (start < b) {
+      r.append((start, b))
+    }
+    return r.toIS
+  }
+
+  /** first index in `[a, b)` of a top-level punctuation token `p`, or `b` */
+  @pure def findPunct(a: Z, b: Z, p: String): Z = {
+    var k = a
+    while (k < b && !isP(k, p)) {
+      k = skipTree(k, b)
+    }
+    return k
+  }
+}
+
+object RustStream {
+
+  /** how many attributes and qualifiers are examined to find an item's keyword */
+  val maxPrefix: Z = 64
+
+  /** `unclosed`: the unclosed openers with the end of their enclosing group, by increasing index */
+  def create(toks: RustTokens, matchIdx: ISZ[Z], unclosed: ISZ[(Z, Z)]): RustStream = {
+    val n = toks.tokens.size
+    val none = MSZ.create[Z](n, -1)
+    val unset: ISZ[Z] = none.toIS
+    val base = RustStream(toks = toks, matchIdx = matchIdx, angleIdx = unset, stopIdx = unset, itemStarts = ISZ(), verusItemStarts = ISZ())
+    val plain = MSZ.create[B](n, F)
+    val inVerus = MSZ.create[B](n, F)
+    var i: Z = 0
+    while (i < n) {
+      // Verus only adds item starts
+      inVerus(i) = base.computeBeginsItem(i, T)
+      if (inVerus(i)) {
+        plain(i) = base.computeBeginsItem(i, F)
+      }
+      i = i + 1
+    }
+    val angleIdx = matchAngles(toks.tokens, matchIdx, inVerus.toIS)
+    // the `const` parameter of a generic list is not an item
+    i = 1
+    while (i < n) {
+      if (toks.tokens(i).isIdent("const") && toks.tokens(i - 1).isPunct("<") && angleIdx(i - 1) >= 0) {
+        plain(i) = F
+        inVerus(i) = F
+      }
+      i = i + 1
+    }
+    // the last unclosed opener first: one before it that reaches it stops where it stops, so each
+    // token is scanned once
+    val stop = MSZ.create[Z](n, -1)
+    var u = unclosed.size - 1
+    while (u >= 0) {
+      val (o, groupEnd) = unclosed(u)
+      if (!toks.tokens(o).isPunct("{")) {
+        var k = o + 1
+        var found: Z = -1
+        while (found < 0 && k < groupEnd) {
+          if (inVerus(k)) {
+            found = k
+          } else if (stop(k) >= 0) {
+            found = stop(k)
+          } else {
+            k = if (matchIdx(k) > k) matchIdx(k) + 1 else k + 1
+          }
+        }
+        stop(o) = if (found >= 0) found else groupEnd
+      }
+      u = u - 1
+    }
+    return base(angleIdx = angleIdx, stopIdx = stop.toIS, itemStarts = plain.toIS, verusItemStarts = inVerus.toIS)
+  }
+
+  /** Match `<` with `>` inside each delimiter group, in one linear pass. An angle list never spans a
+    * `;`, a block, or the start of an item (`itemStarts`, where `impl` and `const` may also belong to
+    * a type or parameter); a `{` directly after `<`, `,`, or `=` is a const argument inside it. */
+  @pure def matchAngles(tokens: ISZ[RustToken], matchIdx: ISZ[Z], itemStarts: ISZ[B]): ISZ[Z] = {
+    val r = MSZ.create[Z](tokens.size, -1)
+    // open `<` indices; -1 marks the start of a delimiter group, and -2 the inner `<` of `<<`
+    val stack = Buffer.createWithCapacity[Z](64, 0)
+    var i: Z = 0
+    while (i < tokens.size) {
+      val t = tokens(i)
+      if (itemStarts(i) && !t.isIdent("impl") && !t.isIdent("const")) {
+        clearGroup(stack)
+      }
+      if (t.kind == RustTokenKind.Punct) {
+        if (t.text == "<") {
+          stack.append(i)
+        } else if (t.text == "<<") {
+          stack.append(i)
+          stack.append(-2)
+        } else if (t.text == ">") {
+          if (stack.size > 0 && stack.data(stack.size - 1) != -1) {
+            val o = stack.data(stack.size - 1)
+            if (o >= 0) {
+              r(o) = i
+            }
+            stack.len = stack.size - 1
+          }
+        } else if (t.text == ";") {
+          clearGroup(stack)
+        } else if (matchIdx(i) >= 0) {
+          if (RustItemParser.isOpener(t)) {
+            val constArg = i > 0 && (tokens(i - 1).isPunct("<") || tokens(i - 1).isPunct(",") || tokens(i - 1).isPunct("="))
+            if (t.text == "{" && !constArg) {
+              clearGroup(stack)
+            }
+            stack.append(-1)
+          } else {
+            clearGroup(stack)
+            if (stack.size > 0) {
+              stack.len = stack.size - 1
+            }
+          }
+        }
+      }
+      i = i + 1
+    }
+    return r.toIS
+  }
+
+  /** drop the open `<` of the innermost delimiter group */
+  def clearGroup(stack: Buffer[Z]): Unit = {
+    while (stack.size > 0 && stack.data(stack.size - 1) != -1) {
+      stack.len = stack.size - 1
+    }
+  }
+
+  /** words that start an item or its qualifiers */
+  @pure def isItemWord(w: String, verus: B): B = {
+    return w == "pub" || w == "use" || w == "mod" || w == "macro_rules" || w == "verus" || w == "assume_specification" ||
+      isQualifierWord(w, verus) || isQualifiedItemWord(w)
+  }
+
+  /** item keywords that can follow a qualifier */
+  @pure def isQualifiedItemWord(w: String): B = {
+    w match {
+      case "fn" => return T
+      case "struct" => return T
+      case "enum" => return T
+      case "union" => return T
+      case "trait" => return T
+      case "impl" => return T
+      case "type" => return T
+      case "static" => return T
+      case "const" => return T
+      case _ => return F
+    }
+  }
+
+  @pure def isQualifierWord(w: String, verus: B): B = {
+    w match {
+      case "const" => return T
+      case "async" => return T
+      case "unsafe" => return T
+      case "safe" => return T
+      case "extern" => return T
+      case "default" => return T
+      case "auto" => return T
+      case "open" => return verus
+      case "closed" => return verus
+      case "uninterp" => return verus
+      case "spec" => return verus
+      case "proof" => return verus
+      case "exec" => return verus
+      case "axiom" => return verus
+      case "tracked" => return verus
+      case "ghost" => return verus
+      case "broadcast" => return verus
+      case _ => return F
+    }
+  }
+
+  /** spec keywords that start a clause after a signature (§5.3) or inside `#[verus_spec]` */
+  @pure def isSpecWord(w: String): B = {
+    w match {
+      case "requires" => return T
+      case "recommends" => return T
+      case "ensures" => return T
+      case "default_ensures" => return T
+      case "returns" => return T
+      case "decreases" => return T
+      case "opens_invariants" => return T
+      case "no_unwind" => return T
+      case "invariant" => return T
+      case "invariant_except_break" => return T
+      case "invariant_ensures" => return T
+      case "with" => return T
+      case "by" => return T
+      case "atomically" => return T
+      case _ => return F
+    }
+  }
+
+  /** Rust's strict keywords that cannot be a name or a path segment */
+  @pure def isReserved(w: String): B = {
+    w match {
+      case "as" => return T
+      case "async" => return T
+      case "await" => return T
+      case "break" => return T
+      case "const" => return T
+      case "continue" => return T
+      case "dyn" => return T
+      case "else" => return T
+      case "enum" => return T
+      case "extern" => return T
+      case "fn" => return T
+      case "for" => return T
+      case "if" => return T
+      case "impl" => return T
+      case "in" => return T
+      case "let" => return T
+      case "loop" => return T
+      case "match" => return T
+      case "mod" => return T
+      case "move" => return T
+      case "mut" => return T
+      case "pub" => return T
+      case "ref" => return T
+      case "return" => return T
+      case "static" => return T
+      case "struct" => return T
+      case "trait" => return T
+      case "type" => return T
+      case "unsafe" => return T
+      case "use" => return T
+      case "where" => return T
+      case "while" => return T
+      case _ => return F
+    }
+  }
+}
+
+/** One clause of an item header: its keyword's index and the token range of each entry. */
+@datatype class ClauseHead(val keyword: Z, val entries: ISZ[(Z, Z)])
+
+/** The structure of an item's header and its extent, as token indices (-1 or an empty range where
+  * a part is absent). Computed by `RustBodyParser.itemHead` for items at every level. */
+@datatype class ItemHead(val kind: RustItemKind.Type,
+                         /** a transparent `verus! { … }` block */
+                         val verusBlock: B,
+                         val attrs: ISZ[(Z, Z)],
+                         val vis: (Z, Z),
+                         val quals: ISZ[(Z, Z)],
+                         val keyword: Z,
+                         val name: Z,
+                         /** a function's `(` */
+                         val paramsOpen: Z,
+                         /** its `)`, or where the parameters stop when it is missing */
+                         val paramsClose: Z,
+                         /** the return type after `->`, its Verus mode included */
+                         val ret: (Z, Z),
+                         val clauses: ISZ[ClauseHead],
+                         /** an impl's trait and self type */
+                         val implTrait: (Z, Z),
+                         val implSelf: (Z, Z),
+                         /** the `{` of a body or member list, or a tuple struct's `(` */
+                         val bodyOpen: Z,
+                         /** a `const` or `static` initializer or block */
+                         val init: (Z, Z),
+                         /** index just past the item */
+                         val end: Z)
