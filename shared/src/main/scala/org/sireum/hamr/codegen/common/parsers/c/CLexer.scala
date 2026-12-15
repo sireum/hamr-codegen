@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.c
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{SourceText, Span, Trivia, TriviaKind}
+import org.sireum.hamr.codegen.common.parsers.{CommentMeta, CommentMetadata, LineComment, SourceText, Span, Trivia, TriviaKind}
 import org.sireum.message.Reporter
 
 @enum object CTokenKind {
@@ -28,26 +28,9 @@ import org.sireum.message.Reporter
   @strictpure def isIdent(name: String): B = kind == CTokenKind.Ident && text == name
 }
 
-@enum object CTriviaKind {
-  "Whitespace"
-  "LineComment"
-  "BlockComment"
-  /** a whole preprocessor directive line, continuations included */
-  "Directive"
-  /** a `_Pragma ( string-literal )` operator invocation */
-  "Pragma"
-  /** a backslash-newline between tokens */
-  "Splice"
-  "Unknown"
-  /** a byte-order mark at the start of the input */
-  "Bom"
-}
-
-@datatype class CTrivia(val kind: CTriviaKind.Type, val span: Span)
-
 @datatype class CTokens(val source: SourceText,
                         val tokens: ISZ[CToken],
-                        val trivia: ISZ[CTrivia],
+                        val trivia: ISZ[Trivia],
                         val errorCount: Z)
 
 /** Phase 0 feasibility sample: a lossless C17 lexer (§6.1). Line splices are removed logically
@@ -71,7 +54,7 @@ object CLexer {
     val n = cis.size
     val tokens = Buffer.createWithCapacity[CToken](n / 4 + 8,
       CToken(kind = CTokenKind.Eof, span = Span(0, 0), text = "", triviaStart = 0, triviaEnd = 0))
-    val trivia = Buffer.createWithCapacity[CTrivia](n / 4 + 8, CTrivia(CTriviaKind.Whitespace, Span(0, 0)))
+    val trivia = Buffer.createWithCapacity[Trivia](n / 4 + 8, Trivia(TriviaKind.Whitespace, Span(0, 0)))
     var i: Z = 0
     var triviaStart: Z = 0
     var errors: Z = 0
@@ -136,8 +119,8 @@ object CLexer {
       reporter.error(Some(source.pos(span)), kind, msg)
     }
 
-    def addTrivia(k: CTriviaKind.Type, start: Z): Unit = {
-      trivia.append(CTrivia(k, Span(start, i - start)))
+    def addTrivia(k: TriviaKind.Type, start: Z): Unit = {
+      trivia.append(Trivia(k, Span(start, i - start)))
     }
 
     def addToken(k: CTokenKind.Type, start: Z, text: String): Unit = {
@@ -213,7 +196,7 @@ object CLexer {
 
     if (n >= 1 && cis(0) == '\uFEFF') {
       i = 1
-      addTrivia(CTriviaKind.Bom, 0)
+      addTrivia(TriviaKind.Bom, 0)
     }
     while (i < n) {
       val start = i
@@ -221,7 +204,7 @@ object CLexer {
       val sl = spliceLen(i)
       if (sl > 0) {
         i = i + sl
-        addTrivia(CTriviaKind.Splice, start)
+        addTrivia(TriviaKind.Splice, start)
       } else if (c.isWhitespace) {
         while (i < n && cis(i).isWhitespace) {
           if (cis(i) == '\n') {
@@ -229,7 +212,7 @@ object CLexer {
           }
           i = i + 1
         }
-        addTrivia(CTriviaKind.Whitespace, start)
+        addTrivia(TriviaKind.Whitespace, start)
       } else if (c == '#' && atLineStart) {
         // directive line: to the end of the logical line (comments inside are part of it;
         // a block comment may continue it across lines)
@@ -269,14 +252,14 @@ object CLexer {
             i = i + 1
           }
         }
-        addTrivia(CTriviaKind.Directive, start)
+        addTrivia(TriviaKind.Directive, start)
       } else if (c == '/' && lc(i + 1) == '/') {
         // line comment; a splice continues it
         while (i < n && cis(i) != '\n') {
           val s = spliceLen(i)
           i = if (s > 0) i + s else i + 1
         }
-        addTrivia(CTriviaKind.LineComment, start)
+        addTrivia(TriviaKind.LineComment, start)
       } else if (c == '/' && lc(i + 1) == '*') {
         i = logical(i + 1) + 1
         var closed = F
@@ -291,7 +274,7 @@ object CLexer {
         if (!closed) {
           error(Span(start, i - start), "Unterminated block comment")
         }
-        addTrivia(CTriviaKind.BlockComment, start)
+        addTrivia(TriviaKind.BlockComment, start)
       } else if (isIdentStart(c)) {
         while (i < n && isIdentContinue(lc(i))) {
           adv()
@@ -328,7 +311,7 @@ object CLexer {
               k = k + 1
             }
             i = if (k > n) n else k
-            addTrivia(CTriviaKind.Pragma, start)
+            addTrivia(TriviaKind.Pragma, start)
           } else {
             addToken(CTokenKind.Ident, start, word)
           }
@@ -368,13 +351,26 @@ object CLexer {
           addToken(CTokenKind.Punct, start, logicalText(start, i))
         } else {
           i = i + 1
-          addTrivia(CTriviaKind.Unknown, start)
+          addTrivia(TriviaKind.Unknown, start)
           error(Span(start, 1), s"Unexpected character '${conversions.String.fromCis(ISZ(c))}'")
         }
       }
     }
     addToken(CTokenKind.Eof, n, "")
     return CTokens(source = source, tokens = tokens.toIS, trivia = trivia.toIS, errorCount = errors)
+  }
+}
+
+object CMeta {
+  /** Markers, placeholders, and edit-policy headers from the `//` comments (§4, shared scanner). */
+  def scan(toks: CTokens, reporter: Reporter): CommentMetadata = {
+    val cs: ISZ[LineComment] = for (tr <- toks.trivia if tr.kind == TriviaKind.LineComment)
+      yield LineComment(tr.span, body(toks.source.text(tr.span)))
+    return CommentMeta.scan(toks.source, cs, reporter)
+  }
+
+  @pure def body(t: String): String = {
+    return ops.StringOps(t).substring(2, ops.StringOps(t).size)
   }
 }
 

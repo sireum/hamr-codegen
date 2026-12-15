@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.rust
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{Region, SourceText, Span}
+import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span}
 
 /* Phase 0 spike model of the Rust/Verus source index (RobustParsers-requirements.md §5.5).
  * It covers items, signatures, fields, clauses, GUMBO ids, markers, and GUMBOX doc ids; bodies
@@ -100,24 +100,12 @@ import org.sireum.hamr.codegen.common.parsers.{Region, SourceText, Span}
                          val inVerus: B,
                          /** its extent or nesting depends on damage, such as an unclosed delimiter
                            * (§4, recovery envelope); never present it as exact */
-                         val uncertain: B) {
+                         val uncertain: B,
+                         /** Phase 1: the parsed body with its scopes and bindings (functions only) */
+                         val body: Option[BodyResult]) {
 
   @strictpure def pathString: String = st"${(path, "::")}".render
 }
-
-@enum object MarkerForm {
-  /** `// BEGIN <id>` … `// END <id>` */
-  "Keyword"
-  /** identical begin/end lines (ROS 2), paired by order */
-  "Positional"
-}
-
-@datatype class RustMarker(val id: String,
-                           val form: MarkerForm.Type,
-                           val beginSpan: Span,
-                           val endSpanOpt: Option[Span])
-
-@datatype class RustPlaceholder(val id: String, val span: Span)
 
 /** A GUMBOX / contracts.rs doc-comment id (§5.4). `section` is the doc comment's title class
   * (`I-Assm`, `I-Guar`, `Initialize`, `Compute`, `Case`, or the contracts.rs leading words). */
@@ -129,8 +117,9 @@ import org.sireum.hamr.codegen.common.parsers.{Region, SourceText, Span}
 
 @datatype class RustIndex(val source: SourceText,
                           val items: ISZ[RustItem],
-                          val markers: ISZ[RustMarker],
-                          val placeholders: ISZ[RustPlaceholder],
+                          val markers: ISZ[Marker],
+                          val placeholders: ISZ[Placeholder],
+                          val headers: ISZ[EditPolicyHeader],
                           val docIds: ISZ[GumboDocId],
                           val lexErrors: Z,
                           val parseErrors: Z,
@@ -188,4 +177,74 @@ import org.sireum.hamr.codegen.common.parsers.{Region, SourceText, Span}
   }
 
   @strictpure def errorCount: Z = lexErrors + parseErrors
+
+  /** parameters of the function(s) at path `p` (§5.5) */
+  @pure def parameters(p: String): ISZ[Binding] = {
+    var r = ISZ[Binding]()
+    for (f <- fnsByPath(p)) {
+      f.body match {
+        case Some(b) => r = r ++ (for (x <- b.bindings if x.kind == BindingKind.Param) yield x)
+        case _ =>
+      }
+    }
+    return r
+  }
+
+  /** local bindings of the function(s) at path `p`, in source order, shadowed ones included */
+  @pure def locals(p: String): ISZ[Binding] = {
+    var r = ISZ[Binding]()
+    for (f <- fnsByPath(p)) {
+      f.body match {
+        case Some(b) => r = r ++ (for (x <- b.bindings if x.kind != BindingKind.Param) yield x)
+        case _ =>
+      }
+    }
+    return r
+  }
+
+  @memoize def allScopes: ISZ[Scope] = {
+    var r = ISZ[Scope]()
+    for (f <- functions) {
+      f.body match {
+        case Some(b) => r = r ++ b.scopes
+        case _ =>
+      }
+    }
+    return r
+  }
+
+  @memoize def allBindings: ISZ[Binding] = {
+    var r = ISZ[Binding]()
+    for (f <- functions) {
+      f.body match {
+        case Some(b) => r = r ++ b.bindings
+        case _ =>
+      }
+    }
+    return r
+  }
+
+  /** bindings named `name` declared directly in scope `scopeId` */
+  @pure def bindings(scopeId: Z, name: String): ISZ[Binding] = {
+    return for (b <- allBindings if b.scope == scopeId && b.name == name) yield b
+  }
+
+  /** the innermost item containing `offset`, and the innermost scope containing it, if any */
+  @pure def symbolAt(offset: Z): (Option[RustItem], Option[Scope]) = {
+    var item: Option[RustItem] = None()
+    for (i <- allItems if i.span.contains(offset)) {
+      item match {
+        case Some(cur) if cur.span.length <= i.span.length =>
+        case _ => item = Some(i)
+      }
+    }
+    var scope: Option[Scope] = None()
+    for (s <- allScopes if s.span.contains(offset)) {
+      scope match {
+        case Some(cur) if cur.span.length <= s.span.length =>
+        case _ => scope = Some(s)
+      }
+    }
+    return (item, scope)
+  }
 }

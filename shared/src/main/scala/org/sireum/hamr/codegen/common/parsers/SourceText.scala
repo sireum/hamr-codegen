@@ -115,6 +115,12 @@ object SourceText {
   "Unknown"
   /** a byte-order mark at the start of the input */
   "Bom"
+  /** C/C++/CAmkES: a whole preprocessor directive line, continuations included */
+  "Directive"
+  /** C/C++: a `_Pragma ( string-literal )` operator invocation */
+  "Pragma"
+  /** C/C++: a backslash-newline between tokens */
+  "Splice"
 }
 
 @datatype class Trivia(val kind: TriviaKind.Type, val span: Span)
