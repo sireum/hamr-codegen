@@ -139,7 +139,11 @@ object GclResolverUtil {
 
   @pure def isBaseTypeConverter(baseType: BaseType, s: String, reporter: Reporter): B = {
     val slangName = getSlangName(baseType, reporter)
-    return ops.ISZOps(baseTypeConvertersMap.get(slangName(slangName.lastIndex)).get).contains(s)
+    // a base type without conversions (e.g. String, whose size is a member) converts to nothing
+    baseTypeConvertersMap.get(slangName(slangName.lastIndex)) match {
+      case Some(cs) => return ops.ISZOps(cs).contains(s)
+      case _ => return F
+    }
   }
 }
 

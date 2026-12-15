@@ -96,6 +96,20 @@ object GclResolver {
     }
   }
 
+  /** The positions of the MaySend(p) calls in an expression: HAMR gives MaySend no meaning, so it is
+    * rejected before type checking (whose error would be opaque: MaySend's port parameter is not
+    * generic). */
+  @record class MaySendScan() extends org.sireum.hamr.ir.MTransformer {
+    var positions: ISZ[Option[Position]] = ISZ()
+
+    override def pre_langastExpInvoke(o: Exp.Invoke): org.sireum.hamr.ir.MTransformer.PreResult[Exp] = {
+      if (o.ident.id.value == uif__MaySend) {
+        positions = positions :+ o.posOpt
+      }
+      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[Exp]())
+    }
+  }
+
   @record class SymbolFinder(val mode: RewriteMode.Type,
                              val context: AadlComponent,
                              val isContextGeneralAssumeClause: B,
@@ -675,8 +689,27 @@ object GclResolver {
         }
       } // end receiverOpt isEmpty
       else {
-        // receiverOpt is nonEmpty
-        return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
+        // receiverOpt is nonEmpty: the ident is a member of the receiver (e.g. the field vals in
+        // r.vals(0)), never a port or state variable, even when one has its name; rewrite only the
+        // receiver and the arguments
+        val newReceiver: Option[Exp] = transform_langastExp(o.receiverOpt.get) match {
+          case MSome(e) => Some(e)
+          case _ => o.receiverOpt
+        }
+        var newArgs = ISZ[Exp]()
+        var changed = newReceiver != o.receiverOpt
+        for (a <- o.args) {
+          transform_langastExp(a) match {
+            case MSome(e) =>
+              newArgs = newArgs :+ e
+              changed = T
+            case _ => newArgs = newArgs :+ a
+          }
+        }
+        if (changed) {
+          return org.sireum.hamr.ir.MTransformer.PreResult(F, MSome(o(receiverOpt = newReceiver, args = newArgs)))
+        }
+        return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
       }
     }
 
@@ -1107,6 +1140,15 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                    scope: Scope.Local,
                    typeHierarchy: TypeHierarchy,
                    reporter: Reporter): Exp = {
+    val maySend = MaySendScan()
+    maySend.transform_langastExp(exp)
+    for (p <- maySend.positions) {
+      reportError(p, "MaySend(p) is not supported: say what the port must do with MustSend(p), MustSend(p, v) or NoSend(p)", reporter)
+    }
+    if (maySend.positions.nonEmpty) {
+      return exp
+    }
+
     val _exp: AST.Exp = {
       if (modelContainsBoundArrays) {
         val rewriter = ArrayIndexRewriter(component, params, stateVars, specFuns, scope, typeHierarchy, symbolTable, aadlTypes)
