@@ -307,6 +307,12 @@ object GumboXGen {
           return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
       }
     }
+
+    // the resolver writes an indexed field explicitly, `(this).a(i)`: in D_Inv_<T>(value), `this` is value
+    override def pre_langastExpThis(o: AST.Exp.This): org.sireum.hamr.ir.MTransformer.PreResult[AST.Exp] = {
+      val value = AST.Exp.Ident(id = AST.Id(value = "value", attr = AST.Attr(posOpt = o.posOpt)), attr = AST.ResolvedAttr(posOpt = o.posOpt, resOpt = None(), typedOpt = None()))
+      return org.sireum.hamr.ir.MTransformer.PreResult(F, MSome(value))
+    }
   }
 }
 

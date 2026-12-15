@@ -158,6 +158,9 @@ object GclResolver {
               case Some(ario: AST.ResolvedInfo.Object) =>
                 // must be a call to a data type constructor
                 return None()
+              case _ if indexingTypeFingerprints.contains(name) =>
+                // an array index helper (the resolver's own, e.g. in an invariant indexing an array field)
+                return None()
               case _ =>
                 reportError(optPos, s"Could not find ${name} in data component ${a.identifier}", reporter)
                 return None()
@@ -1125,6 +1128,33 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
     return Some(typeChecked)
   }
 
+  /** exp with every index of a bounded array wrapped in the array's index helper (ArrayIndexRewriter),
+    * when the model has bounded arrays */
+  def rewriteArrayIndices(exp: Exp,
+                          component: Option[AadlComponent],
+                          params: ISZ[AST.Param],
+                          stateVars: ISZ[GclStateVar],
+                          specFuns: Map[ISZ[String], GclMethod],
+                          symbolTable: SymbolTable,
+                          aadlTypes: AadlTypes,
+                          scope: Scope.Local,
+                          typeHierarchy: TypeHierarchy,
+                          reporter: Reporter): Exp = {
+    if (!modelContainsBoundArrays) {
+      return exp
+    }
+    val rewriter = ArrayIndexRewriter(component, params, stateVars, specFuns, scope, typeHierarchy, symbolTable, aadlTypes)
+    val r = rewriter.transform_langastExp(exp)
+    // the rewriter can visit a subexpression twice (e.g. a Select's receiver), so report each of its
+    // messages once
+    var seen = ISZ[Message]()
+    for (m <- rewriter.reporter.messages if !ops.ISZOps(seen).contains(m)) {
+      seen = seen :+ m
+    }
+    reporter.reports(seen)
+    return if (r.nonEmpty) r.get else exp
+  }
+
   def typeCheckBoolExp(exp: Exp,
                        context: ISZ[String],
                        mode: TypeChecker.ModeContext.Type,
@@ -1156,24 +1186,8 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                    scope: Scope.Local,
                    typeHierarchy: TypeHierarchy,
                    reporter: Reporter): Exp = {
-    val _exp: AST.Exp = {
-      if (modelContainsBoundArrays) {
-        val rewriter = ArrayIndexRewriter(component, params, stateVars, specFuns, scope, typeHierarchy, symbolTable, aadlTypes)
-        val r = rewriter.transform_langastExp(exp)
-        // the rewriter can visit a subexpression twice (e.g. a Select's receiver), so report each
-        // of its messages once
-        var seen = ISZ[Message]()
-        for (m <- rewriter.reporter.messages if !ops.ISZOps(seen).contains(m)) {
-          seen = seen :+ m
-        }
-        reporter.reports(seen)
-        if (r.nonEmpty) r.get
-        else exp
-      }
-      else {
-        exp
-      }
-    }
+    val _exp: AST.Exp = rewriteArrayIndices(exp, component, params, stateVars, specFuns, symbolTable, aadlTypes, scope,
+      typeHierarchy, reporter)
 
     if (reporter.hasError) {
       return exp
@@ -1375,7 +1389,16 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
     }
 
     def visitInvariant(i: GclInvariant): Option[GclInvariant] = {
-      visitSlangExp(exp = i.exp, context = context, scope = scope, mode = TypeChecker.ModeContext.Spec, typeHierarchy = typeHierarchy, reporter = reporter) match {
+      // a datatype's fields may be bounded arrays: their indices need the index helpers too
+      val rewriting = Reporter.create
+      val iexp = rewriteArrayIndices(exp = i.exp, component = Some(component), params = ISZ(), stateVars = ISZ(),
+        specFuns = libMethods, symbolTable = symbolTable, aadlTypes = aadlTypes, scope = scope, typeHierarchy = typeHierarchy,
+        reporter = rewriting)
+      reporter.reports(rewriting.messages)
+      if (rewriting.hasError) {
+        return None()
+      }
+      visitSlangExp(exp = iexp, context = context, scope = scope, mode = TypeChecker.ModeContext.Spec, typeHierarchy = typeHierarchy, reporter = reporter) match {
         case Some((rexp, roptType)) =>
           roptType match {
             case Some(AST.Typed.Name(ISZ("org", "sireum", "B"), _, _)) =>

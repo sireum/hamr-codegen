@@ -191,6 +191,8 @@ import GumboCEmit._
   // the aggregate types the NaN observations of the clause or function being emitted test
   var nanTypes: ISZ[AadlType] = ISZ()
   var sites: ISZ[SiteInfo] = ISZ()
+  // the NaN observation sites (kind NAN): a site's id, and the comparison or conversion it observes
+  var nanSites: ISZ[SiteInfo] = ISZ()
   // the enum, record and array types the emitted C names, and whether it names hamr_String
   var exprTypes: ISZ[AadlType] = ISZ()
   var usesString: B = F
@@ -458,9 +460,10 @@ import GumboCEmit._
     return Some(Em(ISZ(), st"${i64Lit(v)}"))
   }
 
-  /** The NaN observation of a site: whether one of the float-bearing operands is a NaN (a signalling
-    * one for an operand that is given). */
-  def nanObservation(siteOpt: Option[NanSite], args: ISZ[NExp], values: ISZ[ST]): ISZ[ST] = {
+  /** The NaN observation of a site, `hamr_gx_nan(cx, <site>, <tests>)`: whether one of the
+    * float-bearing operands is a NaN (a signalling one for an operand that is given). Records the
+    * site's position (`nanSites`). */
+  def nanObservation(siteOpt: Option[NanSite], args: ISZ[NExp], values: ISZ[ST], posOpt: Option[Position], what: String): ISZ[ST] = {
     siteOpt match {
       case Some(ns) =>
         var tests = ISZ[ST]()
@@ -477,7 +480,13 @@ import GumboCEmit._
             case _ =>
           }
         }
-        return if (tests.isEmpty) ISZ() else ISZ(st"hamr_gx_nan(cx, ${ns.id}, ${(tests, " || ")});")
+        if (tests.isEmpty) {
+          return ISZ()
+        }
+        if (!ops.ISZOps(nanSites).exists((x: SiteInfo) => x.id == ns.id)) {
+          nanSites = nanSites :+ SiteInfo(ns.id, "NAN", posOpt, what)
+        }
+        return ISZ(st"hamr_gx_nan(cx, ${ns.id}, ${(tests, " || ")});")
       case _ => return ISZ()
     }
   }
@@ -563,7 +572,7 @@ import GumboCEmit._
       case _ => return None()
     }
     val values: ISZ[ST] = for (a <- args) yield a.value
-    val stmts: ISZ[ST] = stmtsOf(args) ++ nanObservation(o.nanSite, o.args, values)
+    val stmts: ISZ[ST] = stmtsOf(args) ++ nanObservation(o.nanSite, o.args, values, o.posOpt, s"${o.op}")
     val t0: CTy = o.args(0).ty
     val p = prefix(t0)
     val a: ST = values(0)
@@ -770,7 +779,7 @@ import GumboCEmit._
       case _ => return err(c.posOpt, s"conversions.${c.from}.${c.method} is not in the C GUMBOX's conversion table")
     }
     val a = argEm.value
-    val stmts = argEm.stmts ++ nanObservation(c.nanSite, ISZ(c.arg), ISZ(a))
+    val stmts = argEm.stmts ++ nanObservation(c.nanSite, ISZ(c.arg), ISZ(a), c.posOpt, s"${c.from}.${c.method}")
     def total(exp: ST): Option[Em] = {
       val n = fresh()
       return Some(Em(stmts :+ st"${tgt.cType} $n = $exp;", st"$n"))
@@ -839,13 +848,14 @@ import GumboCEmit._
     * error. The result is the body's type, or `declared` (a function's declared result type), which
     * must have the same C type. On failure nothing it requested remains. */
   def function(name: String, params: ISZ[ST], body: NExp, env: Env, isStatic: B, declared: Option[CTy]): Option[CFun] = {
-    val (called0, sites0, exprTypes0, usesString0) = (called, sites, exprTypes, usesString)
+    val (called0, sites0, nanSites0, exprTypes0, usesString0) = (called, sites, nanSites, exprTypes, usesString)
     callees = ISZ()
     nanTypes = ISZ()
     val r = functionH(name, params, body, env, isStatic, declared)
     if (r.isEmpty) {
       called = called0
       sites = sites0
+      nanSites = nanSites0
       exprTypes = exprTypes0
       usesString = usesString0
     }

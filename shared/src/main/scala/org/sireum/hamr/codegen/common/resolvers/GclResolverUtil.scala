@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.resolvers
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlDataPort, AadlEventDataPort, SymbolTable}
+import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlData, AadlDataPort, AadlEventDataPort, SymbolTable}
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArrayType, BaseType, EnumType, RecordType, TypeUtil}
 import org.sireum.hamr.ir.{GclMethod, GclStateVar, MTransformer, MTransformer => irMTransformer}
 import org.sireum.message.Reporter
@@ -498,6 +498,18 @@ object GclResolverUtil {
     }
 
     context match {
+      case Some(d: AadlData) =>
+        // a datatype's invariant: a bare identifier may be one of the datatype's fields
+        d.typ match {
+          case r: RecordType =>
+            r.fields.get(o.id.value) match {
+              case Some(f) =>
+                pushType(f)
+                return irMTransformer.PreResult(F, MNone())
+              case _ =>
+            }
+          case _ =>
+        }
       case Some(component) =>
         // is it a port
         component.getPorts().filter(p => p.identifier == o.id.value) match {

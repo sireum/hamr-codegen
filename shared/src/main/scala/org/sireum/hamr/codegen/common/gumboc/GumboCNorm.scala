@@ -446,6 +446,8 @@ import GumboCNorm._
         }
         return err(i.posOpt, s"In(...) is supported on a GUMBO state variable only: ${i.prettyST.render}")
       case q: AST.Exp.QuantRange => return normalizeQuant(q, ctx)
+      // a datatype invariant's value, explicit (the resolver writes an indexed field as `(this).a(...)`)
+      case t: AST.Exp.This if ctx.invariantOwner.nonEmpty => return Some(NValue(ctx.valueTy, t.posOpt))
       case _ => return err(e.posOpt, s"the construct ${e.prettyST.render} is not supported by the C GUMBOX")
     }
   }
