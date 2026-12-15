@@ -111,7 +111,9 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
 @datatype class BodyResult(val nodeOpt: Option[SyntaxNode[RustNodeKind.Type]],
                            val scopes: ISZ[Scope],
                            val bindings: ISZ[Binding],
-                           val itemRanges: ISZ[(Z, Z)],
+                           /** nested items: token range and the nesting depth around it, so item
+                             * parsing continues the same nesting budget (§4) */
+                           val itemRanges: ISZ[(Z, Z, Z)],
                            val regions: ISZ[Region],
                            /** diagnostics (span, message); the caller reports them, so a stored
                              * reporter is never deep-copied into this record */
@@ -124,7 +126,7 @@ object RustBodyParser {
   def create(toks: RustTokens, matchIdx: ISZ[Z], verus: B, scopeBase: Z, depth0: Z, limits: ParserLimits): RustBodyParser = {
     return RustBodyParser(toks = toks, matchIdx = matchIdx, verus = verus, depth = depth0, limits = limits,
       diagnostics = Buffer.create[(Span, String)](), scopes = Buffer.create[Scope](), bindings = Buffer.create[Binding](),
-      scopeStack = Buffer.create[Z](), itemRanges = Buffer.create[(Z, Z)](), regions = Buffer.create[Region](),
+      scopeStack = Buffer.create[Z](), itemRanges = Buffer.create[(Z, Z, Z)](), regions = Buffer.create[Region](),
       scopeBase = scopeBase)
   }
 
@@ -151,12 +153,12 @@ object RustBodyParser {
       itemRanges = p.itemRanges.toIS, regions = p.regions.toIS, diagnostics = p.diagnostics.toIS)
   }
 
-  /** The index after the type starting at `i` (`i` when there is none), with diagnostics; for the
-    * item parser (return types). */
-  def typeEndAt(toks: RustTokens, matchIdx: ISZ[Z], i: Z, end: Z, verus: B, depth0: Z, limits: ParserLimits): (Z, ISZ[(Span, String)]) = {
+  /** The index after the function return type starting at `i`, just after `->`, with diagnostics
+    * and regions; for the item parser. */
+  def returnTypeEndAt(toks: RustTokens, matchIdx: ISZ[Z], i: Z, end: Z, verus: B, depth0: Z, limits: ParserLimits): (Z, ISZ[(Span, String)], ISZ[Region]) = {
     val p = create(toks = toks, matchIdx = matchIdx, verus = verus, scopeBase = 0, depth0 = depth0, limits = limits)
-    val k = p.typeEnd(i, end, T)
-    return (k, p.diagnostics.toIS)
+    val k = p.returnTypeEnd(i, end, T)
+    return (k, p.diagnostics.toIS, p.regions.toIS)
   }
 
   /** The index after the expression starting at `i` (struct literals excluded, as in Verus spec
@@ -178,7 +180,7 @@ object RustBodyParser {
                              val scopes: Buffer[Scope],
                              val bindings: Buffer[Binding],
                              val scopeStack: Buffer[Z],
-                             val itemRanges: Buffer[(Z, Z)],
+                             val itemRanges: Buffer[(Z, Z, Z)],
                              val regions: Buffer[Region],
                              val scopeBase: Z) {
 
@@ -572,38 +574,13 @@ object RustBodyParser {
     }
     if (isItemStart(i)) {
       val e = itemEnd(i, end)
-      itemRanges.append((i0, e))
+      itemRanges.append((i0, e, depth))
       return (node(RustNodeKind.ItemStmt, i0, e, ISZ()), e)
     }
     if (isId(i, "let") || (verus && (isId(i, "ghost") || isId(i, "tracked")) && isId(i + 1, "let"))) {
       return letStmt(i0, if (isId(i, "let")) i else i + 1, end)
     }
-    var e = node(RustNodeKind.Error, i, i, ISZ())
-    var next: Z = i
-    if (startsBlockLike(i)) {
-      // the statement ends after the block unless `.`, `?`, or (Verus) `->` continues it
-      if (!enter(i, end)) {
-        val (te, tn) = tooDeep(i, end)
-        e = te
-        next = tn
-      } else {
-        val (b, afterB) = primary(i, end, F)
-        if ((isP(afterB, ".") || isP(afterB, "?") || (verus && isP(afterB, "->"))) && b.kind != RustNodeKind.Error) {
-          val (pe, afterP) = postfix(b, afterB, end, F)
-          val (full, afterFull) = exprFrom(pe, afterP, end, 0, F)
-          e = full
-          next = afterFull
-        } else {
-          e = b
-          next = afterB
-        }
-        leave()
-      }
-    } else {
-      val (ee, en) = expr(i, end, 0, F)
-      e = ee
-      next = en
-    }
+    val (e, next) = boundaryExpr(i, end)
     if (e.kind == RustNodeKind.Error) {
       val r = recoverStmt(next, end)
       return (node(RustNodeKind.ExprStmt, i0, r, ISZ(e)), r)
@@ -617,6 +594,29 @@ object RustBodyParser {
     error(next, s"Expected ';' or '}' after expression, found '${tok(next).text}'")
     val r = recoverStmt(next, end)
     return (node(RustNodeKind.ExprStmt, i0, r, ISZ(e)), r)
+  }
+
+  /** An expression under Rust's earlier boundary rule (a statement, or a match-arm body): one that
+    * starts with a block-like expression ends after it unless `.`, `?`, or (Verus) `->` continues
+    * it, so `true => {} (false) => {}` is two arms, not a call. */
+  def boundaryExpr(i: Z, end: Z): (SyntaxNode[RustNodeKind.Type], Z) = {
+    if (!startsBlockLike(i)) {
+      return expr(i, end, 0, F)
+    }
+    if (!enter(i, end)) {
+      return tooDeep(i, end)
+    }
+    val (e0, next0) = primary(i, end, F)
+    var e = e0
+    var next = next0
+    if ((isP(next, ".") || isP(next, "?") || (verus && isP(next, "->"))) && e.kind != RustNodeKind.Error) {
+      val (pe, afterP) = postfix(e, next, end, F)
+      val (full, afterFull) = exprFrom(pe, afterP, end, 0, F)
+      e = full
+      next = afterFull
+    }
+    leave()
+    return (e, next)
   }
 
   @pure def isBlockLike(k: RustNodeKind.Type): B = {
@@ -1267,12 +1267,12 @@ object RustBodyParser {
           m = afterG
         }
         if (isP(m, "=>")) {
-          val (body, afterBody) = expr(m + 1, cl, 0, F)
+          val (body, afterBody) = boundaryExpr(m + 1, cl)
           kids = kids :+ body
           m = afterBody
           if (body.kind == RustNodeKind.Error) {
             m = skipToSep(m, cl, F, T, "match arm")
-          } else if (m < cl && !isP(m, ",") && !isBlockLike(body.kind)) {
+          } else if (m < cl && !isP(m, ",") && (!isBlockLike(body.kind) || body.kind == RustNodeKind.MacroCall)) {
             m = skipToSep(m, cl, F, F, "match arm")
           }
         } else {
@@ -1326,7 +1326,7 @@ object RustBodyParser {
     }
     // optional `-> T` (a block body must follow)
     if (isP(k, "->")) {
-      k = typeEnd(k + 1, end, F)
+      k = returnTypeEnd(k + 1, end, F)
     }
     k = skipSpecs(k, end)
     val (body, after) = expr(k, end, 0, noStruct)
@@ -1665,7 +1665,7 @@ object RustBodyParser {
         k = skipTree(k, end)
       }
       if (isP(k, "->")) {
-        k = typeEnd(k + 1, end, F)
+        k = returnTypeEnd(k + 1, end, F)
       }
       return k
     } else if (isP(k, "?") || t.isIdentLike || isP(k, "::") || isAngleOpen(k)) {
@@ -1700,6 +1700,38 @@ object RustBodyParser {
     return k
   }
 
+  /** A return type starting at `i`, just after `->`: an optional Verus `tracked` mode, then a type
+    * (syn `ReturnType`); a missing type is diagnosed. */
+  def returnTypeEnd(i: Z, end: Z, allowPlus: B): Z = {
+    val t: Z = if (verus && isId(i, "tracked")) i + 1 else i
+    val k = typeEnd(t, end, allowPlus)
+    if (k <= t) {
+      error(t, s"Expected a return type, found '${tok(t).text}'")
+    }
+    return k
+  }
+
+  /** the rest of a Verus proof-function type after `proof_fn`: optional generic arguments, optional
+    * `[options]`, the parameter list, and an optional return type (syn `parse_fn_proof`) */
+  def proofFnEnd(i: Z, end: Z): Z = {
+    var k = i
+    if (isAngleOpen(k)) {
+      k = genericArgs(k, end)
+    }
+    if (isP(k, "[")) {
+      k = skipTree(k, end)
+    }
+    if (!isP(k, "(")) {
+      error(k, s"Expected '(' in proof_fn type, found '${tok(k).text}'")
+      return k
+    }
+    k = skipTree(k, end)
+    if (isP(k, "->")) {
+      k = returnTypeEnd(k + 1, end, F)
+    }
+    return k
+  }
+
   /** a type path `<T as Tr>::A`, `a::B<T>`, `Fn(A) -> B`, or a macro type `m!(…)` */
   def typePath(i: Z, end: Z): Z = {
     var k = i
@@ -1708,6 +1740,9 @@ object RustBodyParser {
     }
     if (isP(k, "::")) {
       k = k + 1
+    }
+    if (verus && isId(k, "proof_fn")) {
+      return proofFnEnd(k + 1, end)
     }
     var more = T
     while (more && k < end && tok(k).isIdentLike) {
@@ -1722,7 +1757,7 @@ object RustBodyParser {
       } else if (isP(k, "(")) {
         k = skipTree(k, end)
         if (isP(k, "->")) {
-          k = typeEnd(k + 1, end, F)
+          k = returnTypeEnd(k + 1, end, F)
         }
       }
       if (isP(k, "::") && tok(k + 1).isIdentLike) {

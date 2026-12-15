@@ -100,6 +100,56 @@ object CLexer {
       }
     }
 
+    /** the index of the first character at or after `k` that is not whitespace, a splice, or inside
+      * a comment (`n` when an unterminated block comment runs to the end) */
+    def skipTriviaFrom(k: Z): Z = {
+      var j = k
+      var more = T
+      while (more) {
+        j = logical(j)
+        if (j < n && cis(j).isWhitespace) {
+          j = j + 1
+        } else if (j < n && cis(j) == '/' && lc(j + 1) == '*') {
+          j = logical(j + 1) + 1
+          while (j < n && !(cis(j) == '*' && lc(j + 1) == '/')) {
+            j = j + 1
+          }
+          j = if (j < n) logical(j + 1) + 1 else n
+        } else if (j < n && cis(j) == '/' && lc(j + 1) == '/') {
+          while (j < n && cis(j) != '\n') {
+            val s = spliceLen(j)
+            j = if (s > 0) j + s else j + 1
+          }
+        } else {
+          more = F
+        }
+      }
+      return j
+    }
+
+    /** the index after the string literal (with an optional encoding prefix) at `k`, or -1 when
+      * there is none or it is unterminated */
+    def pragmaOperandEnd(k: Z): Z = {
+      var j = k
+      if (lc(j) == 'u' && lc(logical(j) + 1) == '8') {
+        j = logical(logical(j) + 1) + 1
+      } else if (lc(j) == 'L' || lc(j) == 'u' || lc(j) == 'U') {
+        j = logical(j) + 1
+      }
+      if (lc(j) != '"') {
+        return -1
+      }
+      j = logical(logical(j) + 1)
+      while (j < n && cis(j) != '"' && cis(j) != '\n') {
+        if (cis(j) == '\\') {
+          // an escape: the next logical character is literal
+          j = logical(j + 1)
+        }
+        j = logical(j + 1)
+      }
+      return if (j < n && cis(j) == '"') j + 1 else -1
+    }
+
     def logicalText(a: Z, b: Z): String = {
       val sb = Buffer.createWithCapacity[C](b - a + 1, ' ')
       var k = a
@@ -286,52 +336,26 @@ object CLexer {
           val q = lc(i)
           quoted(start, q)
           addToken(if (q == '\'') CTokenKind.Char else CTokenKind.Str, start, "")
-        } else if (word == "_Pragma" && lc(i) != '\u0000') {
-          // `_Pragma ( string-literal )` is an operator: consume only the invocation (§6.1)
-          var k = i
-          while (k < n && cis(k).isWhitespace) {
-            k = k + 1
-          }
-          if (k < n && cis(k) == '(') {
-            // the operand is one string literal: after it only whitespace and `)` may follow, and
-            // `;`, `{`, `}` cannot occur, so a missing `)` stops there instead of at the end of input
-            var depth: Z = 0
-            var done = F
-            var broken = F
-            var sawString = F
-            while (!done && !broken && k < n) {
-              if (sawString && cis(k) != ')' && !cis(k).isWhitespace) {
-                broken = T
-              } else if (cis(k) == '(') {
-                depth = depth + 1
-                k = k + 1
-              } else if (cis(k) == ')') {
-                depth = depth - 1
-                k = k + 1
-                if (depth == 0) {
-                  done = T
-                }
-              } else if (cis(k) == ';' || cis(k) == '{' || cis(k) == '}') {
-                broken = T
-              } else if (cis(k) == '"') {
-                k = k + 1
-                while (k < n && cis(k) != '"' && cis(k) != '\n') {
-                  k = if (cis(k) == '\\') k + 2 else k + 1
-                }
-                k = k + 1
-                sawString = T
-              } else {
-                k = k + 1
-              }
-            }
-            i = if (k > n) n else k
-            if (!done) {
+        } else if (word == "_Pragma" && lc(skipTriviaFrom(i)) == '(') {
+          // `_Pragma ( string-literal )` is an operator: consume only the invocation (§6.1). Its
+          // parts are separated by any trivia and may contain splices; a malformed one is
+          // diagnosed and ends after its last well-formed part, so later declarations survive
+          i = skipTriviaFrom(i) + 1
+          val s0 = skipTriviaFrom(i)
+          val strEnd = pragmaOperandEnd(s0)
+          if (strEnd < 0) {
+            error(Span(start, i - start), "Expected a string literal in _Pragma")
+          } else {
+            i = strEnd
+            val c0 = skipTriviaFrom(i)
+            if (c0 < n && cis(c0) == ')') {
+              i = c0 + 1
+            } else {
               error(Span(start, i - start), "Unterminated _Pragma invocation: missing ')'")
             }
-            addTrivia(TriviaKind.Pragma, start)
-          } else {
-            addToken(CTokenKind.Ident, start, word)
           }
+          addTrivia(TriviaKind.Pragma, start)
+          atLineStart = F
         } else {
           addToken(CTokenKind.Ident, start, word)
         }

@@ -135,6 +135,39 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                              val bindingOpt: Option[Binding],
                              val scopeOpt: Option[Scope])
 
+/** A chained hash index over the positions `0 until n` of some sequence, built in place in linear
+  * time (the persistent library maps copy their table on every insertion). `heads` maps a hash
+  * slot to the first position in it and `nexts` links positions in increasing order, -1 at the
+  * end; a chain may mix keys, so lookups compare them. */
+@datatype class ChainIndex(val heads: ISZ[Z], val nexts: ISZ[Z]) {
+  @strictpure def first(hash: Z): Z = heads(ChainIndex.slot(hash, heads.size))
+}
+
+object ChainIndex {
+  @pure def slot(hash: Z, slots: Z): Z = {
+    val r = hash % slots
+    return if (r < 0) r + slots else r
+  }
+
+  @pure def create(hashes: ISZ[Z]): ChainIndex = {
+    val slots = hashes.size * 2 + 1
+    val heads = MSZ.create[Z](slots, -1)
+    val nexts = MSZ.create[Z](hashes.size, -1)
+    var i = hashes.size - 1
+    while (i >= 0) {
+      val s = slot(hashes(i), slots)
+      nexts(i) = heads(s)
+      heads(s) = i
+      i = i - 1
+    }
+    return ChainIndex(heads = heads.toIS, nexts = nexts.toIS)
+  }
+}
+
+object RustIndex {
+  @strictpure def bindingHash(scope: Z, name: String): Z = scope * 31 + name.hash
+}
+
 @datatype class RustIndex(val source: SourceText,
                           /** the token stream that syntax nodes' token indices refer to */
                           val tokens: RustTokens,
@@ -165,37 +198,38 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
     return for (i <- allItems if i.kind == RustItemKind.Fn) yield i
   }
 
-  /** functions by path, built once (§4: repeated lookups do not rescan) */
-  @memoize def functionsByPath: HashSMap[String, ISZ[RustItem]] = {
-    var m = HashSMap.empty[String, ISZ[RustItem]]
-    for (f <- functions) {
-      val k = f.pathString
-      m.get(k) match {
-        case Some(fs) => m = m + k ~> (fs :+ f)
-        case _ => m = m + k ~> ISZ(f)
-      }
-    }
-    return m
+  @memoize def functionPaths: ISZ[String] = {
+    return for (f <- functions) yield f.pathString
+  }
+
+  /** functions by path, built once and in linear time (§4: repeated lookups do not rescan) */
+  @memoize def functionsByPath: ChainIndex = {
+    return ChainIndex.create(for (p <- functionPaths) yield p.hash)
   }
 
   /** every function at path `p` (several when duplicated or conditional), in source order */
   @pure def fnsByPath(p: String): ISZ[RustItem] = {
-    functionsByPath.get(p) match {
-      case Some(fs) => return fs
-      case _ => return ISZ()
+    val r = Buffer.create[RustItem]()
+    var i = functionsByPath.first(p.hash)
+    while (i >= 0) {
+      if (functionPaths(i) == p) {
+        r.append(functions(i))
+      }
+      i = functionsByPath.nexts(i)
     }
+    return r.toIS
   }
 
   /** every clause entry of function `fnPath` carrying GUMBO id `id`, in source order */
   @pure def gumboClauses(fnPath: String, id: String): ISZ[(String, ClauseEntry)] = {
-    var r = ISZ[(String, ClauseEntry)]()
+    val r = Buffer.create[(String, ClauseEntry)]()
     for (f <- fnsByPath(fnPath); c <- f.clauses; e <- c.entries) {
       e.gumboOpt match {
-        case Some(g) if g.id == id => r = r :+ ((c.keyword, e))
+        case Some(g) if g.id == id => r.append((c.keyword, e))
         case _ =>
       }
     }
-    return r
+    return r.toIS
   }
 
   @strictpure def errorCount: Z = lexErrors + parseErrors
@@ -252,25 +286,23 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
     return r.toIS
   }
 
-  /** bindings by (scope, name), built once (§4) */
-  @memoize def bindingsByScopeName: HashSMap[(Z, String), ISZ[Binding]] = {
-    var m = HashSMap.empty[(Z, String), ISZ[Binding]]
-    for (b <- allBindings) {
-      val k = (b.scope, b.name)
-      m.get(k) match {
-        case Some(bs) => m = m + k ~> (bs :+ b)
-        case _ => m = m + k ~> ISZ(b)
-      }
-    }
-    return m
+  /** bindings by (scope, name), built once and in linear time (§4) */
+  @memoize def bindingsByScopeName: ChainIndex = {
+    return ChainIndex.create(for (b <- allBindings) yield RustIndex.bindingHash(b.scope, b.name))
   }
 
   /** bindings named `name` declared directly in scope `scopeId`, in source order */
   @pure def bindings(scopeId: Z, name: String): ISZ[Binding] = {
-    bindingsByScopeName.get((scopeId, name)) match {
-      case Some(bs) => return bs
-      case _ => return ISZ()
+    val r = Buffer.create[Binding]()
+    var i = bindingsByScopeName.first(RustIndex.bindingHash(scopeId, name))
+    while (i >= 0) {
+      val b = allBindings(i)
+      if (b.scope == scopeId && b.name == name) {
+        r.append(b)
+      }
+      i = bindingsByScopeName.nexts(i)
     }
+    return r.toIS
   }
 
   /** The innermost recorded artifact containing `offset` (§5.5): a binding's name, a clause entry,

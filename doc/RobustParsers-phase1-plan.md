@@ -152,8 +152,8 @@ a regression test built from the review's minimal input (`RustParserUnitTest`).
   envelope it also requires the damaged function to be uncertain. GUMBO parity compares ordered id
   sequences per owner (matched by name and source order) and, where the legacy position is
   calibrated, id and clause-end positions (658 pairs); it counts the legacy gaps it skips:
-  attribute-form clauses (78), markers other than `BEGIN MARKER …` (1), same-named methods the
-  legacy map collapses (6), and 828 owners whose legacy positions drift (TODO.md). Doc ids must
+  attribute-form clauses (78), markers other than `BEGIN MARKER …` (1), and owners whose legacy
+  positions drift (TODO.md). (Its "same-named methods" exemption was too broad; see the p2 fixes.) Doc ids must
   exist in every doc-commented GUMBOX/contracts file and name an existing owner. C lexer errors
   must be zero, and every legacy C difference must be classified.
 - **Docs.** The Verus inventory's `struct_with_invariants!` row now records the `with (…)` names
@@ -163,3 +163,36 @@ a regression test built from the review's minimal input (`RustParserUnitTest`).
 Results: all 42 parser tests pass. Corpus 6,826 files and 2,151 bundles with 0 errors; Verus at the pin
 82 of 288 files with errors (all Phase 2 syntax: `assert … by`, `assert forall`, `broadcast use`,
 `atomically`, `=~~=`, `global`, atomic signatures), down from 86.
+
+## Codex review p2 fixes (2026-12-15)
+
+Codex re-reviewed the p1 fixes (`codex-p2-review.md`): the original examples are repaired; 7 P2 and
+2 P3 remained or were introduced by the fixes. All nine are fixed, each with a regression test.
+
+- **Item recovery.** A damaged item never swallows the next one, even with nothing between them
+  (`fn a() fn b() {}`). The same gap existed for `use`, `mod`, `type`, `struct`, `trait`, `impl`,
+  `const`, and `static`: their header and tail scans now stop at an unmistakable item start
+  (`isStrongItemStart`), and a missing `{` or `;` or name is diagnosed with a recovered region.
+- **Verus types.** `proof_fn<G>[options](…) -> T` types, and `tracked` return modes at every level
+  (`returnTypeEnd`, shared by signatures, fn pointers, `Fn(…)` sugar, and closures); a missing type
+  after `->` is diagnosed.
+- **Match arms** use the same earlier-boundary entry point as statements (`boundaryExpr`).
+- **Clause entries.** A block after a comma is an entry when a comma follows it, else the body.
+- **Lookup maps** are chained hash indexes built in place (`ChainIndex`). The review pointed at
+  repeated names; distinct names were quadratic too, because the persistent library maps copy their
+  table on every insertion.
+- **C `_Pragma`** is parsed as `_Pragma ( string )` with any trivia and splices between and inside
+  its parts; a malformed one ends after its last well-formed part.
+- **One nesting budget** continues through items nested in bodies, and return-type nesting regions
+  reach the index.
+- **Parity oracles.** GUMBO owners are matched inside their enclosing declaration, in source order;
+  one to one; the 790 containers inside modules and function bodies, which the legacy scanner does
+  not index, are counted, and its reading of `extern "C" fn f() {` and `extern crate c;` as extern
+  blocks (1,008) is modelled explicitly. No same-named methods collapse in the corpus: the 6 names
+  exempted before were not collapses (e.g. a module function sharing a top-level name). Doc ids
+  (2,139) equal an independent text oracle, owner included. C differences are classified by an
+  independent character mask instead of the new lexer.
+
+Results: all 47 parser tests pass. Corpus 6,826 files and 2,151 bundles with 0 errors; parity 51,120
+functions matched, 0 failures; fuzz 1,200 mutations, 0 crashes; lookup-map construction 4N/N ratios
+3.1–5.4; Verus at the pin unchanged at 82 of 288 files with errors (Phase 2 syntax).

@@ -583,8 +583,8 @@ The legacy Rust scanner (`microkit/plugins/reporting/RustParser.scala`) loses li
 count over some constructs it skips, so later function positions point too early: in the Isolette
 Microkit `domain_monitor/src/lib.rs` it puts `panic` at line 44 (offset 1748) where it is at
 line 83 (offset 2962), and `logging.rs`'s `init_logging` at line 24 instead of 32 (attributes and
-`use`/`static` items precede it). The Phase 1 GUMBO parity test (`RustParserSpikeTest`) finds 828
-of 51,105 matched functions skewed this way. Not investigated further: the report's source links
+`use`/`static` items precede it). The Phase 1 GUMBO parity test (`RustParserSpikeTest`) finds 829
+of 51,120 matched functions skewed this way. Not investigated further: the report's source links
 for those functions are wrong today, and the robust parser replaces the scanner (§8); the
 compatibility matrix (§8) must not reproduce this.
 

@@ -613,10 +613,11 @@ object MarkerIndex {
           if (!stop && k < limit && tok(k).isPunct(",")) {
             k = k + 1
             val nt = tok(k)
-            if (k >= limit || (nt.kind == RustTokenKind.Ident && ops.ISZOps(RustItemParser.specKeywords).contains(nt.text)) ||
-              (form == SpecForm.Macro && nt.isPunct("{"))) {
+            // a block after the comma is the body, unless a comma follows it: `{…},` is an entry
+            val atBody = form == SpecForm.Macro && nt.isPunct("{") && !isP(skipTree(k, limit), ",")
+            if (k >= limit || isSpecKeyword(k) || atBody) {
               // a trailing comma before the next clause, the end, or the body
-              if (form == SpecForm.Macro && nt.isPunct("{")) {
+              if (atBody) {
                 stop = T
               }
               moreEntries = F
@@ -855,7 +856,11 @@ object MarkerIndex {
           nameSpanOpt = None(), vis = vis, attrs = attrs, qualifiers = quals, params = ISZ(), retText = "",
           bodySpanOpt = None(), clauses = ISZ(), fields = ISZ(), selfType = "", traitOpt = None(), children = ISZ(),
           inVerus = verus, uncertain = uncertain, body = None())
-        if (t.isIdent("fn")) {
+        if ((t.isIdent("struct") || t.isIdent("enum") || t.isIdent("trait") || t.isIdent("type") ||
+          t.isIdent("const") || t.isIdent("static")) && !hasName(i)) {
+          i = recover(itemStart, i, end)
+          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Error, name = "", nameSpanOpt = None(), endIdx = i))
+        } else if (t.isIdent("fn")) {
           val (item, next) = parseFn(kwIdx = kwIdx, end = end, item0 = mk(proto = proto, itemStart = itemStart, k = RustItemKind.Fn, name = "", nameSpanOpt = None(), endIdx = kwIdx + 1), verus = verus, depth = depth)
           val fn = item(clauses = attrSpecClauses ++ item.clauses)
           collectDocIds(first = docOwnerTok, last = kwIdx, owner = fn.path)
@@ -873,7 +878,7 @@ object MarkerIndex {
         } else if (t.isIdent("trait")) {
           val nameIdx = kwIdx + 1
           val name = tok(nameIdx).text
-          val br = findTop(a = nameIdx + 1, b = end, words = ISZ(), puncts = ISZ("{", ";"))
+          val br = findRequired(from = kwIdx, a = nameIdx + 1, b = end, puncts = ISZ("{", ";"), what = "trait header")
           if (br < end && isP(br, "{")) {
             val cl = closeOf(br, end)
             val unc = uncertain || matchIdx(br) < 0
@@ -882,8 +887,8 @@ object MarkerIndex {
               bodySpanOpt = Some(spanOf(br, cl + 1))))
             i = if (cl < end) cl + 1 else end
           } else {
-            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Trait, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = br + 1))
-            i = if (br < end) br + 1 else end
+            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Trait, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = pastSemi(br, end)))
+            i = pastSemi(br, end)
           }
         } else if (t.isIdent("mod") && tok(i + 1).isIdentLike) {
           val name = tok(i + 1).text
@@ -894,16 +899,17 @@ object MarkerIndex {
             items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = cl + 1)(children = children, uncertain = unc))
             i = if (cl < end) cl + 1 else end
           } else {
-            val semi = findTop(a = i + 2, b = end, words = ISZ(), puncts = ISZ(";"))
-            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = semi + 1))
-            i = if (semi < end) semi + 1 else end
+            val next = pastSemi(findRequired(from = kwIdx, a = i + 2, b = end, puncts = ISZ(";"), what = "module declaration"), end)
+            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = next))
+            i = next
           }
         } else if (t.isIdent("use") || (t.isIdent("extern") && isId(i + 1, "crate")) ||
           (t.isIdent("broadcast") && isId(i + 1, "use"))) {
-          val semi = findTop(a = i + 1, b = end, words = ISZ(), puncts = ISZ(";"))
+          val pathStart: Z = if (t.isIdent("use")) i + 1 else i + 2
+          val next = pastSemi(findRequired(from = kwIdx, a = pathStart, b = end, puncts = ISZ(";"), what = "use declaration"), end)
           val k: RustItemKind.Type = if (t.isIdent("use")) RustItemKind.Use else if (t.isIdent("extern")) RustItemKind.ExternCrate else RustItemKind.BroadcastUse
-          items.append(mk(proto = proto, itemStart = itemStart, k = k, name = "", nameSpanOpt = None(), endIdx = semi + 1))
-          i = if (semi < end) semi + 1 else end
+          items.append(mk(proto = proto, itemStart = itemStart, k = k, name = "", nameSpanOpt = None(), endIdx = next))
+          i = next
         } else if (isP(i, "{") && ops.ISZOps(quals).exists((q: String) => ops.StringOps(q).startsWith("extern"))) {
           val cl = closeOf(i, end)
           val unc = uncertain || matchIdx(i) < 0
@@ -916,13 +922,13 @@ object MarkerIndex {
             nameIdx = nameIdx + 1
           }
           val name = tok(nameIdx).text
-          val next = constEnd(nameIdx + 1, end)
+          val next = constEnd(kwIdx, nameIdx + 1, end)
           items.append(mk(proto = proto, itemStart = itemStart, k = if (t.isIdent("const")) RustItemKind.Const else RustItemKind.Static, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = next))
           i = next
         } else if (t.isIdent("type")) {
-          val semi = findTop(a = i + 1, b = end, words = ISZ(), puncts = ISZ(";"))
-          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.TypeAlias, name = tok(i + 1).text, nameSpanOpt = Some(tok(i + 1).span), endIdx = semi + 1))
-          i = if (semi < end) semi + 1 else end
+          val next = pastSemi(findRequired(from = kwIdx, a = i + 2, b = end, puncts = ISZ(";"), what = "type alias"), end)
+          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.TypeAlias, name = tok(i + 1).text, nameSpanOpt = Some(tok(i + 1).span), endIdx = next))
+          i = next
         } else if (t.isIdent("macro_rules") && isP(i + 1, "!")) {
           val name = tok(i + 2).text
           var next = skipTree(i + 3, end)
@@ -942,12 +948,12 @@ object MarkerIndex {
           i = if (cl < end) cl + 1 else end
         } else if (t.isIdent("broadcast") && isId(i + 1, "group")) {
           val name = tok(i + 2).text
-          val br = findTop(a = i + 3, b = end, words = ISZ(), puncts = ISZ("{", ";"))
-          val next = skipTree(br, end)
+          val br = findRequired(from = kwIdx, a = i + 3, b = end, puncts = ISZ("{", ";"), what = "broadcast group")
+          val next: Z = if (br < end && isP(br, "{")) skipTree(br, end) else pastSemi(br, end)
           items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.BroadcastGroup, name = name, nameSpanOpt = Some(tok(i + 2).span), endIdx = next))
           i = next
         } else if (t.isIdent("assume_specification")) {
-          val next = constEnd(i + 1, end)
+          val next = constEnd(kwIdx, i + 1, end)
           items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.AssumeSpecification, name = "", nameSpanOpt = None(), endIdx = next))
           i = next
         } else if (t.isIdentLike && (isP(i + 1, "!") || isP(i + 1, "::"))) {
@@ -995,6 +1001,67 @@ object MarkerIndex {
     return items.toIS
   }
 
+  /** A token that can only start an item, at the top level of an item's header or tail: unlike
+    * `isItemBoundary`, never a token that types and expressions also use (`fn(u8)`, `impl Tr`,
+    * `unsafe { … }`, `const`). */
+  @pure def isStrongItemStart(i: Z): B = {
+    val t = tok(i)
+    if (t.kind != RustTokenKind.Ident) {
+      return F
+    }
+    val w = t.text
+    if (w == "fn" || w == "struct" || w == "enum" || w == "trait" || w == "mod" || w == "type" || w == "static") {
+      return tok(i + 1).isIdentLike
+    }
+    if (w == "use") {
+      return tok(i + 1).isIdentLike || isP(i + 1, "::") || isP(i + 1, "{")
+    }
+    return w == "pub" || ((w == "macro_rules" || w == "verus") && isP(i + 1, "!"))
+  }
+
+  /** the first top-level token in `[a, b)` that is one of `words` or `puncts`, or an unmistakable
+    * start of the next item (§4: damage never swallows the next item); `b` if none */
+  @pure def scanHeader(a: Z, b: Z, words: ISZ[String], puncts: ISZ[String]): Z = {
+    var k = a
+    while (k < b) {
+      val t = tok(k)
+      if ((t.kind == RustTokenKind.Ident && ops.ISZOps(words).contains(t.text)) ||
+        (t.kind == RustTokenKind.Punct && ops.ISZOps(puncts).contains(t.text)) || isStrongItemStart(k)) {
+        return k
+      }
+      k = skipTree(k, b)
+    }
+    return b
+  }
+
+  /** `scanHeader` for a required punctuation token of `what`: when it is missing, that is diagnosed
+    * and `[from, result)` is recorded as recovered */
+  def findRequired(from: Z, a: Z, b: Z, puncts: ISZ[String], what: String): Z = {
+    val k = scanHeader(a, b, ISZ(), puncts)
+    if (k >= b || tok(k).kind != RustTokenKind.Punct) {
+      missing(from, k, st"${(for (p <- puncts) yield st"'$p'", " or ")}".render, what)
+    }
+    return k
+  }
+
+  def missing(from: Z, k: Z, expected: String, what: String): Unit = {
+    error(k, s"Expected $expected in $what")
+    if (k > from) {
+      regions.append(Region(RegionKind.Recovered, spanOf(from, k), what))
+    }
+  }
+
+  /** just past the `;` at `k`, or `k` itself when there is none there */
+  @pure def pastSemi(k: Z, end: Z): Z = {
+    return if (k < end && isP(k, ";")) k + 1 else k
+  }
+
+  /** whether the item keyword at `i` is followed by a name (after `mut` for a static) */
+  @pure def hasName(i: Z): B = {
+    val n: Z = if (isId(i, "static") && isId(i + 1, "mut")) i + 2 else i + 1
+    return tok(n).isIdentLike && !isStrongItemStart(n)
+  }
+
   @pure def mk(proto: RustItem, itemStart: Z, k: RustItemKind.Type, name: String, nameSpanOpt: Option[Span], endIdx: Z): RustItem = {
     return proto(kind = k, name = name, path = if (name == "") proto.path else proto.path :+ name,
       span = spanOf(itemStart, endIdx), nameSpanOpt = nameSpanOpt)
@@ -1022,11 +1089,11 @@ object MarkerIndex {
   }
 
   /** end of a const/static/assume_specification item: after its `;`, or after a block body that is
-    * not followed by `;` (Verus `exec const C: T ensures E { … }`) */
-  @pure def constEnd(a: Z, end: Z): Z = {
-    var sawEq = F
+    * not followed by `;` (Verus `exec const C: T ensures E { … }`); a missing end is diagnosed */
+  def constEnd(from: Z, a: Z, end: Z): Z = {
     var k = a
-    while (k < end) {
+    var sawEq = F
+    while (k < end && !isStrongItemStart(k)) {
       val t = tok(k)
       if (t.isPunct(";")) {
         return k + 1
@@ -1035,20 +1102,33 @@ object MarkerIndex {
         sawEq = T
       }
       if (t.isPunct("{") && !sawEq) {
-        val after = skipTree(k, end)
-        return if (isP(after, ";")) after + 1 else after
+        return pastSemi(skipTree(k, end), end)
       }
       k = skipTree(k, end)
     }
-    return end
+    missing(from, k, "';'", "constant or specification item")
+    return k
+  }
+
+  /** The end of a damaged function signature from `k` (§4): this item's `;` or body `{`, but never
+    * past the next item boundary, which may be at `k` itself (`fn a() fn b() {}` keeps `b`). */
+  def resyncFn(k: Z, end: Z): Z = {
+    var r = k
+    while (r < end && !isP(r, ";") && !isP(r, "{") && !isItemBoundary(r)) {
+      r = skipTree(r, end)
+    }
+    if (r > k) {
+      regions.append(Region(RegionKind.Recovered, spanOf(k, r), "function signature"))
+    }
+    return r
   }
 
   def parseFn(kwIdx: Z, end: Z, item0: RustItem, verus: B, depth: Z): (RustItem, Z) = {
     val nameIdx = kwIdx + 1
-    if (!tok(nameIdx).isIdentLike) {
+    if (!tok(nameIdx).isIdentLike || isStrongItemStart(nameIdx)) {
       error(nameIdx, "Expected a function name")
-      val next = findTop(a = nameIdx, b = end, words = ISZ(), puncts = ISZ(";", "{"))
-      val e = skipTree(next, end)
+      val r = resyncFn(nameIdx, end)
+      val e: Z = if (r < end && isP(r, "{")) skipTree(r, end) else pastSemi(r, end)
       return (item0(kind = RustItemKind.Error, span = spanOf(kwIdx, e)), e)
     }
     val name = tok(nameIdx).text
@@ -1071,19 +1151,17 @@ object MarkerIndex {
     }
     var retText: String = ""
     if (isP(k, "->")) {
-      // Verus return mode `-> tracked T` / `-> ghost T`
-      val tyStart: Z = if (verus && (isId(k + 1, "tracked") || isId(k + 1, "ghost")) && !isP(k + 2, "::")) k + 2 else k + 1
-      val (re, diags) = RustBodyParser.typeEndAt(toks = toks, matchIdx = matchIdx, i = tyStart, end = end, verus = verus,
-        depth0 = depth, limits = limits)
+      val (re, diags, regs) = RustBodyParser.returnTypeEndAt(toks = toks, matchIdx = matchIdx, i = k + 1, end = end,
+        verus = verus, depth0 = depth, limits = limits)
       reportAll(diags)
-      if (re <= tyStart) {
-        error(tyStart, s"Expected a return type for function '$name'")
+      for (r <- regs) {
+        regions.append(r)
       }
       retText = textOf(k + 1, re)
       k = re
     }
     if (isId(k, "where")) {
-      k = findTop(a = k + 1, b = end, words = RustItemParser.specKeywords, puncts = ISZ("{", ";"))
+      k = scanHeader(k + 1, end, RustItemParser.specKeywords, ISZ("{", ";"))
     }
     var clauses = ISZ[Clause]()
     if (verus && isSpecKeyword(k)) {
@@ -1098,22 +1176,12 @@ object MarkerIndex {
     } else if (isP(k, ";")) {
       next = k + 1
     } else {
-      // §4 recovery: resynchronize at this item's `;` or body `{`, but never past the next item
-      // boundary (`fn a() junk fn b() {}` keeps `b`)
       error(k, s"Expected a body or ';' for function '$name', found '${textOf(k, k + 1)}'")
-      var r = k
-      while (r < end && !isP(r, ";") && !isP(r, "{") && !(r > k && isItemBoundary(r))) {
-        r = skipTree(r, end)
-      }
-      if (r > k) {
-        regions.append(Region(RegionKind.Recovered, spanOf(k, r), "function signature"))
-      }
-      if (isP(r, "{")) {
+      val r = resyncFn(k, end)
+      if (r < end && isP(r, "{")) {
         bodyOpen = r
-      } else if (isP(r, ";")) {
-        next = r + 1
       } else {
-        next = if (r > k) r else k + 1
+        next = pastSemi(r, end)
       }
     }
     var bodyOpt: Option[Span] = None()
@@ -1126,7 +1194,7 @@ object MarkerIndex {
       unc = unc || matchIdx(bodyOpen) < 0
     }
     // Phase 1: parameters (also of bodyless functions) and the body are parsed (§5.2, §5.5); items
-    // inside the body are parsed here as nested items
+    // inside the body are parsed here as nested items, at the depth where the body parser met them
     val br = RustBodyParser.parseFn(toks = toks, matchIdx = matchIdx, sigOpen = sigOpen, params = paramRanges.toIS,
       bodyOpen = bodyOpen, bodyClose = bodyClose, sigEnd = next, verus = verus, scopeBase = scopeCount,
       depth0 = depth, limits = limits)
@@ -1137,7 +1205,7 @@ object MarkerIndex {
     }
     for (r <- br.itemRanges) {
       for (ni <- parseItems(start = r._1, end = r._2, modPath = item0.path :+ name, verus = verus,
-        uncertain = unc, depth = depth + 1)) {
+        uncertain = unc, depth = r._3)) {
         nested.append(ni)
       }
     }
@@ -1194,7 +1262,9 @@ object MarkerIndex {
     }
     // a tuple struct's `(` follows the name/generics directly; otherwise skip a where clause
     // (whose bounds may contain `Fn(u8)`) to the `{` or `;`
-    k = if (isP(k, "(")) k else findTop(a = k, b = end, words = ISZ(), puncts = ISZ("{", ";"))
+    if (!isP(k, "(")) {
+      k = findRequired(from = kwIdx, a = k, b = end, puncts = ISZ("{", ";"), what = "type definition")
+    }
     val fields = Buffer.create[RustField]()
     var next: Z = k
     if (isP(k, "{")) {
@@ -1209,8 +1279,7 @@ object MarkerIndex {
       }
       next = if (cl < end) cl + 1 else end
     } else if (isP(k, "(")) {
-      next = findTop(a = k, b = end, words = ISZ(), puncts = ISZ(";"))
-      next = if (next < end) next + 1 else end
+      next = pastSemi(findRequired(from = kwIdx, a = k, b = end, puncts = ISZ(";"), what = "tuple struct"), end)
     } else if (isP(k, ";")) {
       next = k + 1
     }
@@ -1252,7 +1321,7 @@ object MarkerIndex {
     if (isP(k, "!")) {
       k = k + 1
     }
-    val br = findTop(a = k, b = end, words = ISZ(), puncts = ISZ("{", ";"))
+    val br = findRequired(from = kwIdx, a = k, b = end, puncts = ISZ("{", ";"), what = "impl header")
     val whereIdx = findTop(a = k, b = br, words = ISZ("where"), puncts = ISZ())
     val forIdx = findTop(a = k, b = whereIdx, words = ISZ("for"), puncts = ISZ())
     val (traitOpt, selfType): (Option[String], String) =
@@ -1273,7 +1342,7 @@ object MarkerIndex {
       bodyOpt = Some(spanOf(br, cl + 1))
       next = if (cl < end) cl + 1 else end
     } else {
-      next = if (br < end) br + 1 else end
+      next = pastSemi(br, end)
     }
     val item = item0(selfType = selfType, traitOpt = traitOpt, children = children, bodySpanOpt = bodyOpt, uncertain = unc)
     return (item(span = Span(item0.span.offset, spanOf(kwIdx, next).end - item0.span.offset)), next)
