@@ -18,6 +18,10 @@ object Linter {
 
     @pure def lint_Threads(): Unit = {
       for (thread <- symbolTable.getThreads()) {
+        if (thread.isHybrid() && thread.periodPs.isEmpty) {
+          val mesg = s"Must specify ${OsateProperties.TIMING_PROPERTIES__PERIOD} for hybrid thread ${thread.identifier}"
+          reporter.error(thread.component.identifier.pos, CommonUtil.toolName, mesg)
+        }
         if (thread.toVirtualMachine(symbolTable)) {
           val parent = thread.getParent(symbolTable)
           parent.getBoundProcessor(symbolTable) match {

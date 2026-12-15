@@ -138,6 +138,7 @@ object SingletonEntryPointProviderPlugin {
 
     if (!isBless) {
       dispatchProtocol match {
+        case Dispatch_Protocol.Hybrid => halt("Infeasible: CodeGen rejects Hybrid threads on this platform")
         case Dispatch_Protocol.Sporadic =>
           var isFirst = T
           val cases: ISZ[ST] = ports.filter((p: Port) => CommonUtil.isEventPort(p.feature) && CommonUtil.isInFeature(p.feature)).map((m: Port) => {
@@ -189,6 +190,7 @@ object SingletonEntryPointProviderPlugin {
       val apiId = ApiTemplate.apiOperationalId
       val ret: ST =
         dispatchProtocol match {
+          case Dispatch_Protocol.Hybrid => halt("Infeasible: CodeGen rejects Hybrid threads on this platform")
           case Dispatch_Protocol.Sporadic =>
             st"""val EventTriggered(dispatchedPortIds) = Art.dispatchStatus(${bridgeName})
                 |Art.receiveInput(dispatchedPortIds, dataInPortIds)

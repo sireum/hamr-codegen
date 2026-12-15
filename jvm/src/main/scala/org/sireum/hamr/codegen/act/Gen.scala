@@ -1037,6 +1037,7 @@ import org.sireum.ops.ISZOps
 
       case Dispatch_Protocol.Sporadic =>
 
+      case Dispatch_Protocol.Hybrid => halt("Infeasible: CodeGen rejects Hybrid threads on this platform")
     }
 
     val names: NameProvider = NameUtil.getAirNameProvider (c, hamrBasePackageName.get)

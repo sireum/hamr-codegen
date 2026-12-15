@@ -155,6 +155,10 @@ object Generator {
     return ops.StringOps(portType).substring(portType.size - 7, portType.size) == "::Empty"
   }
 
+  // Exactly Sporadic.  The strict C++, Python and micro-ROS generators use it as the opposite of
+  // Periodic, which is sound only because RosLinter.checkHybridThreads rejects Hybrid threads there.
+  // Code that can meet a Hybrid thread asks component.dispatchesOnArrival() or
+  // component.hasPeriodicDispatch() instead.
   def isSporadic(component: AadlThread): B = {
     return component.dispatchProtocol == Dispatch_Protocol.Sporadic
   }
@@ -1656,7 +1660,18 @@ object Generator {
 
   // Example:
   //  cb_group_ = this->create_callback_group(rclcpp::CallbackGroupType::Reentrant);
-  def genCppCallbackGroupVar(): ST = {
+  //
+  // A Hybrid node's group is MutuallyExclusive.  Its timer and all its subscriptions, data ports
+  // included, are in the group, so no two dispatches overlap and no data port changes during one; and
+  // since the executor does not select the timer while the group is busy, periods missed during a long
+  // dispatch collapse into one tick (doc/HybridDispatch-design.md, rules R2, R5 and R7).
+  def genCppCallbackGroupVar(component: AadlThread): ST = {
+    if (component.isHybrid()) {
+      return (
+        st"""// Hybrid dispatch: the timer and every subscription share one mutually exclusive group, so
+            |// this node runs one dispatch at a time and no data port changes during a dispatch
+            |${callback_group_name} = this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);""")
+    }
     val callbackGroup: ST =
       st"${callback_group_name} = this->create_callback_group(rclcpp::CallbackGroupType::${callback_group_type});"
     return callbackGroup
@@ -1722,18 +1737,18 @@ object Generator {
   //    "temp_control_currentTemp",
   //     1,
   //     std::bind(&TempControl::handle_currentTemp, this, std::placeholders::_1));
-  // sporadic: the receiving node's dispatch protocol.  A sporadic node's event port is bound to
-  // event_handle_<port>, which calls the user's no-argument handle_<port>; a periodic node's event
-  // port is stored like any other input (genCppSubscriptionHandlerPeriodic), the only handle_<port>
-  // its header declares.
+  // dispatchesOnArrival: whether an arrival dispatches the receiving node.  If so (Sporadic, Hybrid),
+  // an event port is bound to event_handle_<port>, which calls the user's no-argument handle_<port>;
+  // a periodic node's event port is stored like any other input (genCppSubscriptionHandlerPeriodic),
+  // the only handle_<port> its header declares.
   def genCppTopicSubscription(inPort: AadlPort, nodeName: String, portType: String, derivedTopicNames: ISZ[String],
-                              sporadic: B): ST = {
+                              dispatchesOnArrival: B): ST = {
     val portName = genPortName(inPort)
     val handlerName = inPort.identifier
     val outPortNames = subscriptionTopicNames(inPort, derivedTopicNames)
 
     var handler: ST = st""
-    if (isEventPort(portType) && sporadic) {
+    if (isEventPort(portType) && dispatchesOnArrival) {
       handler = st"&${nodeName}::event_handle_${handlerName}"
     }
     else {
@@ -2645,7 +2660,8 @@ object Generator {
     return timeTriggeredHeader
   }
 
-  def genCppTimeTriggeredMethod(nodeName: String, inDataPorts: ISZ[AadlPort], examplePublishers: ISZ[ST],
+  // hybrid: the node's event inputs dispatch their handlers, so the stub says how to get at them here
+  def genCppTimeTriggeredMethod(nodeName: String, hybrid: B, inDataPorts: ISZ[AadlPort], examplePublishers: ISZ[ST],
                                 packageName: String, datatypeMap: Map[AadlType, Ros2Datatype],
                                 strictAADLMode: B, reporter: Reporter): ST = {
     var exampleUsage: ST = st""
@@ -2670,10 +2686,18 @@ object Generator {
     }
 
     var timeTriggered: ST =
-      st"""void ${nodeName}::timeTriggered()
-          |{
-          |    // Handle communication
-        """
+      if (hybrid)
+        st"""void ${nodeName}::timeTriggered()
+            |{
+            |    // Runs every period, never at the same time as a handle_<port> method.  Events are not
+            |    // readable here: each is delivered to its handler, which can save what is needed here in
+            |    // a member variable.
+          """
+      else
+        st"""void ${nodeName}::timeTriggered()
+            |{
+            |    // Handle communication
+          """
 
     if (inDataPorts.size > 0) {
       timeTriggered =
@@ -2925,7 +2949,7 @@ object Generator {
           else {
             subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, 1)
           }
-          if (isSporadic(component) && !p.isInstanceOf[AadlDataPort]) {
+          if (component.dispatchesOnArrival() && !p.isInstanceOf[AadlDataPort]) {
             subscriptionHandlerHeaders = subscriptionHandlerHeaders :+
               genCppSubscriptionHandlerVirtualHeader(p, portDatatype)
           }
@@ -3108,10 +3132,16 @@ object Generator {
     }
 
     if (hasMsgHolders) {
+      val holderComment: ST =
+        if (component.isHybrid())
+          st"""// Guards the holders above.  The callbacks of this node do not overlap, so this matters only
+              |// if user code calls get_<port> from a thread of its own."""
+        else
+          st"""// Guards the holders above: a subscription handler stores one while get_<port> may
+              |// read it on another executor thread (the callback group is Reentrant)."""
       fileBody =
         st"""${fileBody}
-            |    // Guards the holders above: a subscription handler stores one while get_<port> may
-            |    // read it on another executor thread (the callback group is Reentrant).
+            |    ${holderComment}
             |    std::mutex ${holder_mutex_name};
           """
     }
@@ -3133,7 +3163,7 @@ object Generator {
           |    ${(subscriptionHeaders ++ publisherHeaders, "\n")}
         """
 
-    if (!isSporadic(component)) {
+    if (component.hasPeriodicDispatch()) {
       fileBody =
         st"""${fileBody}
             |    //=================================================
@@ -3287,24 +3317,24 @@ object Generator {
             if (connectionMap.get(p.path).nonEmpty) {
               val outputPorts = connectionMap.get(p.path).get
               val outputPortNames = getPortNames(outputPorts)
-              subscribers = subscribers :+ genCppTopicSubscription(p, nodeName, portDatatype, outputPortNames, isSporadic(component))
+              subscribers = subscribers :+ genCppTopicSubscription(p, nodeName, portDatatype, outputPortNames, component.dispatchesOnArrival())
             }
             else {
               // In ports with no connections should still subscribe to a topic
               subscribers = subscribers :+
-                genCppTopicSubscription(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)), isSporadic(component))
+                genCppTopicSubscription(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)), component.dispatchesOnArrival())
             }
           }
           else {
             subscribers = subscribers :+
-              genCppTopicSubscription(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)), isSporadic(component))
+              genCppTopicSubscription(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)), component.dispatchesOnArrival())
           }
-          // Specifically for a sporadic node's event ports, not eventdata ports (no data to be handled);
-          // a periodic node stores an event like any other input
-          if (isEventPort(portDatatype) && isSporadic(component)) {
+          // Specifically for the event ports, not eventdata ports (no data to be handled), of a node that
+          // arrivals dispatch; a periodic node stores an event like any other input
+          if (isEventPort(portDatatype) && component.dispatchesOnArrival()) {
             eventPortHandlers = eventPortHandlers :+ genCppEventPortHandler(p, nodeName, portDatatype)
           }
-          if (!isSporadic(component) || p.isInstanceOf[AadlDataPort]) {
+          if (!component.dispatchesOnArrival() || p.isInstanceOf[AadlDataPort]) {
             subscriberMethods = subscriberMethods :+
               genCppSubscriptionHandlerPeriodic(p, nodeName, portDatatype)
             subscriptionMessageGetters = subscriptionMessageGetters :+ genCppGetSubscriptionMessage(p, nodeName, portDatatype)
@@ -3343,7 +3373,7 @@ object Generator {
           |
           |${nodeName}::${nodeName}() : Node(${genCppNodeCtorArgs(component)})
           |{
-          |    ${genCppCallbackGroupVar()}"""
+          |    ${genCppCallbackGroupVar(component)}"""
 
     if (hasInPorts) {
       fileBody =
@@ -3357,7 +3387,7 @@ object Generator {
           |    // Setting up connections
           |    ${(subscribers ++ publishers, "\n")}"""
 
-    if (!isSporadic(component)) {
+    if (component.hasPeriodicDispatch()) {
       if (strictAADLMode) {
         fileBody =
           st"""${fileBody}
@@ -3405,7 +3435,7 @@ object Generator {
           """
     }
 
-    // eventPortHandlers too: a lax sporadic node binds each event port's subscription to
+    // eventPortHandlers too: a lax node that arrivals dispatch binds each event port's subscription to
     // event_handle_<port>, so those handlers must be emitted even when the node has nothing else for
     // this section -- no data inputs and no outputs, e.g. one that only receives events or event data
     if (subscriberMethods.size > 0 || publisherMethods.size > 0 || (strictAADLMode && subscribers.size > 0) ||
@@ -3483,7 +3513,7 @@ object Generator {
     val fileName = genCppNodeSourceHeaderName(nodeName)
 
     var subscriptionHandlers: ISZ[ST] = IS()
-    if (isSporadic(component)) {
+    if (component.dispatchesOnArrival()) {
       for (p <- generatedPorts(component)) {
         val portDatatype: String = genPortDatatype(p, packageName, datatypeMap, reporter)
         if (p.direction == Direction.In && !p.isInstanceOf[AadlDataPort]) {
@@ -3496,7 +3526,7 @@ object Generator {
         }
       }
     }
-    else {
+    if (component.hasPeriodicDispatch()) {
       subscriptionHandlers = subscriptionHandlers :+ genCppTimeTriggeredMethodHeader()
     }
 
@@ -3567,7 +3597,7 @@ object Generator {
     }
 
     var subscriptionHandlers: ISZ[ST] = IS()
-    if (isSporadic(component)) {
+    if (component.dispatchesOnArrival()) {
       var firstSubscriptionHandler: B = true
 
       for (p <- generatedPorts(component)) {
@@ -3598,9 +3628,10 @@ object Generator {
         }
       }
     }
-    else {
+    if (component.hasPeriodicDispatch()) {
       subscriptionHandlers = subscriptionHandlers :+
-        genCppTimeTriggeredMethod(nodeName, inDataPorts, examplePublishers, packageName, datatypeMap, strictAADLMode, reporter)
+        genCppTimeTriggeredMethod(nodeName, component.isHybrid(), inDataPorts, examplePublishers, packageName, datatypeMap,
+          strictAADLMode, reporter)
     }
 
     var includeFiles: ST = st"#include \"${packageName}/user_headers/${nodeName}${cpp_src_node_header_name_suffix}\""
@@ -6457,6 +6488,7 @@ object Generator {
     val hasPyPkg: B = isPython && ros2Threads.nonEmpty
     val hasCppPkg: B = !isPython && ros2Threads.nonEmpty
     val hasMicroRos: B = microRosThreads.nonEmpty
+    val hybridNodes: ISZ[ST] = for (t <- ros2Threads if t.isHybrid()) yield st"`${genNodeName(t)}`"
     var notes = ISZ[ST]()
     if (hasCppPkg) {
       notes = notes :+
@@ -6473,6 +6505,21 @@ object Generator {
             |  `"C_Cpp.default.compileCommands": "$${workspaceFolder}/build/compile_commands.json"`
             |  in `.vscode/settings.json` (a folder above it opened instead: adjust the path).  To turn
             |  the export off, build with `--cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=OFF`."""
+    }
+    if (hybridNodes.nonEmpty) {
+      notes = notes :+
+        st"""- Hybrid nodes (${(hybridNodes, ", ")}) run `handle_<port>` for each message on an event
+            |  or event data port and `timeTriggered` every period, one at a time and in no promised order.
+            |  `timeTriggered` cannot read events; let the handler save what it needs in a member variable.
+            |  A message that arrives while one is already waiting on the same topic replaces it.  After a
+            |  method that runs past one or more periods, `timeTriggered` runs once, not once per missed
+            |  period.  Keep the methods short: if together they need more time than there is, messages
+            |  are lost, one port may be served far less often than another, and if `timeTriggered`
+            |  alone takes a whole period, messages may never be handled."""
+      notes = notes :+
+        st"""- When a thread of an existing workspace becomes Hybrid, or gains an event port, regenerating
+            |  declares the new methods in the node's header but does not add them to your user file: the
+            |  build fails until you define them there."""
     }
     if (hasMicroRos) {
       notes = notes :+
@@ -6595,7 +6642,7 @@ object Generator {
 
     val nodeTableRows: ISZ[ST] =
       (for (t <- ros2Threads) yield
-        st"| `${genExecutableFileName(genNodeName(t))}` | `${ros2PkgName}` | ROS2 (${clientLibraryName(nodesLanguage)}) | ${if (isSporadic(t)) "Sporadic" else "Periodic"} |") ++
+        st"| `${genExecutableFileName(genNodeName(t))}` | `${ros2PkgName}` | ROS2 (${clientLibraryName(nodesLanguage)}) | ${t.dispatchProtocol.name} |") ++
       (for (t <- microRosThreads) yield
         st"| `${genExecutableFileName(genNodeName(t))}` | `${microrosPkgName}` | microROS (rclc + rmw_microxrcedds) | ${if (isSporadic(t)) "Sporadic" else "Periodic"} |")
 
@@ -6854,7 +6901,7 @@ object Generator {
             |
             || Node | Package | Dispatch |
             ||---|---|---|
-            |${(for (t <- ros2Threads) yield st"| `${genExecutableFileName(genNodeName(t))}` | `${ros2PkgName}` | ${if (isSporadic(t)) "Sporadic" else "Periodic"} |", "\n")}
+            |${(for (t <- ros2Threads) yield st"| `${genExecutableFileName(genNodeName(t))}` | `${ros2PkgName}` | ${t.dispatchProtocol.name} |", "\n")}
             |
             |$prereqSection
             |

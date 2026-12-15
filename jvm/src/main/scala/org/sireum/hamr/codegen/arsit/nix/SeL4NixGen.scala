@@ -287,6 +287,7 @@ import org.sireum.hamr.codegen.common.{CommonUtil, StringUtil}
                         value: Dispatch_Protocol.Type): ST = {
     val body: ST = value match {
       case Dispatch_Protocol.Periodic => st"return TimeTriggered()"
+      case Dispatch_Protocol.Hybrid => halt("Infeasible: CodeGen rejects Hybrid threads on this platform")
       case Dispatch_Protocol.Sporadic => {
         val inEventPorts = ports.filter(p => CommonUtil.isInFeature(p.feature) && CommonUtil.isEventPort(p.feature))
         val checks: ISZ[ST] = inEventPorts.map(p => {

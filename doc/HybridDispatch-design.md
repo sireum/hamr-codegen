@@ -1,6 +1,6 @@
 # Hybrid Threads in the ROS 2 and micro-ROS Backends: Design
 
-**Status:** proposed, 2026-12-15; revised after two reviews. Nothing here is implemented.
+**Status:** accepted 2026-12-15 after two reviews. Step 1 (lax C++ nodes) is implemented; the later steps are not.
 
 ## Problem
 
@@ -81,7 +81,7 @@ if the model gives it any of these:
 
 - `Dispatch_Trigger`, even if it lists every event port;
 - a provided subprogram access, whose calls would trigger dispatches;
-- a Behavior Annex dispatch condition;
+- a Behavior Annex dispatch condition that names triggers or frozen ports;
 - `Urgency`, `Dispatch_Offset`, or an input time, dequeue, queue-processing or overflow protocol other than
   the default. (`Queue_Size` above 1 is already rejected.)
 
@@ -138,7 +138,9 @@ State that a handler saved from an event is readable in a tick. That is the inte
 - **Data ports:** a dispatch reads the last value delivered before it started. A newer one may still be
   waiting in the middleware.
 - **Overload:** the rclcpp executor looks for ready timers before subscriptions. If ticks alone use up
-  the whole period, events and data may never be delivered. No service bound is promised; the readme says so.
+  the whole period, events and data may never be delivered. If the handlers together need more time than is
+  left, messages are replaced while waiting, and not evenly: with two ports overloaded alike, one was handled
+  45 times and the other 232. No service bound is promised; the readme says so.
 - **First tick:** one period after the timer is created, which is in the base constructor, before
   `initialize()`, as in periodic nodes. If `initialize()` takes longer than a period, the first tick is due as
   soon as the node starts spinning.
@@ -158,7 +160,9 @@ State that a handler saved from an event is readable in a tick. That is the inte
 - **Sites that now choose one branch and need both:** the user class and its stubs, the base header, the
   timer and callback sections, and the readme.
 - **Rejections,** made before anything is generated and naming the thread and the reason: strict mode,
-  micro-ROS, Python, JVM/Slang, seL4, Microkit, and the unsupported features above.
+  micro-ROS, Python, JVM/Slang, seL4, Microkit, and the unsupported features above. They are in
+  `RosLinter.checkHybridThreads` and, for the other platforms, `CodeGen`. They cannot be in the common
+  `Linter`, which the SysML front end also runs, without knowing the platform.
 - **Contracts.** Thread-wide clauses, invariants and integration constraints are accepted, and are not
   enforced, as for every ROS 2 node today. `handle` and tick clauses, `monitor` clauses, and compositions that
   name the thread, its ports or its state are rejected until their step.

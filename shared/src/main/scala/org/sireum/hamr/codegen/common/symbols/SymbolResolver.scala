@@ -350,12 +350,18 @@ object SymbolResolver {
           val dispatchProtocol: Dispatch_Protocol.Type = PropertyUtil.getDispatchProtocol(c) match {
             case Some(x) => x
             case _ =>
+              // the property is missing, or names a protocol HAMR does not support (e.g. Timed)
+              val problem: String =
+                PropertyUtil.getDiscreetPropertyValue(c.properties, OsateProperties.THREAD_PROPERTIES__DISPATCH_PROTOCOL) match {
+                  case Some(ir.ValueProp(value)) => s"Dispatch Protocol $value is not supported"
+                  case _ => "Dispatch Protocol not specified"
+                }
               val (protocol, mesg): (Dispatch_Protocol.Type, String) = c.category match {
                 case ir.ComponentCategory.Thread =>
-                  val mesg = s"Dispatch Protocol not specified for thread ${identifier}, assuming Sporadic"
+                  val mesg = s"$problem for thread ${identifier}, assuming Sporadic"
                   (Dispatch_Protocol.Sporadic, mesg)
                 case ir.ComponentCategory.Device =>
-                  val mesg = s"Dispatch Protocol not specified for device ${identifier}, assuming Periodic"
+                  val mesg = s"$problem for device ${identifier}, assuming Periodic"
                   (Dispatch_Protocol.Periodic, mesg)
                 case _ =>
                   halt("Infeasible")

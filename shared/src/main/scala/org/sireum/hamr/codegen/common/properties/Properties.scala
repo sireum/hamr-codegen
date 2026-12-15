@@ -14,10 +14,14 @@ object OsateProperties {
 
   val THREAD_PROPERTIES__DISPATCH_PROTOCOL: String = "Thread_Properties::Dispatch_Protocol"
   val THREAD_PROPERTIES__DISPATCH_TRIGGER: String = "Thread_Properties::Dispatch_Trigger"
+  val THREAD_PROPERTIES__DEQUEUE_PROTOCOL: String = "Thread_Properties::Dequeue_Protocol"
   val THREAD_PROPERTIES__PRIORITY: String = "Thread_Properties::Priority"
   val THREAD_PROPERTIES__URGENCY: String = "Thread_Properties::Urgency"
 
   val DEPLOYMENT_PROPERTIES__ACTUAL_PROCESSOR_BINDING: String = "Deployment_Properties::Actual_Processor_Binding"
+  val COMMUNICATION_PROPERTIES__INPUT_TIME: String = "Communication_Properties::Input_Time"
+  val COMMUNICATION_PROPERTIES__OVERFLOW_HANDLING_PROTOCOL: String = "Communication_Properties::Overflow_Handling_Protocol"
+  val COMMUNICATION_PROPERTIES__QUEUE_PROCESSING_PROTOCOL: String = "Communication_Properties::Queue_Processing_Protocol"
   val COMMUNICATION_PROPERTIES__QUEUE_SIZE: String = "Communication_Properties::Queue_Size"
 
   val MEMORY_PROPERTIES__DATA_SIZE: String = "Memory_Properties::Data_Size"
@@ -28,6 +32,7 @@ object OsateProperties {
   val PROGRAMMING_PROPERTIES__COMPUTE_ENTRYPOINT_SOURCE_TEXT: String = "Programming_Properties::Compute_Entrypoint_Source_Text"
 
   val TIMING_PROPERTIES__COMPUTE_EXECUTION_TIME: String = "Timing_Properties::Compute_Execution_Time"
+  val TIMING_PROPERTIES__DISPATCH_OFFSET: String = "Timing_Properties::Dispatch_Offset"
   val TIMING_PROPERTIES__CLOCK_PERIOD: String = "Timing_Properties::Clock_Period"
   val TIMING_PROPERTIES__FRAME_PERIOD: String = "Timing_Properties::Frame_Period"
   val TIMING_PROPERTIES__PERIOD: String = "Timing_Properties::Period"

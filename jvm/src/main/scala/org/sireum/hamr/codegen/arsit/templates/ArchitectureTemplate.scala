@@ -16,6 +16,7 @@ object ArchitectureTemplate {
     val ret: ST = dp match {
       case Dispatch_Protocol.Sporadic => st"Sporadic(min = ${Util.artTimeLiteral(periodNs)})"
       case Dispatch_Protocol.Periodic => st"Periodic(period = ${Util.artTimeLiteral(periodNs)})"
+      case Dispatch_Protocol.Hybrid => halt("Infeasible: CodeGen rejects Hybrid threads on this platform")
     }
     return ret
   }

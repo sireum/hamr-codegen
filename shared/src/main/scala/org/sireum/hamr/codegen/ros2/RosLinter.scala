@@ -4,9 +4,11 @@ package org.sireum.hamr.codegen.ros2
 import org.sireum._
 import org.sireum.hamr.codegen.common.CommonUtil.Store
 import org.sireum.hamr.codegen.common.plugin.Plugin
-import org.sireum.hamr.codegen.common.symbols.{AadlEventDataPort, AadlEventPort, SymbolTable}
+import org.sireum.hamr.codegen.common.properties.{OsateProperties, PropertyUtil}
+import org.sireum.hamr.codegen.common.symbols.{AadlEventDataPort, AadlEventPort, AadlSubprogramAccess, AadlSubprogramGroupAccess, AadlThread, AnnexClauseInfo, BTSAnnexInfo, GclAnnexClauseInfo, SymbolTable}
 import org.sireum.hamr.codegen.common.types.{AadlTypes, ArrayType}
 import org.sireum.hamr.codegen.common.util.HamrCli
+import org.sireum.hamr.ir
 import org.sireum.hamr.ir.{Aadl, Direction}
 import org.sireum.message.Reporter
 
@@ -28,6 +30,7 @@ object RosLinter {
     }
 
     checkQueueSize(symbolTable, reporter)
+    checkHybridThreads(options, symbolTable, reporter)
 
     return !reporter.hasError
   }
@@ -64,5 +67,125 @@ object RosLinter {
               |it lands.""".render)
       }
     }
+  }
+
+  // Thread and port properties that change how arrivals dispatch a thread or are queued, each with the
+  // value a Hybrid thread may state: the AADL default, or None() if any use is rejected
+  val hybridUnsupportedProperties: ISZ[(String, Option[String])] = ISZ(
+    (OsateProperties.THREAD_PROPERTIES__DISPATCH_TRIGGER, None()),
+    (OsateProperties.THREAD_PROPERTIES__URGENCY, None()),
+    (OsateProperties.THREAD_PROPERTIES__DEQUEUE_PROTOCOL, Some("OneItem")),
+    (OsateProperties.TIMING_PROPERTIES__DISPATCH_OFFSET, None()),
+    (OsateProperties.COMMUNICATION_PROPERTIES__INPUT_TIME, None()),
+    (OsateProperties.COMMUNICATION_PROPERTIES__QUEUE_PROCESSING_PROTOCOL, Some("FIFO")),
+    (OsateProperties.COMMUNICATION_PROPERTIES__OVERFLOW_HANDLING_PROTOCOL, Some("DropOldest")))
+
+  // Hybrid threads are generated only as lax C++ nodes, and only for the part of AADL's dispatch
+  // semantics those nodes realize (doc/HybridDispatch-design.md).  Anything else is an error, since the
+  // alternative is a node that silently does something other than the model says.  A platform-provided
+  // thread may be Hybrid whatever the options: nothing is generated from the annotation.
+  def checkHybridThreads(options: HamrCli.CodegenOption, symbolTable: SymbolTable, reporter: Reporter): Unit = {
+    val hybrids: ISZ[AadlThread] =
+      for (t <- symbolTable.getThreads() if t.isHybrid() && !RosUtil.isPlatformProvidedComponent(t)) yield t
+
+    def reject(thread: AadlThread, what: String): Unit = {
+      reporter.error(thread.component.identifier.pos, Ros2Codegen.toolName,
+        s"${thread.identifier} has Dispatch_Protocol Hybrid, which is not supported $what (doc/HybridDispatch-design.md)")
+    }
+
+    for (thread <- hybrids) {
+      if (RosUtil.isMicroRos(thread)) {
+        reject(thread, "for micro-ROS nodes")
+      } else if (options.ros2NodesLanguage == HamrCli.CodegenNodesCodeLanguage.Python) {
+        reject(thread, "for Python nodes")
+      } else if (options.strictAadlMode) {
+        reject(thread, "in strict AADL mode")
+      }
+
+      for (entry <- hybridUnsupportedProperties) {
+        val (name, allowed): (String, Option[String]) = entry
+        if (isUnsupported(thread.properties, name, allowed)) {
+          reject(thread, s"together with $name")
+        }
+        for (p <- thread.getPorts() if isUnsupported(p.feature.properties, name, allowed)) {
+          reject(thread, s"together with $name (on port ${p.identifier})")
+        }
+      }
+
+      for (f <- thread.features) {
+        f match {
+          case a: AadlSubprogramAccess if a.kind == ir.AccessType.Provides =>
+            reject(thread, "together with a provided subprogram access, whose calls would dispatch it")
+          case a: AadlSubprogramGroupAccess if a.kind == ir.AccessType.Provides =>
+            reject(thread, "together with a provided subprogram group access, whose calls would dispatch it")
+          case _ =>
+        }
+      }
+
+      val infos: ISZ[AnnexClauseInfo] = symbolTable.annexClauseInfos.get(thread.path) match {
+        case Some(i) => i
+        case _ => ISZ()
+      }
+      for (info <- infos) {
+        info match {
+          case b: BTSAnnexInfo if hasDispatchCondition(b.annex) =>
+            reject(thread, "together with a Behavior Annex dispatch condition")
+          case g: GclAnnexClauseInfo if g.annex.monitor.nonEmpty =>
+            reject(thread, "together with a GUMBO monitor clause")
+          case _ =>
+        }
+      }
+    }
+
+    // a composition's schema counts dispatches per slot, which a Hybrid thread does not fix
+    for (e <- symbolTable.annexClauseInfos.entries; info <- e._2) {
+      info match {
+        case g: GclAnnexClauseInfo =>
+          for (comp <- g.annex.compositions) {
+            var components: Map[String, ISZ[String]] = Map.empty
+            var referenced: ISZ[ISZ[String]] = ISZ()
+            for (a <- comp.componentAliases) {
+              components = components + a.name ~> (e._1 ++ a.componentPath.name)
+              referenced = referenced :+ (e._1 ++ a.componentPath.name)
+            }
+            for (path <- (for (a <- comp.portAliases) yield a.portPath.name) ++
+              (for (a <- comp.stateVarAliases) yield a.stateVarPath.name) if path.nonEmpty) {
+              val root: ISZ[String] = components.getOrElse(path(0), e._1 :+ path(0))
+              referenced = referenced :+ (root ++ ops.ISZOps(path).drop(1))
+            }
+            for (thread <- hybrids if ops.ISZOps(referenced).exists((r: ISZ[String]) => isPrefix(thread.path, r))) {
+              reject(thread, s"in a GUMBO composition (${comp.id})")
+            }
+          }
+        case _ =>
+      }
+    }
+  }
+
+  @pure def isUnsupported(properties: ISZ[ir.Property], name: String, allowed: Option[String]): B = {
+    val values = PropertyUtil.getPropertyValues(properties, name)
+    if (values.isEmpty) {
+      return F
+    }
+    (values, allowed) match {
+      case (ISZ(ir.ValueProp(v)), Some(a)) => return v != a
+      case _ => return T
+    }
+  }
+
+  // "on dispatch" alone is AADL's default; with triggers it redefines what dispatches the thread, and
+  // with frozen ports what a dispatch reads
+  @pure def hasDispatchCondition(annex: ir.BTSBLESSAnnexClause): B = {
+    for (t <- annex.transitions) {
+      t.transitionCondition match {
+        case Some(c: ir.BTSDispatchCondition) if c.dispatchTriggers.nonEmpty || c.frozenPorts.nonEmpty => return T
+        case _ =>
+      }
+    }
+    return F
+  }
+
+  @pure def isPrefix(prefix: ISZ[String], path: ISZ[String]): B = {
+    return prefix.size <= path.size && ops.ISZOps(path).slice(0, prefix.size) == prefix
   }
 }

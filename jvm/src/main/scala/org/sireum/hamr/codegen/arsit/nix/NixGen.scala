@@ -300,6 +300,8 @@ object NixGen {
 
             entrypointAdapters = entrypointAdapters :+ apiAdapterMethod
 
+          case Dispatch_Protocol.Hybrid => halt("Infeasible: CodeGen rejects Hybrid threads on this platform")
+
           case Dispatch_Protocol.Sporadic =>
             val inEventPorts = ports.filter(f => CommonUtil.isEventPort(f.feature) && CommonUtil.isInFeature(f.feature))
 

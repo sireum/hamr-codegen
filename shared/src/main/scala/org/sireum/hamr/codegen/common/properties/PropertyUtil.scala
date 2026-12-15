@@ -145,6 +145,7 @@ object PropertyUtil {
     val ret: Option[Dispatch_Protocol.Type] = getDiscreetPropertyValue(c.properties, OsateProperties.THREAD_PROPERTIES__DISPATCH_PROTOCOL) match {
       case Some(ir.ValueProp("Periodic")) => Some(Dispatch_Protocol.Periodic)
       case Some(ir.ValueProp("Sporadic")) => Some(Dispatch_Protocol.Sporadic)
+      case Some(ir.ValueProp("Hybrid")) => Some(Dispatch_Protocol.Hybrid)
       case _ => None[Dispatch_Protocol.Type]()
     }
     return ret

@@ -146,6 +146,24 @@ import org.sireum.message.Position
   @pure def isSporadic(): B = {
     return dispatchProtocol == Dispatch_Protocol.Sporadic
   }
+
+  @pure def isHybrid(): B = {
+    return dispatchProtocol == Dispatch_Protocol.Hybrid
+  }
+
+  // isPeriodic, isSporadic and isHybrid name the protocol.  The next two ask what it does, and are
+  // what code that can meet a Hybrid thread should use: for Periodic and Sporadic their answers are
+  // complementary, but a Hybrid thread does both.
+
+  // An arrival on an event or event data port dispatches the thread
+  @pure def dispatchesOnArrival(): B = {
+    return isSporadic() || isHybrid()
+  }
+
+  // The thread is dispatched every Period
+  @pure def hasPeriodicDispatch(): B = {
+    return isPeriodic() || isHybrid()
+  }
 }
 
 @datatype class AadlProcessor(val component: ir.Component,
@@ -523,9 +541,12 @@ import org.sireum.message.Position
 
 @datatype class AadlConnectionTODO extends AadlConnection
 
+// Hybrid is dispatched both by arrivals and by its period.  Only lax ROS 2 C++ nodes are generated for
+// it; every other backend rejects it (doc/HybridDispatch-design.md).
 @enum object Dispatch_Protocol {
   'Periodic
   'Sporadic
+  'Hybrid
 }
 
 @sig trait AnnexInfo

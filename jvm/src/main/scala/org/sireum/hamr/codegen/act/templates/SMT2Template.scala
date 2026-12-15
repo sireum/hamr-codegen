@@ -107,7 +107,8 @@ object SMT2Template {
 
     val sel4ConnEnums = Sel4ConnectorTypes.elements.map((m: Sel4ConnectorTypes.Type) => st"(${m.name})")
 
-    val dispatchProtocols = Dispatch_Protocol.elements.map((m: Dispatch_Protocol.Type) => st"(${m.name})")
+    // Hybrid threads never reach this backend (see CodeGen)
+    val dispatchProtocols = Dispatch_Protocol.elements.filter((m: Dispatch_Protocol.Type) => m != Dispatch_Protocol.Hybrid).map((m: Dispatch_Protocol.Type) => st"(${m.name})")
     val featureCategories = FeatureCategory.elements.map((m: FeatureCategory.Type) => st"(${m.name})")
     val directions = Direction.elements.filter((f: Direction.Type) => f != Direction.None).map((m: Direction.Type) => st"(${m.name})")
 

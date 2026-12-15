@@ -8,7 +8,7 @@ import org.sireum.hamr.codegen.arsit.Util.ARSIT_INSTRUCTIONS_MESSAGE_KIND
 import org.sireum.hamr.codegen.common.containers._
 import org.sireum.hamr.codegen.common.CommonUtil.Store
 import org.sireum.hamr.codegen.common.plugin.{Plugin, PluginUtil}
-import org.sireum.hamr.codegen.common.symbols.SymbolTable
+import org.sireum.hamr.codegen.common.symbols.{AadlThreadOrDevice, SymbolTable}
 import org.sireum.hamr.codegen.common.types.AadlTypes
 import org.sireum.hamr.codegen.common.util.HamrCli.{CodegenHamrPlatform, CodegenOption}
 import org.sireum.hamr.codegen.common.util.ModelUtil.ModelElements
@@ -177,6 +177,24 @@ object CodeGen {
     var rmodel: Aadl = result._1.get.model
     var aadlTypes: AadlTypes = result._1.get.types
     var symbolTable: SymbolTable = result._1.get.symbolTable
+
+    if (!runRos2) {
+      // Only the ROS 2 backend supports Hybrid threads (RosLinter checks which of its nodes do).  This
+      // is checked here rather than in common's Linter because the SysML frontend runs that linter with
+      // default options while type checking, whatever platform the model is for.
+      val hybrids: ISZ[AadlThreadOrDevice] = symbolTable.getThreadOrDevices().filter((t: AadlThreadOrDevice) => t.isHybrid())
+      for (t <- hybrids) {
+        reporter.error(t.component.identifier.pos, toolName,
+          s"${t.identifier} has Dispatch_Protocol Hybrid, which is not supported on ${modOptions.platform.name}; only generated ROS 2 C++ nodes support it (doc/HybridDispatch-design.md)")
+      }
+      if (hybrids.nonEmpty) {
+        reporterIndex = printMessages(reporter.messages, modOptions.verbose, reporterIndex, ISZ())
+        return finalizePlugins(
+          model = model, options = modOptions,
+          aadlTypes = Some(aadlTypes), symbolTable = Some(symbolTable),
+          plugins = plugins, codegenResults = CodeGenResults.empty, currentStore = localStore, reporter = reporter)
+      }
+    }
 
     val modelTransformerPlugins = PluginUtil.getModelTransformerPlugins(plugins)
     var continue = T
