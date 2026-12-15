@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.rust
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.Span
+import org.sireum.hamr.codegen.common.parsers.{Span, TriviaKind}
 
 /** A token stream with its delimiter and angle-bracket matches, shared by the item and body
   * parsers. It is the only place that decides where an item can start (`beginsItem`) and where a
@@ -61,8 +61,8 @@ import org.sireum.hamr.codegen.common.parsers.Span
   }
 
   /** Index of the closer for the opener at `i`, or `limit` when unclosed within `limit`. An unclosed
-    * `(` or `[` stops before the next item, so damage in a header or an expression does not hide
-    * the items after it. Use `skipTree` for the index after the group: there may be no closer. */
+    * `(` or `[` stops before the next item, `;`, or `let` statement, so damage in a header or an
+    * expression does not hide the items and statements after it. Use `skipTree` for the index after the group: there may be no closer. */
   @pure def closeOf(i: Z, limit: Z): Z = {
     val m = matchIdx(i)
     val e: Z = if (m >= 0) m else stopIdx(i)
@@ -208,7 +208,7 @@ import org.sireum.hamr.codegen.common.parsers.Span
       case "use" => return nameable(kw + 1) || isP(kw + 1, "::") || isP(kw + 1, "{") || isP(kw + 1, "*")
       case "extern" => return isId(kw + 1, "crate")
       case "macro_rules" => return isP(kw + 1, "!")
-      case "verus" => return isP(kw + 1, "!") && isP(kw + 2, "{")
+      case "verus" => return isP(kw + 1, "!") && isP(kw + 2, "{") && !isP(kw - 1, "::")
       case "broadcast" => return verus && (isId(kw + 1, "group") || isId(kw + 1, "use"))
       case "assume_specification" => return isP(kw + 1, "[") || isP(kw + 1, "<")
       case _ => return F
@@ -224,9 +224,74 @@ import org.sireum.hamr.codegen.common.parsers.Span
     return if (verus) verusItemStarts(k) else itemStarts(k)
   }
 
+  /** a `let` statement, rather than a `let` condition, starts at `k` */
+  @pure def beginsLet(k: Z): B = {
+    return isId(k, "let") && !isId(k - 1, "if") && !isId(k - 1, "while") && !isP(k - 1, "&&") && !isP(k - 1, "||") && !isP(k - 1, "(")
+  }
+
+  /** Whether the `impl` at `k`, inside an unclosed group that ends before `limit`, is a type
+    * (`a: impl Tr, …`) rather than the next item (`a:` and then `impl Z { … }`): a type follows a token
+    * that can precede one, and is not followed by `for`, `where`, or a block of items. */
+  @pure def implIsType(k: Z, limit: Z): B = {
+    if (k <= 0 || !isId(k, "impl")) {
+      return F
+    }
+    val p = tok(k - 1)
+    if (!(p.kind == RustTokenKind.Lifetime || p.isIdent("mut") || p.isPunct(":") || p.isPunct(",") || p.isPunct("&") || p.isPunct("(") ||
+      p.isPunct("<") || p.isPunct("->") || p.isPunct("+") || p.isPunct("="))) {
+      return F
+    }
+    var j = k + 1
+    while (j < limit) {
+      if (isP(j, ",") || isP(j, ")") || isP(j, ";")) {
+        return T
+      }
+      if ((isId(j, "for") && !isP(j + 1, "<")) || isId(j, "where")) {
+        return F
+      }
+      if (isP(j, "{")) {
+        return !isP(j + 1, "}") && !isP(j + 1, "#") && !beginsItem(j + 1, T)
+      }
+      if (beginsItem(j, T)) {
+        return T
+      }
+      val e: Z = if (isAngleOpen(j)) angleEnd(j, limit) else -1
+      j = if (e >= 0) e else skipTree(j, limit)
+    }
+    return T
+  }
+
+  /** whether a GUMBO id comment (§5.4) directly precedes token `k` */
+  @pure def gumboLabel(k: Z): B = {
+    val t = tok(k)
+    var i = t.triviaStart
+    while (i < t.triviaEnd) {
+      val tr = toks.trivia(i)
+      if (tr.kind == TriviaKind.LineComment && RustItemParser.gumboIdOf(RustItemParser.lineCommentBody(toks.source, tr)).nonEmpty) {
+        return T
+      }
+      i = i + 1
+    }
+    return F
+  }
+
   /** `beginsItem` where a type may also start: a bare `impl` is then a type */
   @pure def beginsItemNotType(k: Z, verus: B): B = {
     return beginsItem(k, verus) && !isId(k, "impl")
+  }
+
+  /** whether `k` starts the path of a `path::verus! { … }` invocation, whose items are parsed like those
+    * of a plain `verus! { … }` */
+  @pure def verusPath(k: Z): B = {
+    if (isP(k, "::")) {
+      if (nameable(k - 1) || isP(k - 1, ">")) {
+        return F
+      }
+    } else if (!isP(k + 1, "::") || !nameable(k) || isP(k - 1, "::")) {
+      return F
+    }
+    val bang = macroBang(k)
+    return bang >= 0 && isId(bang - 1, "verus") && isP(bang + 1, "{")
   }
 
   /** Whether an item starts at `k`. Tokens that types and expressions also use are not mistaken for
@@ -236,7 +301,10 @@ import org.sireum.hamr.codegen.common.parsers.Span
     val t = tok(k)
     if (t.isPunct("#")) {
       val kw = itemKeyword(k, verus)
-      return isP(k + 1, "[") && kw > k && isItemKeyword(kw, verus, T)
+      return isP(k + 1, "[") && kw > k && (isItemKeyword(kw, verus, T) || verusPath(kw))
+    }
+    if (verusPath(k)) {
+      return T
     }
     if (t.kind != RustTokenKind.Ident || !RustStream.isItemWord(t.text, verus)) {
       return F
@@ -376,6 +444,7 @@ object RustStream {
       }
       i = i + 1
     }
+    val view = base(angleIdx = angleIdx, itemStarts = plain.toIS, verusItemStarts = inVerus.toIS)
     // the last unclosed opener first: one before it that reaches it stops where it stops, so each
     // token is scanned once
     val stop = MSZ.create[Z](n, -1)
@@ -385,8 +454,15 @@ object RustStream {
       if (!toks.tokens(o).isPunct("{")) {
         var k = o + 1
         var found: Z = -1
+        // the `;` of an array `[e; n` inside another closed group is the array's own
+        var arraySemi = toks.tokens(o).isPunct("[") && (toks.tokens(groupEnd).isPunct(")") || toks.tokens(groupEnd).isPunct("]"))
         while (found < 0 && k < groupEnd) {
-          if (inVerus(k)) {
+          if (inVerus(k) && !view.implIsType(k, groupEnd)) {
+            found = k
+          } else if (arraySemi && toks.tokens(k).isPunct(";")) {
+            arraySemi = F
+            k = k + 1
+          } else if (toks.tokens(k).isPunct(";") || view.beginsLet(k)) {
             found = k
           } else if (stop(k) >= 0) {
             found = stop(k)
@@ -398,7 +474,7 @@ object RustStream {
       }
       u = u - 1
     }
-    return base(angleIdx = angleIdx, stopIdx = stop.toIS, itemStarts = plain.toIS, verusItemStarts = inVerus.toIS)
+    return view(stopIdx = stop.toIS)
   }
 
   /** Match `<` with `>` inside each delimiter group, in one linear pass. An angle list never spans a

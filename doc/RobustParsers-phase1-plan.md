@@ -272,3 +272,66 @@ Verus at the pin unchanged at 70 of 288 files with errors (Phase 2 syntax). Agai
 `verus_syn` on the reviewer's five lists (62,578 files; those either parser rejects are skipped):
 3,328,721 items, none missing, with no difference in names, ends, parameters, or return types. The 783
 items we find and its dump does not are all inside constant initializers, which the dump skips.
+
+## Claude review of the committed state (2026-12-15)
+
+A third fresh reviewer took commits `323930e0` and `ac761781` and looked where the earlier reviews had
+not: scopes and bindings, clause lists, lookups, tree shapes, growth, and the Phase 2 plan
+(`claude-review-phase1-checkpoint.md`, tools in `review4-tools/`). Its own resolver over `syn` agreed with
+our scopes and bindings on every corpus file. It found 3 P1, 7 P2, and 8 P3, all in recovery or in
+silence about damage, except one misread valid form (`let tracked (a, b) = …`). Fixed:
+
+- **Clause lists.** An entry that does not parse resumes after what was parsed of it (repeating
+  `loop invariant` took exponential time). A stray `,`, `;`, or closer is skipped, and a misspelled or
+  missing first keyword loses only the entries before the next one, with a diagnostic. A GUMBO id
+  comment starts an entry, so a missing comma, or a bracket left open before it, keeps both ids. It does
+  not split where an operator joins the parts: those are one entry, and an id that labels nothing gives
+  a warning.
+- **Unclosed groups** end at a `;` or `let` statement as well as at an item, also struct literals; an
+  `impl Trait` type in one is told apart from the next item.
+- **Inside closed groups** the contents of generic lists, tuple, array, and function types, qualified
+  paths, `use` groups, and discriminants are now checked, and a parameter without a type, an empty list
+  element, and a missing `;` after `m!(…)` are diagnosed.
+- **Member lists** split before any member that follows without a comma, also after a receiver or a `;`.
+- **Smaller:** lexer errors are capped like parser errors; `symbolAt` gives an item its own scopes only;
+  `t.0(x)` calls a field; only loops take a contract after their condition; descriptions are the indented
+  lines after an id; `*/` is not part of a doc id; `path::verus! { … }` is transparent.
+- **Tests:** a contract grid (4,798 one-token edits in both forms; no id lost silently), scopes of every
+  binding construct, growth on 6,000 repeated motifs, damage inside groups, and unclosed statements.
+
+The stack margin (the last P3) is now a test: 36 constructs, nested 400 deep and closed, reach the nesting
+limit and fit the JVM's default 1 MB thread stack.
+
+Results: all 65 parser tests pass; corpus and bundles 0 errors, parity 51,120 functions with 0 failures,
+Verus at the pin unchanged at 70 of 288 files. Against `syn` and `verus_syn` on the same 62,578 files:
+no file they accept gained an error, and no item is missing. Bindings and scopes equal the reviewer's
+resolver except for `matches` bindings (Phase 2), nightly `box` patterns, and where the scope of a
+bodyless function ends; the 395 wrong modes are gone. Of one-token edits that `syn` rejects, we accept
+111 without a diagnostic in plain Rust (of 16,751 edits; 1,040 before) and 1,221 in Verus (of 23,540;
+2,274 before), mostly in clauses that are only scanned until Phase 2. The corpus parses in 5.4 s (old
+parser 10.0 s).
+
+## Codex review p3 (2026-12-15)
+
+Codex reviewed everything since its p2 review, the uncommitted work included (`codex-p3-review.md`, on the
+state saved in `codex-p3-snapshot/`): 0 P1, 8 P2, 2 P3. Each was checked by running it. All are fixed except
+one example that is valid: `fn f() -> A + {}` (a trailing `+` ends a bound list; `syn` and `verus_syn`
+accept it).
+
+- **Linear time.** Looking for the next member after damage no longer rescans prefixes (`mut mut …` was
+  quadratic). Label warnings are capped like errors, and descriptions are collected in a buffer.
+- **Verus types.** `spec_fn(x: u8)` and `FnSpec(x: u8)` may name their parameters and need parentheses; a
+  `proof_fn` type with both a type argument and options is diagnosed. A Phase 1 test had required that
+  invalid form.
+- **`path::verus! { … }`** is transparent in function bodies too.
+- **Labels.** Every GUMBO id comment that ends up without an entry of its own gets a warning, also one that
+  directly precedes another label. Among 7,246 real files, four have such labels.
+- **Missing parts** that were accepted: the path of `use` (also in a group), the name of `extern crate`, and
+  the type of a `const` parameter.
+- **Tests.** The edit grid compares whole item records (types, names, positions, fields) and requires that a
+  changed item is uncertain; until now that claim was stronger than the test. The contract grid compares
+  owner, clause, label, text, position, marker, and number of entries. New: growth of time for eight shapes,
+  nesting that really reaches the limit, and the C classifier's own test, which now knows `int (f)(void)`.
+
+Results: all 66 parser tests pass; corpus, bundles, parity, and the Verus corpus as before. Against `syn` and
+`verus_syn` on the 62,578 files, again no file they accept gained an error and no item is missing.

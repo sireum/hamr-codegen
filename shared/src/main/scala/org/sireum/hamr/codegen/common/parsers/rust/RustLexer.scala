@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.rust
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{SourceText, Span, Trivia, TriviaKind}
+import org.sireum.hamr.codegen.common.parsers.{ParserLimits, SourceText, Span, Trivia, TriviaKind}
 import org.sireum.message.Reporter
 import org.sireum.ops.COps
 
@@ -115,8 +115,14 @@ object RustLexer {
     }
 
     def error(span: Span, msg: String): Unit = {
+      // all are counted and the first ones reported: a reporter copies its list on each report
       errors = errors + 1
-      reporter.error(Some(source.pos(span)), kind, msg)
+      val max = ParserLimits.default.maxReported
+      if (errors <= max) {
+        reporter.error(Some(source.pos(span)), kind, msg)
+      } else if (errors == max + 1) {
+        reporter.error(Some(source.pos(span)), kind, s"More than $max errors; the rest are only counted")
+      }
     }
 
     def addTrivia(k: TriviaKind.Type, start: Z): Unit = {

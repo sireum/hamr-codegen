@@ -156,6 +156,22 @@ object RustItemParser {
     }
   }
 
+  /** the kind and id of a GUMBO id comment (`// guarantee <id>`) whose text after `//` is `raw` */
+  @pure def gumboIdOf(raw: String): Option[(GumboKind.Type, String)] = {
+    metaBody(raw) match {
+      case Some(mb) =>
+        val (w, rest) = firstWordAndRest(mb)
+        if (rest == "" || isMarkerLine(mb) || ops.StringOps(rest).contains(" ")) {
+          return None()
+        }
+        gumboKindOf(w) match {
+          case Some(gk) => return Some((gk, rest))
+          case _ => return None()
+        }
+      case _ => return None()
+    }
+  }
+
   /** The metadata text of a line comment, or None for an indented description line: like the
     * legacy parser, an id or marker comment has at most one space after `//`, while description
     * lines are indented with two or more (§5.4). */
@@ -218,7 +234,7 @@ object RustItemParser {
     covered(n) = acc
     val unclosedSorted = ops.ISZOps(unclosed).sortWith((x: (Z, Z), y: (Z, Z)) => x._1 < y._1)
     val p = RustItemParser(stream = RustStream.create(toks, m, unclosedSorted), markerIndex = MarkerIndex.create(markers), reporter = reporter,
-      limits = limits, covered = covered.toIS, unclosed = unclosedSorted, errors = 0, opaque = 0, docIds = Buffer.create[GumboDocId](),
+      limits = limits, covered = covered.toIS, unclosed = unclosedSorted, errors = 0, warnings = 0, opaque = 0, docIds = Buffer.create[GumboDocId](),
       regions = regions, scopeCount = 0)
     // unmatched delimiters: reported once each
     for (u <- unclosed) {
@@ -314,6 +330,8 @@ object MarkerIndex {
                              /** unclosed openers with their enclosing group's end, by opener index */
                              val unclosed: ISZ[(Z, Z)],
                              var errors: Z,
+                             /** comments that label nothing; not errors */
+                             var warnings: Z,
                              var opaque: Z,
                              val docIds: Buffer[GumboDocId],
                              val regions: Buffer[Region],
@@ -387,6 +405,34 @@ object MarkerIndex {
     }
   }
 
+  /** a GUMBO id comment that labels nothing; the code is valid, so this is a warning */
+  def warnLabel(g: GumboId, why: String): Unit = {
+    warnings = warnings + 1
+    if (warnings <= limits.maxReported) {
+      reporter.warn(Some(stream.toks.source.pos(g.idSpan)), RustItemParser.kind, s"The GUMBO id comment '${g.id}' $why")
+    } else if (warnings == limits.maxReported + 1) {
+      reporter.warn(Some(stream.toks.source.pos(g.idSpan)), RustItemParser.kind, s"More than ${limits.maxReported} warnings; the rest are only counted")
+    }
+  }
+
+  /** every GUMBO id comment among trivia `[a, b)` */
+  @pure def labelsIn(a: Z, b: Z): ISZ[GumboId] = {
+    val r = Buffer.create[GumboId]()
+    var k = a
+    while (k < b) {
+      val tr = stream.toks.trivia(k)
+      if (tr.kind == TriviaKind.LineComment) {
+        RustItemParser.gumboIdOf(RustItemParser.lineCommentBody(stream.toks.source, tr)) match {
+          case Some((gk, id)) => r.append(GumboId(kind = gk, id = id, idSpan = tr.span, description = ISZ(),
+            synthetic = ops.ISZOps(RustItemParser.syntheticIds).contains(id)))
+          case _ =>
+        }
+      }
+      k = k + 1
+    }
+    return r.toIS
+  }
+
   @pure def markerAt(offset: Z): Option[String] = {
     return markerIndex.at(offset)
   }
@@ -407,7 +453,9 @@ object MarkerIndex {
     * description lines that directly follow it (only whitespace between, no token) */
   @pure def gumboCommentIn(a: Z, b: Z, last: B): (Option[GumboId], B) = {
     var found: Option[GumboId] = None()
-    var desc = ISZ[String]()
+    // the description is the indented lines directly after the id (§5.4)
+    var inDesc = F
+    val desc = Buffer.create[String]()
     var sawMarker = F
     var k = a
     var done = F
@@ -420,31 +468,30 @@ object MarkerIndex {
         val raw = RustItemParser.lineCommentBody(stream.toks.source, tr)
         val body = RustItemParser.trimmed(raw)
         val meta = RustItemParser.metaBody(raw)
-        val (w, rest): (String, String) = meta match {
-          case Some(mb) => RustItemParser.firstWordAndRest(mb)
-          case _ => ("", "")
-        }
         if (meta.nonEmpty && RustItemParser.isMarkerLine(body)) {
           if (!last && found.nonEmpty) {
             done = T
           } else {
             sawMarker = T
             found = None()
-            desc = ISZ()
+            desc.len = 0
           }
         } else {
-          RustItemParser.gumboKindOf(w) match {
-            case Some(gk) if rest != "" && !ops.StringOps(rest).contains(" ") =>
+          RustItemParser.gumboIdOf(raw) match {
+            case Some((gk, id)) =>
               if (!last && found.nonEmpty) {
                 done = T
               } else {
-                found = Some(GumboId(kind = gk, id = rest, idSpan = tr.span, description = ISZ(),
-                  synthetic = ops.ISZOps(RustItemParser.syntheticIds).contains(rest)))
-                desc = ISZ()
+                found = Some(GumboId(kind = gk, id = id, idSpan = tr.span, description = ISZ(),
+                  synthetic = ops.ISZOps(RustItemParser.syntheticIds).contains(id)))
+                desc.len = 0
+                inDesc = T
               }
             case _ =>
-              if (found.nonEmpty && body != "") {
-                desc = desc :+ body
+              if (meta.nonEmpty && body != "") {
+                inDesc = F
+              } else if (found.nonEmpty && inDesc && body != "") {
+                desc.append(body)
               }
           }
         }
@@ -454,7 +501,7 @@ object MarkerIndex {
       k = k + 1
     }
     found match {
-      case Some(g) => return (Some(g(description = desc)), sawMarker)
+      case Some(g) => return (Some(g(description = desc.toIS)), sawMarker)
       case _ => return (None(), sawMarker)
     }
   }
@@ -477,8 +524,26 @@ object MarkerIndex {
             gOpt
           case _ => active
         }
+        // an entry has one id: any other comment in front of or inside it labels nothing
+        for (l <- labelsIn(tok(e._1).triviaStart, tok(e._2 - 1).triviaEnd)) {
+          val isOwn: B = gOpt match {
+            case Some(own) => own.idSpan == l.idSpan
+            case _ => F
+          }
+          if (!isOwn) {
+            warnLabel(l, "has no clause entry of its own")
+          }
+        }
         val sp = spanOf(e._1, e._2)
         entries.append(ClauseEntry(span = sp, gumboOpt = g, markerOpt = markerAt(sp.offset)))
+      }
+      // an id comment after the last entry labels nothing
+      var after: Z = if (h.entries.isEmpty) h.keyword + 1 else h.entries(h.entries.size - 1)._2
+      if (isP(after, ",")) {
+        after = after + 1
+      }
+      for (l <- labelsIn(tok(after).triviaStart, tok(after).triviaEnd)) {
+        warnLabel(l, "has no clause entry after it")
       }
       r.append(Clause(keyword = tok(h.keyword).text, form = form, keywordSpan = tok(h.keyword).span, entries = entries.toIS))
     }
@@ -500,8 +565,11 @@ object MarkerIndex {
         var li: Z = 0
         for (line <- lines) {
           var l = RustItemParser.trimmed(line)
+          if (ops.StringOps(l).endsWith("*/")) {
+            l = RustItemParser.trimmed(ops.StringOps(l).substring(0, ops.StringOps(l).size - 2))
+          }
           if (li == 0) {
-            l = RustItemParser.trimmed(ops.StringOps(l).substring(3, ops.StringOps(l).size))
+            l = if (ops.StringOps(l).size > 3) RustItemParser.trimmed(ops.StringOps(l).substring(3, ops.StringOps(l).size)) else ""
             val (w, rest) = RustItemParser.firstWordAndRest(l)
             if (ops.StringOps(l).startsWith("I-Assm")) {
               section = "I-Assm"
@@ -521,10 +589,9 @@ object MarkerIndex {
             } else {
               section = l
             }
-          } else if (ops.StringOps(line).contains("* ")) {
+          } else if (ops.StringOps(l).startsWith("* ")) {
             // id lines have exactly one space after the `*`; descriptor lines have more
-            val star = ops.StringOps(line).stringIndexOf("*")
-            val after = ops.StringOps(line).substring(star + 1, ops.StringOps(line).size)
+            val after = ops.StringOps(l).substring(1, ops.StringOps(l).size)
             if (ops.StringOps(after).startsWith(" ") && !ops.StringOps(after).startsWith("  ")) {
               val (w, rest) = RustItemParser.firstWordAndRest(RustItemParser.trimmed(after))
               if ((w == "assume" || w == "assumes" || w == "guarantee") && rest != "" && !ops.StringOps(rest).contains(" ")) {
@@ -693,9 +760,13 @@ object MarkerIndex {
       val (ranges, diags, regs) = RustBodyParser.membersAt(stream = stream, open = h.paramsOpen, close = h.paramsClose, verus = verus, depth0 = depth, limits = limits)
       reportAll(diags)
       addRegions(regs)
-      for (r <- ranges if r._2 > r._1) {
-        params.append(param(r._1, r._2, verus))
-        paramRanges.append(r)
+      for (r <- ranges) {
+        if (r._2 > r._1) {
+          params.append(param(r._1, r._2, verus))
+          paramRanges.append(r)
+        } else {
+          error(r._1, s"Expected a parameter, found '${tok(r._1).text}'")
+        }
       }
     }
     val base = RustItem(kind = h.kind, name = name, path = path, span = spanOf(start, h.end), nameSpanOpt = nameSpanOpt,
@@ -748,9 +819,8 @@ object MarkerIndex {
   def fieldsOf(h: ItemHead, close: Z): ISZ[RustField] = {
     val fields = Buffer.create[RustField]()
     if (h.bodyOpen >= 0 && isP(h.bodyOpen, "{")) {
-      val (ranges, diags, regs) = RustBodyParser.membersAt(stream = stream, open = h.bodyOpen, close = close, verus = h.kind != RustItemKind.Error, depth0 = 0, limits = limits)
-      reportAll(diags)
-      addRegions(regs)
+      // (`memberTypesAt` reports what is wrong in the list)
+      val (ranges, _, _) = RustBodyParser.membersAt(stream = stream, open = h.bodyOpen, close = close, verus = h.kind != RustItemKind.Error, depth0 = 0, limits = limits)
       for (r <- ranges if r._2 > r._1) {
         field(r._1, r._2) match {
           case Some(f) => fields.append(f)

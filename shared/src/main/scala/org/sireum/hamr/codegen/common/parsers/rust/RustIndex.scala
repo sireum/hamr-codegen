@@ -308,8 +308,9 @@ object RustIndex {
 
   /** The innermost recorded artifact containing `offset` (§5.5): a binding's name, a clause entry,
     * a clause keyword, a parameter, a field, or else the innermost item; None outside every item.
-    * The scope is the innermost lexical scope: on equal spans the later one, which is nested (a
-    * function scope and its body block can coincide). */
+    * The scope is the innermost lexical scope of that item (an outer function's scopes are not visible
+    * in an item nested in it): on equal spans the later one, which is nested (a function scope and its
+    * body block can coincide). */
   @pure def symbolAt(offset: Z): Option[RustArtifact] = {
     var itemOpt: Option[RustItem] = None()
     for (i <- allItems if i.span.contains(offset)) {
@@ -318,15 +319,20 @@ object RustIndex {
         case _ => itemOpt = Some(i)
       }
     }
-    var scopeOpt: Option[Scope] = None()
-    for (sc <- allScopes if sc.span.contains(offset)) {
-      scopeOpt match {
-        case Some(cur) if cur.span.length < sc.span.length =>
-        case _ => scopeOpt = Some(sc)
-      }
-    }
     itemOpt match {
-      case Some(item) => return Some(artifactIn(item, offset, scopeOpt))
+      case Some(item) =>
+        var scopeOpt: Option[Scope] = None()
+        item.body match {
+          case Some(b) =>
+            for (sc <- b.scopes if sc.span.contains(offset)) {
+              scopeOpt match {
+                case Some(cur) if cur.span.length < sc.span.length =>
+                case _ => scopeOpt = Some(sc)
+              }
+            }
+          case _ =>
+        }
+        return Some(artifactIn(item, offset, scopeOpt))
       case _ => return None()
     }
   }
