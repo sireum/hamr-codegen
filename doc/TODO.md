@@ -15,8 +15,6 @@ once it is done; the changelog records it. Add each new entry to the contents be
   (design accepted 2026-12-01; milestones 1-7 done 2026-12-07; follow-ups below)
 - [Tag generated Verus contract clauses with their GUMBO ids (`proof_note`)](#tag-generated-verus-contract-clauses-with-their-gumbo-ids-proof_note)
   (proposed 2026-11-10; verus-lang/verus#3583 fixed upstream, waits on the Verus bump below)
-- [ROS 2 lax C++ nodes: unsynchronized data-port storage](#ros-2-lax-c-nodes-unsynchronized-data-port-storage)
-  (found 2026-12-14; a crash in 2 of 13 launches)
 - [ROS 2 platform-provided topic remaps: follow-ups](#ros-2-platform-provided-topic-remaps-follow-ups)
   (2026-12-14; the remaps themselves are done, C13)
 - [Microkit dependency updates held back by upstream](#microkit-dependency-updates-held-back-by-upstream)
@@ -120,37 +118,6 @@ Until the backport is released, the generated Makefile of a workspace with lax P
 `Generator.laxPythonRmw`). Once it is released: run the checks on Fast DDS again, and drop the
 Makefile default, the readme's Middleware section, the note in the design doc and the notes in the
 HAMR website's ROS 2 chapters (component development and build and run).
-
-## ROS 2 lax C++ nodes: unsynchronized data-port storage
-
-**What.** A lax C++ node's subscription handlers and its period timer share one Reentrant
-callback group under a `MultiThreadedExecutor` (`Generator.scala`, the node constructor and
-runner). A handler stores the latest message by assigning the node's `std::shared_ptr` holder
-(`pose_msg_holder = msg`, emitted around `Generator.scala:2367`), while `timeTriggered` copies the
-same holder through `get_<port>()` (around line 2580), with no synchronization. Concurrent
-unsynchronized access to one `shared_ptr` object, with at least one write, is undefined
-behavior.
-
-**Why.** It crashes. In a live run of the `platform-provided-remap` test model (Jazzy,
-2026-12-14), the generated `proc_pilot_exe` died with SIGSEGV (exit -11) in 2 of 13 launches,
-within its first ~5 s, while sampling turtlesim's `pose` (about 60 Hz) and `color_sensor` every
-100 ms. The pattern is not new: the existing expected trees have it, e.g.
-`expected/ros2/isolette/lax/.../temperature_sensor_cpi_thermostat_base_src.cpp`.
-The existing tests' publishers are slower, which is plausibly why it was not seen before. Strict
-C++ nodes and Python nodes were not examined.
-
-**Design.** One of the following, for the data-port holders and every getter and handler that
-touches them:
-- a `std::mutex` per node, or per port, held for the assignment and the copy;
-- `std::atomic<std::shared_ptr<T>>` (C++20), or `std::atomic_load`/`std::atomic_store` on the
-  holder (C++11, deprecated in C++20);
-- a MutuallyExclusive callback group for the data-port handlers and the timer, which also
-  serializes the handlers.
-
-Check the event and event-data port paths too, which store into the same kind of holder or a
-queue. Confirm the diagnosis before and after: a ThreadSanitizer build, or a repeat run (the
-live-check script launches 8 times) with the fix showing no crash. Every lax C++ expected tree
-changes, so the regenerated trees need review.
 
 ## ROS 2 platform-provided topic remaps: follow-ups
 

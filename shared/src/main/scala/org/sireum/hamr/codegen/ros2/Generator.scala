@@ -43,6 +43,10 @@ object Generator {
   // put_<port> or get_<port> from user code would deadlock on a non-recursive mutex.
   val state_mutex_name: String = "state_mutex_"
   val dispatch_mutex_name: String = "dispatch_mutex_"
+  // Lax C++ nodes: guards the <port>_msg_holder pointers, which a subscription handler and
+  // init_<port> store and get_<port> reads, possibly on different executor threads (the callback
+  // group is Reentrant).  It protects the pointer, not the message it points to.
+  val holder_mutex_name: String = "holder_mutex_"
 
   // Size of the shared MESSAGE_TO_STRING scratch buffer.  The bound has to appear in the extern
   // declaration too, not just the definition: the macro uses sizeof on it, and an unbounded
@@ -2364,12 +2368,15 @@ object Generator {
     return subscriptionHandlerHeader
   }
 
+  // Lax mode: stores the latest message.  The holder is a std::shared_ptr shared with get_<port>,
+  // which may run concurrently on another executor thread, so both take holder_mutex_.
   def genCppSubscriptionHandlerPeriodic(inPort: AadlPort, nodeName: String, portType: String): ST = {
     val handlerName = inPort.identifier
 
     val subscriptionHandlerHeader: ST =
       st"""void ${nodeName}::handle_${handlerName}(const ${portType}::SharedPtr msg)
           |{
+          |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
           |    ${handlerName}_msg_holder = msg;
           |}
         """
@@ -2576,11 +2583,15 @@ object Generator {
     return method
   }
 
+  // Lax mode: returns a copy of the holder (the caller then shares ownership of the message), taken
+  // under holder_mutex_ because a subscription handler may be storing a new message concurrently.
+  // Every caller gets the same message object, so user code must treat it as read-only.
   def genCppGetSubscriptionMessage(inPort: AadlPort, nodeName: String, portType: String): ST = {
     val portName = inPort.identifier
 
     val subscriptionMessage: ST =
       st"""${portType}::SharedPtr ${nodeName}::get_${portName}() {
+          |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
           |    return ${portName}_msg_holder;
           |}
         """
@@ -2608,6 +2619,7 @@ object Generator {
 
     val initializer: ST =
       st"""void ${nodeName}::init_${portName}(${portType} val) {
+          |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
           |    ${portName}_msg_holder = std::make_shared<${portType}>(val);
           |}"""
     return initializer
@@ -2820,6 +2832,8 @@ object Generator {
     var putMethodHeaders: ISZ[ST] = IS()
     var subscriptionHandlerHeaders: ISZ[ST] = IS()
     var inMsgVars: ISZ[ST] = IS()
+    // Lax mode: some input is stored in a <port>_msg_holder, so the node needs holder_mutex_
+    var hasMsgHolders: B = F
     var outMsgVars: ISZ[ST] = IS()
     var subscriptionMessageAcceptorHeaders: ISZ[ST] = IS()
     var subscriptionMessageGetterHeaders: ISZ[ST] = IS()
@@ -2919,6 +2933,7 @@ object Generator {
             subscriptionHandlerHeaders = subscriptionHandlerHeaders :+
               genCppStoringHandlerHeader(p, portDatatype)
             inMsgVars = inMsgVars :+ genCppSubscriptionMessageVar(p, portDatatype)
+            hasMsgHolders = T
             subscriptionMessageGetterHeaders = subscriptionMessageGetterHeaders :+ genCppGetSubscriptionMessageHeader(p, portDatatype)
           }
         }
@@ -2959,6 +2974,10 @@ object Generator {
             |#include <variant>
             |#include <mutex>
             |#include <utility>"""
+    } else if (hasMsgHolders) {
+      stdIncludes =
+        st"""${stdIncludes}
+            |#include <mutex>"""
     }
 
     val enumConverterInclude: ST = if (hasEnumConverter) st"""#include "${packageName}/base_headers/enum_converter.hpp"""" else st""
@@ -3085,6 +3104,15 @@ object Generator {
       fileBody =
         st"""${fileBody}
             |    ${(inMsgVars, "\n")}
+          """
+    }
+
+    if (hasMsgHolders) {
+      fileBody =
+        st"""${fileBody}
+            |    // Guards the holders above: a subscription handler stores one while get_<port> may
+            |    // read it on another executor thread (the callback group is Reentrant).
+            |    std::mutex ${holder_mutex_name};
           """
     }
 

@@ -1,4 +1,4 @@
-*Last Updated 2026-12-08*
+*Last Updated 2026-12-15*
 
 <!-- begin pre-release -->
 # Pre-Release
@@ -26,6 +26,8 @@
   * Makefile fixes: ``build`` and the launch targets chain their steps with ``&&``, so a failed ``colcon build`` stops the target instead of reporting success and launching stale binaries; the workspace paths (``$(CURDIR)``, ``MICROROS_WS``) are quoted, so a path with spaces works; ``microros-config`` no longer reports a backup of an existing ``colcon.meta`` and overwrites it when the backup copy failed; and the readme describes ``make stop`` as what it is, a ``pkill`` by command line
 
   * The C++ node package's ``CMakeLists.txt`` turns on ``CMAKE_EXPORT_COMPILE_COMMANDS`` unless the build gave it a value (so ``-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF`` still wins), so that with the Makefile and Ninja generators the package's compile commands are exported, and colcon collects them in ``build/compile_commands.json``.  Editors read their include paths from that file: the generated message headers are only on the compiler's include path, under ``install/``, so the VS Code C/C++ extension used to report the user code's ``#include`` of them as unresolved.  The readme's Application Code section says how to point the C/C++ extension at the file (clangd finds it by itself).  The ``CMakeLists.txt`` is regenerated, so existing workspaces get the export on their next regeneration; the readme, generated once, does not change in them
+
+  * Lax C++ nodes no longer race on their stored inputs.  A subscription handler stores the latest message by assigning the port's ``std::shared_ptr`` holder while ``get_<port>``, called from the timer or another handler, may copy it on another thread of the multi-threaded executor (the callback group is Reentrant): undefined behavior, which crashed a node sampling a 60 Hz topic with SIGSEGV in 2 of 13 launches.  The handler, ``get_<port>`` and ``init_<port>`` now take a per-node ``holder_mutex_`` for the assignment or copy only; user code never runs under it.  Before the fix, ThreadSanitizer reported 20 data races and a heap-use-after-free in the holder code of that node; with it, none (the reports left are inside Cyclone DDS, which is not instrumented), and 20 launches ran without a crash.  The base files are regenerated, so existing workspaces get the fix on their next regeneration.  Strict nodes already guarded their queues with ``state_mutex_``, and Python and micro-ROS nodes are unaffected
 
   * CI runs ``Ros2Tests`` in a Linux matrix row of its own with Cyclone DDS, turtlesim and the ament linters, building the Python cases and checking them in running graphs against their C++ twins: dispatch semantics, timer periods, topic parity, regeneration and ``colcon test``
 
