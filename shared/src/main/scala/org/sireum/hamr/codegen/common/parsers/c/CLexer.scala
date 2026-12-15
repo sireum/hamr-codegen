@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.c
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{CommentMeta, CommentMetadata, LineComment, SourceText, Span, Trivia, TriviaKind}
+import org.sireum.hamr.codegen.common.parsers.{CommentMeta, CommentMetadata, LineComment, ParserLimits, SourceText, Span, Trivia, TriviaKind}
 import org.sireum.message.Reporter
 
 @enum object CTokenKind {
@@ -90,13 +90,14 @@ object CLexer {
       return if (j < n) cis(j) else '\u0000'
     }
 
-    /** advance `i` by one logical character */
+    /** advance `i` past the next logical character: splices before it are consumed (they join it
+      * to the token being scanned), a splice after it is not (it becomes leading trivia of the next
+      * token unless that token continues across it, §4) */
     def adv(): Unit = {
       i = logical(i)
       if (i < n) {
         i = i + 1
       }
-      i = logical(i)
     }
 
     def logicalText(a: Z, b: Z): String = {
@@ -292,25 +293,41 @@ object CLexer {
             k = k + 1
           }
           if (k < n && cis(k) == '(') {
+            // the operand is one string literal: after it only whitespace and `)` may follow, and
+            // `;`, `{`, `}` cannot occur, so a missing `)` stops there instead of at the end of input
             var depth: Z = 0
             var done = F
-            while (!done && k < n) {
-              if (cis(k) == '(') {
+            var broken = F
+            var sawString = F
+            while (!done && !broken && k < n) {
+              if (sawString && cis(k) != ')' && !cis(k).isWhitespace) {
+                broken = T
+              } else if (cis(k) == '(') {
                 depth = depth + 1
+                k = k + 1
               } else if (cis(k) == ')') {
                 depth = depth - 1
+                k = k + 1
                 if (depth == 0) {
                   done = T
                 }
+              } else if (cis(k) == ';' || cis(k) == '{' || cis(k) == '}') {
+                broken = T
               } else if (cis(k) == '"') {
                 k = k + 1
                 while (k < n && cis(k) != '"' && cis(k) != '\n') {
                   k = if (cis(k) == '\\') k + 2 else k + 1
                 }
+                k = k + 1
+                sawString = T
+              } else {
+                k = k + 1
               }
-              k = k + 1
             }
             i = if (k > n) n else k
+            if (!done) {
+              error(Span(start, i - start), "Unterminated _Pragma invocation: missing ')'")
+            }
             addTrivia(TriviaKind.Pragma, start)
           } else {
             addToken(CTokenKind.Ident, start, word)
@@ -366,7 +383,7 @@ object CMeta {
   def scan(toks: CTokens, reporter: Reporter): CommentMetadata = {
     val cs: ISZ[LineComment] = for (tr <- toks.trivia if tr.kind == TriviaKind.LineComment)
       yield LineComment(tr.span, body(toks.source.text(tr.span)))
-    return CommentMeta.scan(toks.source, cs, reporter)
+    return CommentMeta.scan(toks.source, cs, ParserLimits.default, reporter)
   }
 
   @pure def body(t: String): String = {

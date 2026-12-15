@@ -4,10 +4,10 @@ package org.sireum.hamr.codegen.common.parsers.rust
 import org.sireum._
 import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span}
 
-/* Phase 0 spike model of the Rust/Verus source index (RobustParsers-requirements.md §5.5).
- * It covers items, signatures, fields, clauses, GUMBO ids, markers, and GUMBOX doc ids; bodies
- * are token trees until Phase 1. One item datatype keeps the spike small; the typed per-kind
- * API of §5.5 replaces it in Phase 1. */
+/* Model of the Rust/Verus source index (RobustParsers-requirements.md §5.5): items, signatures,
+ * fields, clauses, GUMBO ids, markers, GUMBOX doc ids, and (Phase 1) parameters, bodies, scopes,
+ * and bindings. One item datatype keeps the model small; the typed per-kind API of §5.5 is
+ * planned work. */
 
 @enum object RustItemKind {
   "Module"
@@ -101,7 +101,7 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          /** its extent or nesting depends on damage, such as an unclosed delimiter
                            * (§4, recovery envelope); never present it as exact */
                          val uncertain: B,
-                         /** Phase 1: the parsed body with its scopes and bindings (functions only) */
+                         /** functions: parameter bindings and scopes, and the parsed body when there is one */
                          val body: Option[BodyResult]) {
 
   @strictpure def pathString: String = st"${(path, "::")}".render
@@ -115,7 +115,29 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                            val section: String,
                            val ownerPath: ISZ[String])
 
+@enum object RustArtifactKind {
+  "Item"
+  "Field"
+  "Param"
+  "Clause"
+  "ClauseEntry"
+  "Binding"
+}
+
+/** The innermost recorded artifact containing an offset (§5.5 `symbolAt`): its kind, the innermost
+  * item around it, the artifact itself in the matching field, and the innermost lexical scope. */
+@datatype class RustArtifact(val kind: RustArtifactKind.Type,
+                             val item: RustItem,
+                             val fieldOpt: Option[RustField],
+                             val paramOpt: Option[RustParam],
+                             val clauseOpt: Option[Clause],
+                             val entryOpt: Option[ClauseEntry],
+                             val bindingOpt: Option[Binding],
+                             val scopeOpt: Option[Scope])
+
 @datatype class RustIndex(val source: SourceText,
+                          /** the token stream that syntax nodes' token indices refer to */
+                          val tokens: RustTokens,
                           val items: ISZ[RustItem],
                           val markers: ISZ[Marker],
                           val placeholders: ISZ[Placeholder],
@@ -203,48 +225,122 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
   }
 
   @memoize def allScopes: ISZ[Scope] = {
-    var r = ISZ[Scope]()
+    val r = Buffer.create[Scope]()
     for (f <- functions) {
       f.body match {
-        case Some(b) => r = r ++ b.scopes
+        case Some(b) =>
+          for (sc <- b.scopes) {
+            r.append(sc)
+          }
         case _ =>
       }
     }
-    return r
+    return r.toIS
   }
 
   @memoize def allBindings: ISZ[Binding] = {
-    var r = ISZ[Binding]()
+    val r = Buffer.create[Binding]()
     for (f <- functions) {
       f.body match {
-        case Some(b) => r = r ++ b.bindings
+        case Some(b) =>
+          for (x <- b.bindings) {
+            r.append(x)
+          }
         case _ =>
       }
     }
-    return r
+    return r.toIS
   }
 
-  /** bindings named `name` declared directly in scope `scopeId` */
+  /** bindings by (scope, name), built once (§4) */
+  @memoize def bindingsByScopeName: HashSMap[(Z, String), ISZ[Binding]] = {
+    var m = HashSMap.empty[(Z, String), ISZ[Binding]]
+    for (b <- allBindings) {
+      val k = (b.scope, b.name)
+      m.get(k) match {
+        case Some(bs) => m = m + k ~> (bs :+ b)
+        case _ => m = m + k ~> ISZ(b)
+      }
+    }
+    return m
+  }
+
+  /** bindings named `name` declared directly in scope `scopeId`, in source order */
   @pure def bindings(scopeId: Z, name: String): ISZ[Binding] = {
-    return for (b <- allBindings if b.scope == scopeId && b.name == name) yield b
+    bindingsByScopeName.get((scopeId, name)) match {
+      case Some(bs) => return bs
+      case _ => return ISZ()
+    }
   }
 
-  /** the innermost item containing `offset`, and the innermost scope containing it, if any */
-  @pure def symbolAt(offset: Z): (Option[RustItem], Option[Scope]) = {
-    var item: Option[RustItem] = None()
+  /** The innermost recorded artifact containing `offset` (§5.5): a binding's name, a clause entry,
+    * a clause keyword, a parameter, a field, or else the innermost item; None outside every item.
+    * The scope is the innermost lexical scope: on equal spans the later one, which is nested (a
+    * function scope and its body block can coincide). */
+  @pure def symbolAt(offset: Z): Option[RustArtifact] = {
+    var itemOpt: Option[RustItem] = None()
     for (i <- allItems if i.span.contains(offset)) {
-      item match {
-        case Some(cur) if cur.span.length <= i.span.length =>
-        case _ => item = Some(i)
+      itemOpt match {
+        case Some(cur) if cur.span.length < i.span.length =>
+        case _ => itemOpt = Some(i)
       }
     }
-    var scope: Option[Scope] = None()
-    for (s <- allScopes if s.span.contains(offset)) {
-      scope match {
-        case Some(cur) if cur.span.length <= s.span.length =>
-        case _ => scope = Some(s)
+    var scopeOpt: Option[Scope] = None()
+    for (sc <- allScopes if sc.span.contains(offset)) {
+      scopeOpt match {
+        case Some(cur) if cur.span.length < sc.span.length =>
+        case _ => scopeOpt = Some(sc)
       }
     }
-    return (item, scope)
+    itemOpt match {
+      case Some(item) => return Some(artifactIn(item, offset, scopeOpt))
+      case _ => return None()
+    }
+  }
+
+  @pure def artifactIn(item: RustItem, offset: Z, scopeOpt: Option[Scope]): RustArtifact = {
+    val base = RustArtifact(kind = RustArtifactKind.Item, item = item, fieldOpt = None(), paramOpt = None(),
+      clauseOpt = None(), entryOpt = None(), bindingOpt = None(), scopeOpt = scopeOpt)
+    item.body match {
+      case Some(b) =>
+        var j: Z = 0
+        while (j < b.bindings.size) {
+          if (b.bindings(j).nameSpan.contains(offset)) {
+            return base(kind = RustArtifactKind.Binding, bindingOpt = Some(b.bindings(j)))
+          }
+          j = j + 1
+        }
+      case _ =>
+    }
+    var ci: Z = 0
+    while (ci < item.clauses.size) {
+      val c = item.clauses(ci)
+      var ei: Z = 0
+      while (ei < c.entries.size) {
+        if (c.entries(ei).span.contains(offset)) {
+          return base(kind = RustArtifactKind.ClauseEntry, clauseOpt = Some(c), entryOpt = Some(c.entries(ei)))
+        }
+        ei = ei + 1
+      }
+      if (c.keywordSpan.contains(offset)) {
+        return base(kind = RustArtifactKind.Clause, clauseOpt = Some(c))
+      }
+      ci = ci + 1
+    }
+    var pi: Z = 0
+    while (pi < item.params.size) {
+      if (item.params(pi).span.contains(offset)) {
+        return base(kind = RustArtifactKind.Param, paramOpt = Some(item.params(pi)))
+      }
+      pi = pi + 1
+    }
+    var fi: Z = 0
+    while (fi < item.fields.size) {
+      if (item.fields(fi).span.contains(offset)) {
+        return base(kind = RustArtifactKind.Field, fieldOpt = Some(item.fields(fi)))
+      }
+      fi = fi + 1
+    }
+    return base
   }
 }

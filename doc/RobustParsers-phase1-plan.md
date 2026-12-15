@@ -92,3 +92,74 @@ inventory: `assert(…) by …`, `assert forall … implies … by`, `broadcast 
 Not yet in Phase 1 (moved to Phase 2/3 as planned): typed per-kind index API replacing the single
 `RustItem` datatype; type structure beyond a token-range node.
 
+
+## Codex review p1 fixes (2026-12-15)
+
+Codex reviewed everything since its Phase 0 review (`codex-p1-review.md` in the review archive):
+1 P1, 13 P2, 3 P3; its p0 findings 1–7 were confirmed fixed. All 17 are fixed, each parser bug with
+a regression test built from the review's minimal input (`RustParserUnitTest`).
+
+- **Recursion budget (P1).** `ParserLimits` is now a per-parse value (`ParserLimits.default`,
+  `RustItemParser.parseWith`). One budget covers item, block, expression, pattern, and type
+  nesting, started at the enclosing item depth; `else if` chains, expression attributes, and `let`
+  chains are iterative, and binding walks use explicit stacks. 5,000-deep patterns, blocks,
+  `else if` chains, attributes, `&` types, and `&&` chains parse without stack overflow.
+- **Recovery accounting.** Every skipped range in arrays, indexes, argument lists, struct literals
+  and patterns, pattern lists, closure parameters, match arms, and parameters gets a diagnostic and
+  a `Recovered` region. A function signature that reaches neither a body nor `;` resynchronizes at
+  the next item boundary (`fn a() junk fn b() {}` keeps `b`). An unclosed opener's `Uncertain`
+  region now ends with its enclosing group; an item is uncertain when it starts in such a region or
+  its own extent runs into one (`struct S { x: u8` at EOF), while damage confined to a body leaves
+  the declaration exact.
+- **Generic closers.** The lexer emits `>` alone; `>=`, `>>`, `>>=` are recombined from adjacent
+  tokens like the Verus operators, so `Vec<u8>=v` and `f::<u8>>1` keep their operators. `<<` opens
+  two generic lists (`Option<<I as Iterator>::Item>`).
+- **Types are parsed structurally** (prefixes, groups, `impl`/`dyn` bounds, fn pointers, paths with
+  generic arguments and `Fn(…) -> T`), still kept as one `Type` node; `+` continues a type only
+  where bounds are allowed, so `x as u8 + 1` is an addition. Return types use the same parser
+  (Verus `-> tracked T` included).
+- **Statement boundary rule** (syn `parse_with_earlier_boundary_rule`): a statement starting with a
+  block-like expression ends at its block unless `.`, `?`, or Verus `->` continues it.
+- **Operator restrictions** (syn `precedence.rs`): a range is never the left operand of another
+  operator; `<==>` is non-associative, and so are comparisons in plain Rust (Verus allows chained
+  comparisons).
+- **Bindings from pattern structure.** `bindNode` walks pattern nodes: type annotations are never
+  bindings, `mut` is the binding's own (not `&mut` or `ref mut`), `self` receivers bind as
+  parameters, and parameters (now the whole parameter, type included) are parsed for bodyless
+  functions too, in a function scope covering signature and body (`BodyResult.nodeOpt`).
+- **Lookups.** `symbolAt` returns a `RustArtifact` (binding, clause entry, clause, parameter, field,
+  or item) and the innermost scope (on equal spans the nested one); `bindings(scope, name)` is a
+  memoized map; `RustIndex.tokens` keeps the token stream that syntax nodes index.
+- **Clause entries** of list-shaped clauses (`requires`, `ensures`, `default_ensures`, `returns`,
+  the loop invariants) end where expression parsing ends, so `p::<u8, u16>()` is one entry; clauses
+  with their own grammar (`with`, `recommends … via`, `decreases … when … via`,
+  `opens_invariants`, `no_unwind`) are still scanned (Phase 2). A failing entry is diagnosed and
+  recovered with the spike's scanner.
+- **Linear construction.** Statements, arguments, arms, items, entries, clauses, fields,
+  attributes, regions, doc ids, scopes, and bindings accumulate in buffers; markers are looked up
+  through a sorted index with parent links (`MarkerIndex`). A construction test parses N and 4N
+  flat statements, `let`s, items, fields, markers, malformed lines, `&&` chains, and clause
+  entries: every ratio is near 4.
+- **Comment metadata.** Markers, placeholders, and headers are recognized only on whole lines and
+  never from indented description lines; positional markers pair identical lines; headers must
+  start with a known phrase. A GUMBO id inside an expression keeps its description lines.
+- **C lexer.** A splice between tokens is leading trivia of the next token (only a splice inside a
+  token stays in it); an unterminated `_Pragma(` is diagnosed and stops after its string operand.
+- **Rust whitespace** is `Pattern_White_Space` (U+0085, U+200E, U+200F, U+2028, U+2029 included).
+- **Tests.** The recovery test checks every declaration (nested ones included, kind, path, span,
+  name) after garbage, a stray `)`, an unclosed `(` bounded by the body, 2,000-deep nesting, and a
+  real equal-length edit (284 cases), plus regions staying in the damaged function; outside the
+  envelope it also requires the damaged function to be uncertain. GUMBO parity compares ordered id
+  sequences per owner (matched by name and source order) and, where the legacy position is
+  calibrated, id and clause-end positions (658 pairs); it counts the legacy gaps it skips:
+  attribute-form clauses (78), markers other than `BEGIN MARKER …` (1), same-named methods the
+  legacy map collapses (6), and 828 owners whose legacy positions drift (TODO.md). Doc ids must
+  exist in every doc-commented GUMBOX/contracts file and name an existing owner. C lexer errors
+  must be zero, and every legacy C difference must be classified.
+- **Docs.** The Verus inventory's `struct_with_invariants!` row now records the `with (…)` names
+  bound in the predicate and the bare-identifier restriction; the Phase 0 report's test count is
+  corrected (25).
+
+Results: all 42 parser tests pass. Corpus 6,826 files and 2,151 bundles with 0 errors; Verus at the pin
+82 of 288 files with errors (all Phase 2 syntax: `assert … by`, `assert forall`, `broadcast use`,
+`atomically`, `=~~=`, `global`, atomic signatures), down from 86.

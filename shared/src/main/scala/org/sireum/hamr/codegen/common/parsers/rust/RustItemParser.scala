@@ -5,13 +5,18 @@ import org.sireum._
 import org.sireum.hamr.codegen.common.parsers.{CommentMeta, LineComment, Marker, ParserLimits, Region, RegionKind, SourceText, Span, Trivia, TriviaKind}
 import org.sireum.message.Reporter
 
-/** Phase 0 spike: item-level Rust/Verus parser (RobustParsers-requirements.md §5, §11 Phase 0).
-  * It parses items, signatures, fields, impls, traits, modules, `verus!` bodies (transparently,
-  * in Verus mode), Verus signature specs, and `#[verus_spec(…)]` clause lists, and attaches GUMBO
-  * comments, markers, and GUMBOX doc ids. Function bodies, initializers, and expressions are kept
-  * as token trees (Phase 1 parses them). Never halts: delimiters are matched in one linear pre-pass
-  * that tolerates missing and mismatched delimiters, every loop advances, and an item that cannot
-  * be parsed becomes an `Error` item up to the next item boundary. */
+/** Item-level Rust/Verus parser (RobustParsers-requirements.md §5). It parses items, signatures,
+  * fields, impls, traits, modules, `verus!` bodies (transparently, in Verus mode), Verus signature
+  * specs, and `#[verus_spec(…)]` clause lists (each entry bounded by expression parsing), attaches
+  * GUMBO comments, markers, and GUMBOX doc ids, and hands parameters and bodies to
+  * `RustBodyParser` (Phase 1). Never halts: delimiters are matched in one linear pre-pass that
+  * tolerates missing and mismatched delimiters, every loop advances, and an item that cannot be
+  * parsed becomes an `Error` item up to the next item boundary.
+  *
+  * Recovery envelope (§4): damage inside a matched group is confined to that group. An unclosed
+  * opener makes the rest of its enclosing group an `Uncertain` region; an item starting in it, or
+  * whose own extent runs into it, is flagged `uncertain`. A function signature that does not reach
+  * a body or `;` resynchronizes at the next item boundary. */
 object RustItemParser {
 
   val kind: String = "RustItemParser"
@@ -20,6 +25,11 @@ object RustItemParser {
   val specKeywords: ISZ[String] = ISZ("requires", "recommends", "ensures", "default_ensures", "returns",
     "decreases", "opens_invariants", "no_unwind", "invariant", "invariant_except_break", "invariant_ensures",
     "with", "by", "atomically")
+
+  /** clauses whose entries are plain expressions (the rest have their own grammar, §5.5, e.g.
+    * `recommends … via f`) */
+  val listClauses: ISZ[String] = ISZ("requires", "ensures", "default_ensures", "returns",
+    "invariant", "invariant_except_break", "invariant_ensures")
 
   val itemStartKeywords: ISZ[String] = ISZ("fn", "struct", "enum", "union", "impl", "trait", "mod", "use",
     "extern", "const", "static", "type", "pub", "macro_rules", "verus", "unsafe", "async", "spec", "proof",
@@ -42,9 +52,9 @@ object RustItemParser {
 
   /** For each opener its matching closer's index, and for each closer its opener's index; -1 when
     * unmatched (an unclosed opener extends to its enclosing group's end; `parse` reports it). A
-    * mismatched closer pops to a matching opener at most `ParserLimits.maxSearch` entries down the
-    * stack, else it is stray; so the pass is O(n · maxSearch), linear in the input. */
-  @pure def matchDelimiters(tokens: ISZ[RustToken]): ISZ[Z] = {
+    * mismatched closer pops to a matching opener at most `maxSearch` entries down the stack, else it
+    * is stray; so the pass is O(n · maxSearch), linear in the input. */
+  @pure def matchDelimiters(tokens: ISZ[RustToken], maxSearch: Z): ISZ[Z] = {
     val m = MSZ.create[Z](tokens.size, -1)
     val stack = Buffer.createWithCapacity[Z](64, 0)
     var i: Z = 0
@@ -53,7 +63,7 @@ object RustItemParser {
       if (isOpener(t)) {
         stack.append(i)
       } else if (isCloser(t)) {
-        val floor: Z = if (stack.size > ParserLimits.maxSearch) stack.size - ParserLimits.maxSearch else 0
+        val floor: Z = if (stack.size > maxSearch) stack.size - maxSearch else 0
         var k: Z = stack.size - 1
         while (k >= floor && closerOf(tokens(stack.data(k)).text) != t.text) {
           k = k - 1
@@ -71,6 +81,42 @@ object RustItemParser {
       i = i + 1
     }
     return m.toIS
+  }
+
+  /** For each unclosed opener (unmatched in `m`), the index of the end of its enclosing group: the
+    * closer of the nearest matched opener around it, or the EOF token. Linear. */
+  @pure def unclosedEnds(tokens: ISZ[RustToken], m: ISZ[Z]): ISZ[(Z, Z)] = {
+    val r = Buffer.create[(Z, Z)]()
+    val stack = Buffer.createWithCapacity[Z](64, 0)
+    var i: Z = 0
+    while (i < tokens.size) {
+      val t = tokens(i)
+      if (isOpener(t)) {
+        stack.append(i)
+      } else if (isCloser(t) && m(i) >= 0) {
+        // pop to the matching opener; unclosed openers above it end with this group
+        var more = T
+        while (more && stack.size > 0) {
+          val o = stack.data(stack.size - 1)
+          stack.len = stack.size - 1
+          if (o == m(i)) {
+            more = F
+          } else if (m(o) < 0) {
+            r.append((o, i))
+          }
+        }
+      }
+      i = i + 1
+    }
+    var j = stack.size - 1
+    while (j >= 0) {
+      val o = stack.data(j)
+      if (m(o) < 0) {
+        r.append((o, tokens.size - 1))
+      }
+      j = j - 1
+    }
+    return r.toIS
   }
 
   @strictpure def trimmed(s: String): String = CommentMeta.trimmed(s)
@@ -111,38 +157,69 @@ object RustItemParser {
 
   /** Markers, placeholders, and edit-policy headers from every (non-doc) line comment, through the
     * shared scanner (§4, comment-borne metadata). */
-  def scanMeta(toks: RustTokens, reporter: Reporter): org.sireum.hamr.codegen.common.parsers.CommentMetadata = {
+  def scanMeta(toks: RustTokens, limits: ParserLimits, reporter: Reporter): org.sireum.hamr.codegen.common.parsers.CommentMetadata = {
     val cs: ISZ[LineComment] = for (tr <- toks.trivia if tr.kind == TriviaKind.LineComment)
       yield LineComment(tr.span, lineCommentBody(toks.source, tr))
-    return CommentMeta.scan(toks.source, cs, reporter)
+    return CommentMeta.scan(toks.source, cs, limits, reporter)
   }
 
   def parse(toks: RustTokens, reporter: Reporter): RustIndex = {
-    val meta = scanMeta(toks, reporter)
+    return parseWith(toks, ParserLimits.default, reporter)
+  }
+
+  def parseWith(toks: RustTokens, limits: ParserLimits, reporter: Reporter): RustIndex = {
+    val meta = scanMeta(toks, limits, reporter)
     val markers = meta.markers
-    val m = matchDelimiters(toks.tokens)
-    val p = RustItemParser(toks = toks, matchIdx = m, markers = markers, reporter = reporter, errors = 0,
-      opaque = 0, docIds = ISZ(), regions = ISZ(), scopeCount = 0)
-    // unmatched delimiters: reported once each; an unclosed opener makes the rest of its
-    // enclosing group uncertain (§4, recovery envelope)
+    val m = matchDelimiters(toks.tokens, limits.maxSearch)
+    // §4 recovery envelope: an unclosed opener makes the rest of its enclosing group uncertain;
+    // `covered(i)` counts the tokens before `i` inside such a region, so an item's certainty is
+    // one subtraction
+    val n = toks.tokens.size
+    val diff = MSZ.create[Z](n + 1, 0)
+    val regions = Buffer.create[Region]()
+    val unclosed = unclosedEnds(toks.tokens, m)
+    for (u <- unclosed) {
+      diff(u._1) = diff(u._1) + 1
+      diff(u._2 + 1) = diff(u._2 + 1) - 1
+    }
+    val covered = MSZ.create[Z](n + 1, 0)
+    var run: Z = 0
+    var acc: Z = 0
     var i: Z = 0
-    while (i < toks.tokens.size) {
-      val t = toks.tokens(i)
-      if (m(i) < 0 && isOpener(t)) {
-        p.error(i, s"Unclosed '${t.text}'")
-        p.regions = p.regions :+ Region(RegionKind.Uncertain, Span(t.span.offset, toks.source.size - t.span.offset),
-          st"unclosed '${t.text}'".render)
-      } else if (m(i) < 0 && isCloser(t)) {
-        p.error(i, s"Unmatched '${t.text}'")
-        p.regions = p.regions :+ Region(RegionKind.Recovered, t.span, st"unmatched '${t.text}'".render)
+    while (i < n) {
+      run = run + diff(i)
+      covered(i) = acc
+      if (run > 0) {
+        acc = acc + 1
       }
       i = i + 1
     }
-    val items = p.parseItems(start = 0, end = toks.tokens.size - 1, modPath = ISZ(), verus = F, uncertain = F, depth = 0)
-    return RustIndex(source = toks.source, items = items, markers = markers, placeholders = meta.placeholders,
+    covered(n) = acc
+    val unclosedSorted = ops.ISZOps(unclosed).sortWith((x: (Z, Z), y: (Z, Z)) => x._1 < y._1)
+    val p = RustItemParser(toks = toks, matchIdx = m, markerIndex = MarkerIndex.create(markers), reporter = reporter,
+      limits = limits, covered = covered.toIS, unclosed = unclosedSorted, errors = 0, opaque = 0, docIds = Buffer.create[GumboDocId](),
+      regions = regions, scopeCount = 0)
+    // unmatched delimiters: reported once each
+    for (u <- unclosed) {
+      val t = toks.tokens(u._1)
+      p.error(u._1, s"Unclosed '${t.text}'")
+      val endOff = toks.tokens(u._2).span.end
+      p.regions.append(Region(RegionKind.Uncertain, Span(t.span.offset, endOff - t.span.offset), st"unclosed '${t.text}'".render))
+    }
+    i = 0
+    while (i < n) {
+      val t = toks.tokens(i)
+      if (m(i) < 0 && isCloser(t)) {
+        p.error(i, s"Unmatched '${t.text}'")
+        p.regions.append(Region(RegionKind.Recovered, t.span, st"unmatched '${t.text}'".render))
+      }
+      i = i + 1
+    }
+    val items = p.parseItems(start = 0, end = n - 1, modPath = ISZ(), verus = F, uncertain = F, depth = 0)
+    return RustIndex(source = toks.source, tokens = toks, items = items, markers = markers, placeholders = meta.placeholders,
       headers = meta.headers,
-      docIds = p.docIds, lexErrors = toks.errorCount, parseErrors = p.errors, opaqueMacroCalls = p.opaque,
-      regions = p.regions)
+      docIds = p.docIds.toIS, lexErrors = toks.errorCount, parseErrors = p.errors, opaqueMacroCalls = p.opaque,
+      regions = p.regions.toIS)
   }
 
   def parseText(uriOpt: Option[String], text: String, reporter: Reporter): RustIndex = {
@@ -151,15 +228,107 @@ object RustItemParser {
   }
 }
 
+/** Closed markers by begin offset, with each one's innermost enclosing marker, so the innermost
+  * marker around an offset is a binary search plus a walk up the (shallow) marker nesting. */
+@datatype class MarkerIndex(val begins: ISZ[Z], val ends: ISZ[Z], val ids: ISZ[String], val parents: ISZ[Z]) {
+
+  @pure def at(offset: Z): Option[String] = {
+    // last marker beginning before `offset`
+    var lo: Z = 0
+    var hi: Z = begins.size - 1
+    var best: Z = -1
+    while (lo <= hi) {
+      val mid = (lo + hi) / 2
+      if (begins(mid) < offset) {
+        best = mid
+        lo = mid + 1
+      } else {
+        hi = mid - 1
+      }
+    }
+    var k = best
+    while (k >= 0) {
+      if (offset < ends(k)) {
+        return Some(ids(k))
+      }
+      k = parents(k)
+    }
+    return None()
+  }
+}
+
+object MarkerIndex {
+  def create(markers: ISZ[Marker]): MarkerIndex = {
+    val closed: ISZ[Marker] = for (m <- markers if m.endSpanOpt.nonEmpty) yield m
+    val sorted = ops.ISZOps(closed).sortWith((a: Marker, b: Marker) => a.beginSpan.offset < b.beginSpan.offset)
+    val begins = Buffer.create[Z]()
+    val ends = Buffer.create[Z]()
+    val ids = Buffer.create[String]()
+    val parents = Buffer.create[Z]()
+    val stack = Buffer.create[Z]()
+    for (m <- sorted) {
+      val b = m.beginSpan.offset
+      val e: Z = m.endSpanOpt match {
+        case Some(sp) => sp.offset
+        case _ => b
+      }
+      while (stack.size > 0 && ends.data(stack.data(stack.size - 1)) <= b) {
+        stack.len = stack.size - 1
+      }
+      val parent: Z = if (stack.size > 0) stack.data(stack.size - 1) else -1
+      begins.append(b)
+      ends.append(e)
+      ids.append(m.id)
+      parents.append(parent)
+      stack.append(begins.size - 1)
+    }
+    return MarkerIndex(begins = begins.toIS, ends = ends.toIS, ids = ids.toIS, parents = parents.toIS)
+  }
+}
+
 @record class RustItemParser(val toks: RustTokens,
                              val matchIdx: ISZ[Z],
-                             val markers: ISZ[Marker],
+                             val markerIndex: MarkerIndex,
                              val reporter: Reporter,
+                             val limits: ParserLimits,
+                             /** tokens inside an uncertain region before each index (see `parseWith`) */
+                             val covered: ISZ[Z],
+                             /** unclosed openers with their enclosing group's end, by opener index */
+                             val unclosed: ISZ[(Z, Z)],
                              var errors: Z,
                              var opaque: Z,
-                             var docIds: ISZ[GumboDocId],
-                             var regions: ISZ[Region],
+                             val docIds: Buffer[GumboDocId],
+                             val regions: Buffer[Region],
                              var scopeCount: Z) {
+
+  /** Whether the item spanning tokens `[a, b)` is uncertain (§4): it starts inside an uncertain
+    * region, or its own extent runs into one (an unclosed opener in it whose enclosing group ends
+    * at or past `b`, so the item's end was decided by the damage). Damage confined to a body (the
+    * group closes at the item's own last token or before) leaves the declaration exact. */
+  @pure def itemUncertain(a: Z, b: Z): B = {
+    val n = covered.size - 1
+    if (0 <= a && a < n && covered(a + 1) > covered(a)) {
+      return T
+    }
+    var lo: Z = 0
+    var hi: Z = unclosed.size
+    while (lo < hi) {
+      val mid = (lo + hi) / 2
+      if (unclosed(mid)._1 < a) {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    var k = lo
+    while (k < unclosed.size && unclosed(k)._1 < b) {
+      if (unclosed(k)._2 >= b) {
+        return T
+      }
+      k = k + 1
+    }
+    return F
+  }
 
   @pure def tok(i: Z): RustToken = {
     val ts = toks.tokens
@@ -213,10 +382,9 @@ object RustItemParser {
           depth = depth + 1
         } else if (t.text == "<<") {
           depth = depth + 2
-        } else if (t.text == ">" || t.text == ">=") {
+        } else if (t.text == ">") {
+          // the lexer splits `>>`, `>=`, `>>=`, so a closer is always one `>`
           depth = depth - 1
-        } else if (t.text == ">>" || t.text == ">>=") {
-          depth = depth - 2
         } else if (t.text == ";" || t.text == "{") {
           return k
         }
@@ -247,33 +415,33 @@ object RustItemParser {
 
   /** Split `[a, b)` at top-level `sep` tokens; angle brackets count as nesting when `angles`. */
   @pure def splitTop(a: Z, b: Z, sep: String, angles: B): ISZ[(Z, Z)] = {
-    var r = ISZ[(Z, Z)]()
+    val r = Buffer.create[(Z, Z)]()
     var start = a
     var depth: Z = 0
     var k = a
     while (k < b) {
       val t = tok(k)
       if (depth == 0 && t.isPunct(sep)) {
-        r = r :+ ((start, k))
+        r.append((start, k))
         start = k + 1
         k = k + 1
       } else {
         if (angles && t.kind == RustTokenKind.Punct) {
           if (t.text == "<") {
             depth = depth + 1
+          } else if (t.text == "<<") {
+            depth = depth + 2
           } else if (t.text == ">" && depth > 0) {
             depth = depth - 1
-          } else if (t.text == ">>" && depth > 0) {
-            depth = if (depth >= 2) depth - 2 else 0
           }
         }
         k = skipTree(k, b)
       }
     }
     if (start < b) {
-      r = r :+ ((start, b))
+      r.append((start, b))
     }
-    return r
+    return r.toIS
   }
 
   /** first index in `[a, b)` of a top-level token satisfying the keyword/punct test, or `b` */
@@ -293,21 +461,7 @@ object RustItemParser {
   }
 
   @pure def markerAt(offset: Z): Option[String] = {
-    var best: Option[(String, Z)] = None()
-    for (m <- markers) {
-      m.endSpanOpt match {
-        case Some(e) if m.beginSpan.offset < offset && offset < e.offset =>
-          best match {
-            case Some((_, start)) if start >= m.beginSpan.offset =>
-            case _ => best = Some((m.id, m.beginSpan.offset))
-          }
-        case _ =>
-      }
-    }
-    best match {
-      case Some((id, _)) => return Some(id)
-      case _ => return None()
-    }
+    return markerIndex.at(offset)
   }
 
   /** The GUMBO id comment of the entry spanning tokens `[i, e)`: the last id comment (with its
@@ -322,15 +476,20 @@ object RustItemParser {
     return (inner, sawMarker)
   }
 
-  /** GUMBO id comment among trivia `[a, b)`: the last one (`last`) or the first one */
+  /** GUMBO id comment among trivia `[a, b)`: the last one (`last`) or the first one, with the
+    * description lines that directly follow it (only whitespace between, no token) */
   @pure def gumboCommentIn(a: Z, b: Z, last: B): (Option[GumboId], B) = {
     var found: Option[GumboId] = None()
     var desc = ISZ[String]()
     var sawMarker = F
     var k = a
-    while (k < b && (last || found.isEmpty)) {
+    var done = F
+    while (k < b && !done) {
       val tr = toks.trivia(k)
-      if (tr.kind == TriviaKind.LineComment) {
+      if (!last && found.nonEmpty && k > a && toks.trivia(k - 1).span.end != tr.span.offset) {
+        // a token separates this trivia from the first id's comment: its description has ended
+        done = T
+      } else if (tr.kind == TriviaKind.LineComment) {
         val raw = RustItemParser.lineCommentBody(toks.source, tr)
         val body = RustItemParser.trimmed(raw)
         val meta = RustItemParser.metaBody(raw)
@@ -339,21 +498,31 @@ object RustItemParser {
           case _ => ("", "")
         }
         if (meta.nonEmpty && RustItemParser.isMarkerLine(body)) {
-          sawMarker = T
-          found = None()
-          desc = ISZ()
+          if (!last && found.nonEmpty) {
+            done = T
+          } else {
+            sawMarker = T
+            found = None()
+            desc = ISZ()
+          }
         } else {
           RustItemParser.gumboKindOf(w) match {
             case Some(gk) if rest != "" && !ops.StringOps(rest).contains(" ") =>
-              found = Some(GumboId(kind = gk, id = rest, idSpan = tr.span, description = ISZ(),
-                synthetic = ops.ISZOps(RustItemParser.syntheticIds).contains(rest)))
-              desc = ISZ()
+              if (!last && found.nonEmpty) {
+                done = T
+              } else {
+                found = Some(GumboId(kind = gk, id = rest, idSpan = tr.span, description = ISZ(),
+                  synthetic = ops.ISZOps(RustItemParser.syntheticIds).contains(rest)))
+                desc = ISZ()
+              }
             case _ =>
               if (found.nonEmpty && body != "") {
                 desc = desc :+ body
               }
           }
         }
+      } else if (!last && found.nonEmpty && tr.kind != TriviaKind.Whitespace) {
+        done = T
       }
       k = k + 1
     }
@@ -366,8 +535,8 @@ object RustItemParser {
   /** Parse spec clauses starting at `k` (a spec keyword) up to `limit`. In macro form a top-level
     * `{` that does not continue an expression ends the specs (it is the body). Returns the clauses
     * and the index where scanning stopped. */
-  def parseSpecs(k0: Z, limit: Z, form: SpecForm.Type): (ISZ[Clause], Z) = {
-    var clauses = ISZ[Clause]()
+  def parseSpecs(k0: Z, limit: Z, form: SpecForm.Type, depth: Z): (ISZ[Clause], Z) = {
+    val clauses = Buffer.create[Clause]()
     var k = k0
     var stop = F
     while (!stop && k < limit && tok(k).kind == RustTokenKind.Ident &&
@@ -381,47 +550,50 @@ object RustItemParser {
           k = skipTree(k, limit)
         }
       } else {
-        var entries = ISZ[ClauseEntry]()
+        val entries = Buffer.create[ClauseEntry]()
         var active: Option[GumboId] = None()
         var moreEntries = T
         while (moreEntries && !stop && k < limit) {
           val entryStart = k
-          var pendingCtl: Z = 0
-          var entryDone = F
-          while (!entryDone && k < limit) {
-            val t = tok(k)
-            if (t.isPunct(",") || t.isPunct(";")) {
-              entryDone = T
-            } else if (t.kind == RustTokenKind.Ident && k > entryStart &&
-              ops.ISZOps(RustItemParser.specKeywords).contains(t.text) && t.text != "by" && t.text != "with") {
-              entryDone = T
-            } else if (k == entryStart && t.kind == RustTokenKind.Ident &&
-              ops.ISZOps(RustItemParser.specKeywords).contains(t.text)) {
-              entryDone = T
-            } else if (form == SpecForm.Macro && t.isPunct("{")) {
-              val prev = tok(k - 1)
-              // a `{` after an expression-ending token (`)`, `]`, `}`, `?`, the Verus view `@`, an
-              // identifier, or a literal) is the body; after an operator it continues the expression.
-              // A block at the start of an entry is an expression only when a `,` follows it
-              // (a bare `{…},` entry); otherwise it is the function body after an empty clause
-              val continues = (k == entryStart && isP(skipTree(k, limit), ",")) ||
-                (k > entryStart && pendingCtl > 0) ||
-                (k > entryStart && prev.kind == RustTokenKind.Punct && !(prev.text == ")" || prev.text == "]" || prev.text == "}" || prev.text == "?" || prev.text == "@")) ||
-                (k > entryStart && prev.kind == RustTokenKind.Ident && (prev.text == "else" || prev.text == "unsafe" || prev.text == "loop" || prev.text == "proof"))
-              if (continues) {
-                if (pendingCtl > 0) {
-                  pendingCtl = pendingCtl - 1
-                }
-                k = skipTree(k, limit)
-              } else {
-                entryDone = T
-                stop = T
-              }
+          if (isSpecKeyword(k) || isP(k, ";")) {
+            // an empty clause before the next one, or a trailing comma before a bodyless `;`
+          } else if (form == SpecForm.Macro && isP(k, "{") && !isP(skipTree(k, limit), ",")) {
+            // an empty clause before the body (a bare `{…},` entry is an expression)
+            stop = T
+          } else if (!ops.ISZOps(RustItemParser.listClauses).contains(kw)) {
+            // a clause with its own grammar (`with`, `recommends … via`, `decreases … when … via`,
+            // `opens_invariants`, `no_unwind when`): Phase 2 parses it; its extent is scanned
+            k = scanEntryEnd(entryStart, limit, form)
+            if (form == SpecForm.Macro && isP(k, "{")) {
+              stop = T
+            }
+          } else {
+            // §5.4: an entry of a list-shaped clause is one expression (struct literals excluded,
+            // as in Verus); its end is where expression parsing stops, so commas inside generic
+            // arguments or groups never split it
+            val (e, diags, regs) = RustBodyParser.exprEndAt(toks = toks, matchIdx = matchIdx, i = k, end = limit,
+              verus = T, depth0 = depth, limits = limits)
+            val boundary = e >= limit || isP(e, ",") || isP(e, ";") || isSpecKeyword(e) ||
+              (form == SpecForm.Macro && isP(e, "{"))
+            if (diags.isEmpty && boundary) {
+              k = e
             } else {
-              if (t.kind == RustTokenKind.Ident && (t.text == "if" || t.text == "match" || t.text == "while" || t.text == "for")) {
-                pendingCtl = pendingCtl + 1
+              // recovery: report, then resynchronize at the next `,`, `;`, clause keyword, or body
+              reportAll(diags)
+              for (r <- regs) {
+                regions.append(r)
               }
-              k = skipTree(k, limit)
+              if (diags.isEmpty) {
+                error(e, s"Unexpected '${textOf(e, e + 1)}' in a clause entry")
+              }
+              val r0: Z = if (diags.isEmpty) e else k
+              k = scanEntryEnd(entryStart, limit, form)
+              if (k > r0) {
+                regions.append(Region(RegionKind.Recovered, spanOf(r0, k), "clause entry"))
+              }
+            }
+            if (form == SpecForm.Macro && isP(k, "{")) {
+              stop = T
             }
           }
           if (k > entryStart) {
@@ -436,7 +608,7 @@ object RustItemParser {
               case _ => active
             }
             val sp = spanOf(entryStart, k)
-            entries = entries :+ ClauseEntry(span = sp, gumboOpt = g, markerOpt = markerAt(sp.offset))
+            entries.append(ClauseEntry(span = sp, gumboOpt = g, markerOpt = markerAt(sp.offset)))
           }
           if (!stop && k < limit && tok(k).isPunct(",")) {
             k = k + 1
@@ -453,17 +625,58 @@ object RustItemParser {
             moreEntries = F
           }
         }
-        clauses = clauses :+ Clause(keyword = kw, form = form, keywordSpan = kwSpan, entries = entries)
+        clauses.append(Clause(keyword = kw, form = form, keywordSpan = kwSpan, entries = entries.toIS))
       }
       if (k < limit && tok(k).isPunct(";")) {
         stop = T
       }
     }
-    return (clauses, k)
+    return (clauses.toIS, k)
+  }
+
+  @pure def isSpecKeyword(k: Z): B = {
+    val t = tok(k)
+    return t.kind == RustTokenKind.Ident && ops.ISZOps(RustItemParser.specKeywords).contains(t.text)
+  }
+
+  /** Recovery for a clause entry that does not parse as an expression: the token scan of the
+    * Phase 0 spike, to the next top-level `,`, `;`, clause keyword, or (macro form) the body's `{`
+    * (a `{` after an operator or control keyword continues the entry). */
+  @pure def scanEntryEnd(entryStart: Z, limit: Z, form: SpecForm.Type): Z = {
+    var k = entryStart
+    var pendingCtl: Z = 0
+    while (k < limit) {
+      val t = tok(k)
+      if (t.isPunct(",") || t.isPunct(";")) {
+        return k
+      } else if (t.kind == RustTokenKind.Ident && k > entryStart &&
+        ops.ISZOps(RustItemParser.specKeywords).contains(t.text) && t.text != "by" && t.text != "with") {
+        return k
+      } else if (form == SpecForm.Macro && t.isPunct("{")) {
+        val prev = tok(k - 1)
+        val continues = (k == entryStart && isP(skipTree(k, limit), ",")) ||
+          (k > entryStart && pendingCtl > 0) ||
+          (k > entryStart && prev.kind == RustTokenKind.Punct && !(prev.text == ")" || prev.text == "]" || prev.text == "}" || prev.text == "?" || prev.text == "@")) ||
+          (k > entryStart && prev.kind == RustTokenKind.Ident && (prev.text == "else" || prev.text == "unsafe" || prev.text == "loop" || prev.text == "proof"))
+        if (!continues) {
+          return k
+        }
+        if (pendingCtl > 0) {
+          pendingCtl = pendingCtl - 1
+        }
+        k = skipTree(k, limit)
+      } else {
+        if (t.kind == RustTokenKind.Ident && (t.text == "if" || t.text == "match" || t.text == "while" || t.text == "for")) {
+          pendingCtl = pendingCtl + 1
+        }
+        k = skipTree(k, limit)
+      }
+    }
+    return k
   }
 
   /** the clauses inside `#[verus_spec(…)]` whose `(` is at index `open` */
-  def attrSpecs(open: Z, attrClose: Z): ISZ[Clause] = {
+  def attrSpecs(open: Z, attrClose: Z, depth: Z): ISZ[Clause] = {
     // bounded by the attribute's own `]`, so an unbalanced `(` cannot run past the attribute
     val close = closeOf(open, attrClose)
     var k = open + 1
@@ -477,7 +690,7 @@ object RustItemParser {
       }
     }
     if (k < close && tok(k).kind == RustTokenKind.Ident && ops.ISZOps(RustItemParser.specKeywords).contains(tok(k).text)) {
-      return parseSpecs(k, close, SpecForm.Attribute)._1
+      return parseSpecs(k, close, SpecForm.Attribute, depth)._1
     }
     return ISZ()
   }
@@ -510,11 +723,11 @@ object RustItemParser {
               section = "Compute"
             } else if (w == "guarantee" && rest != "") {
               section = "Case"
-              docIds = docIds :+ GumboDocId(kind = "guarantee", id = RustItemParser.firstWordAndRest(rest)._1, idSpan = tr.span, section = section, ownerPath = owner)
+              docIds.append(GumboDocId(kind = "guarantee", id = RustItemParser.firstWordAndRest(rest)._1, idSpan = tr.span, section = section, ownerPath = owner))
             } else if ((w == "initialize" || w == "compute" || w == "integration") && rest != "") {
               val (k2, rest2) = RustItemParser.firstWordAndRest(rest)
               section = st"$w $k2".render
-              docIds = docIds :+ GumboDocId(kind = k2, id = RustItemParser.firstWordAndRest(rest2)._1, idSpan = tr.span, section = section, ownerPath = owner)
+              docIds.append(GumboDocId(kind = k2, id = RustItemParser.firstWordAndRest(rest2)._1, idSpan = tr.span, section = section, ownerPath = owner))
             } else {
               section = l
             }
@@ -525,7 +738,7 @@ object RustItemParser {
             if (ops.StringOps(after).startsWith(" ") && !ops.StringOps(after).startsWith("  ")) {
               val (w, rest) = RustItemParser.firstWordAndRest(RustItemParser.trimmed(after))
               if ((w == "assume" || w == "assumes" || w == "guarantee") && rest != "" && !ops.StringOps(rest).contains(" ")) {
-                docIds = docIds :+ GumboDocId(kind = w, id = rest, idSpan = tr.span, section = section, ownerPath = owner)
+                docIds.append(GumboDocId(kind = w, id = rest, idSpan = tr.span, section = section, ownerPath = owner))
               }
             }
           }
@@ -538,18 +751,20 @@ object RustItemParser {
 
   /** Parse the items in `[start, end)`. */
   def parseItems(start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, depth: Z): ISZ[RustItem] = {
-    if (depth > ParserLimits.maxNesting) {
+    if (depth > limits.maxNesting) {
       // §4: a documented nesting limit; deeper input is one opaque region, never a stack overflow
-      error(start, s"Item nesting deeper than ${ParserLimits.maxNesting}")
-      regions = regions :+ Region(RegionKind.Opaque, spanOf(start, end), "nesting limit")
+      error(start, s"Item nesting deeper than ${limits.maxNesting}")
+      regions.append(Region(RegionKind.Opaque, spanOf(start, end), "nesting limit"))
       return ISZ()
     }
-    var items = ISZ[RustItem]()
+    val items = Buffer.create[RustItem]()
     var i = start
     while (i < end && tok(i).kind != RustTokenKind.Eof) {
       val itemStart = i
-      var attrs = ISZ[RustAttr]()
-      var attrSpecClauses = ISZ[Clause]()
+      val itemsBefore = items.size
+      var transparent = F
+      val attrsB = Buffer.create[RustAttr]()
+      val attrClausesB = Buffer.create[Clause]()
       // attributes
       var moreAttrs = T
       while (moreAttrs && i < end && isP(i, "#")) {
@@ -559,15 +774,19 @@ object RustItemParser {
           val cl = closeOf(br, end)
           val pathEnd = findTop(a = br + 1, b = cl, words = ISZ(), puncts = ISZ("(", "[", "=", "{"))
           val path = textOf(br + 1, pathEnd)
-          attrs = attrs :+ RustAttr(path = path, span = spanOf(i, cl + 1), isInner = inner)
+          attrsB.append(RustAttr(path = path, span = spanOf(i, cl + 1), isInner = inner))
           if (path == "verus_spec" && pathEnd < cl && isP(pathEnd, "(")) {
-            attrSpecClauses = attrSpecClauses ++ attrSpecs(pathEnd, cl)
+            for (c <- attrSpecs(pathEnd, cl, depth)) {
+              attrClausesB.append(c)
+            }
           }
           i = if (cl < end) cl + 1 else end
         } else {
           moreAttrs = F
         }
       }
+      val attrs = attrsB.toIS
+      val attrSpecClauses = attrClausesB.toIS
       if (i < end && attrs.nonEmpty && ops.ISZOps(attrs).forall((a: RustAttr) => a.isInner) && !isItemBoundary(i) && tok(i).kind == RustTokenKind.Eof) {
         // only inner attributes left
         i = end
@@ -640,16 +859,16 @@ object RustItemParser {
           val (item, next) = parseFn(kwIdx = kwIdx, end = end, item0 = mk(proto = proto, itemStart = itemStart, k = RustItemKind.Fn, name = "", nameSpanOpt = None(), endIdx = kwIdx + 1), verus = verus, depth = depth)
           val fn = item(clauses = attrSpecClauses ++ item.clauses)
           collectDocIds(first = docOwnerTok, last = kwIdx, owner = fn.path)
-          items = items :+ fn
+          items.append(fn)
           i = next
         } else if (t.isIdent("struct") || t.isIdent("enum") || (t.isIdent("union") && tok(i + 1).isIdentLike)) {
           val (item, next) = parseAdt(kwIdx, end, mk(proto = proto, itemStart = itemStart, k = RustItemKind.Struct, name = "", nameSpanOpt = None(), endIdx = kwIdx + 1))
-          items = items :+ item
+          items.append(item)
           i = next
         } else if (t.isIdent("impl")) {
           val (item, next) = parseImpl(kwIdx = kwIdx, end = end, item0 = mk(proto = proto, itemStart = itemStart, k = RustItemKind.Impl, name = "", nameSpanOpt = None(), endIdx = kwIdx + 1),
             modPath = modPath, verus = verus, depth = depth)
-          items = items :+ item
+          items.append(item)
           i = next
         } else if (t.isIdent("trait")) {
           val nameIdx = kwIdx + 1
@@ -659,11 +878,11 @@ object RustItemParser {
             val cl = closeOf(br, end)
             val unc = uncertain || matchIdx(br) < 0
             val children = parseItems(start = br + 1, end = cl, modPath = modPath :+ name, verus = verus, uncertain = unc, depth = depth + 1)
-            items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.Trait, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = cl + 1)(children = children, uncertain = unc,
-              bodySpanOpt = Some(spanOf(br, cl + 1)))
+            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Trait, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = cl + 1)(children = children, uncertain = unc,
+              bodySpanOpt = Some(spanOf(br, cl + 1))))
             i = if (cl < end) cl + 1 else end
           } else {
-            items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.Trait, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = br + 1)
+            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Trait, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = br + 1))
             i = if (br < end) br + 1 else end
           }
         } else if (t.isIdent("mod") && tok(i + 1).isIdentLike) {
@@ -672,24 +891,24 @@ object RustItemParser {
             val cl = closeOf(i + 2, end)
             val unc = uncertain || matchIdx(i + 2) < 0
             val children = parseItems(start = i + 3, end = cl, modPath = modPath :+ name, verus = verus, uncertain = unc, depth = depth + 1)
-            items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = cl + 1)(children = children, uncertain = unc)
+            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = cl + 1)(children = children, uncertain = unc))
             i = if (cl < end) cl + 1 else end
           } else {
             val semi = findTop(a = i + 2, b = end, words = ISZ(), puncts = ISZ(";"))
-            items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = semi + 1)
+            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Module, name = name, nameSpanOpt = Some(tok(i + 1).span), endIdx = semi + 1))
             i = if (semi < end) semi + 1 else end
           }
         } else if (t.isIdent("use") || (t.isIdent("extern") && isId(i + 1, "crate")) ||
           (t.isIdent("broadcast") && isId(i + 1, "use"))) {
           val semi = findTop(a = i + 1, b = end, words = ISZ(), puncts = ISZ(";"))
           val k: RustItemKind.Type = if (t.isIdent("use")) RustItemKind.Use else if (t.isIdent("extern")) RustItemKind.ExternCrate else RustItemKind.BroadcastUse
-          items = items :+ mk(proto = proto, itemStart = itemStart, k = k, name = "", nameSpanOpt = None(), endIdx = semi + 1)
+          items.append(mk(proto = proto, itemStart = itemStart, k = k, name = "", nameSpanOpt = None(), endIdx = semi + 1))
           i = if (semi < end) semi + 1 else end
         } else if (isP(i, "{") && ops.ISZOps(quals).exists((q: String) => ops.StringOps(q).startsWith("extern"))) {
           val cl = closeOf(i, end)
           val unc = uncertain || matchIdx(i) < 0
           val children = parseItems(start = i + 1, end = cl, modPath = modPath, verus = verus, uncertain = unc, depth = depth + 1)
-          items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.ExternBlock, name = "", nameSpanOpt = None(), endIdx = cl + 1)(children = children, uncertain = unc)
+          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.ExternBlock, name = "", nameSpanOpt = None(), endIdx = cl + 1)(children = children, uncertain = unc))
           i = if (cl < end) cl + 1 else end
         } else if (t.isIdent("const") || t.isIdent("static")) {
           var nameIdx = i + 1
@@ -698,11 +917,11 @@ object RustItemParser {
           }
           val name = tok(nameIdx).text
           val next = constEnd(nameIdx + 1, end)
-          items = items :+ mk(proto = proto, itemStart = itemStart, k = if (t.isIdent("const")) RustItemKind.Const else RustItemKind.Static, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = next)
+          items.append(mk(proto = proto, itemStart = itemStart, k = if (t.isIdent("const")) RustItemKind.Const else RustItemKind.Static, name = name, nameSpanOpt = Some(tok(nameIdx).span), endIdx = next))
           i = next
         } else if (t.isIdent("type")) {
           val semi = findTop(a = i + 1, b = end, words = ISZ(), puncts = ISZ(";"))
-          items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.TypeAlias, name = tok(i + 1).text, nameSpanOpt = Some(tok(i + 1).span), endIdx = semi + 1)
+          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.TypeAlias, name = tok(i + 1).text, nameSpanOpt = Some(tok(i + 1).span), endIdx = semi + 1))
           i = if (semi < end) semi + 1 else end
         } else if (t.isIdent("macro_rules") && isP(i + 1, "!")) {
           val name = tok(i + 2).text
@@ -710,23 +929,26 @@ object RustItemParser {
           if (isP(next, ";")) {
             next = next + 1
           }
-          items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.MacroRules, name = name, nameSpanOpt = Some(tok(i + 2).span), endIdx = next)
+          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.MacroRules, name = name, nameSpanOpt = Some(tok(i + 2).span), endIdx = next))
           i = next
         } else if (t.isIdent("verus") && isP(i + 1, "!") && isP(i + 2, "{")) {
           // verus! { … } is transparent: its items join this level, in Verus mode
           val cl = closeOf(i + 2, end)
-          items = items ++ parseItems(start = i + 3, end = cl, modPath = modPath, verus = T,
-            uncertain = uncertain || matchIdx(i + 2) < 0, depth = depth + 1)
+          for (vi <- parseItems(start = i + 3, end = cl, modPath = modPath, verus = T,
+            uncertain = uncertain || matchIdx(i + 2) < 0, depth = depth + 1)) {
+            items.append(vi)
+          }
+          transparent = T
           i = if (cl < end) cl + 1 else end
         } else if (t.isIdent("broadcast") && isId(i + 1, "group")) {
           val name = tok(i + 2).text
           val br = findTop(a = i + 3, b = end, words = ISZ(), puncts = ISZ("{", ";"))
           val next = skipTree(br, end)
-          items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.BroadcastGroup, name = name, nameSpanOpt = Some(tok(i + 2).span), endIdx = next)
+          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.BroadcastGroup, name = name, nameSpanOpt = Some(tok(i + 2).span), endIdx = next))
           i = next
         } else if (t.isIdent("assume_specification")) {
           val next = constEnd(i + 1, end)
-          items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.AssumeSpecification, name = "", nameSpanOpt = None(), endIdx = next)
+          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.AssumeSpecification, name = "", nameSpanOpt = None(), endIdx = next))
           i = next
         } else if (t.isIdentLike && (isP(i + 1, "!") || isP(i + 1, "::"))) {
           // macro invocation `path!(…)` / `path! { … }`
@@ -740,26 +962,37 @@ object RustItemParser {
               next = next + 1
             }
             opaque = opaque + 1
-            regions = regions :+ Region(RegionKind.Opaque, spanOf(i, next), "macro invocation")
-            items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.MacroCall, name = textOf(i, k + 1), nameSpanOpt = None(), endIdx = next)
+            regions.append(Region(RegionKind.Opaque, spanOf(i, next), "macro invocation"))
+            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.MacroCall, name = textOf(i, k + 1), nameSpanOpt = None(), endIdx = next))
             i = next
           } else {
             i = recover(itemStart, i, end)
-            items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.Error, name = "", nameSpanOpt = None(), endIdx = i)
+            items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Error, name = "", nameSpanOpt = None(), endIdx = i))
           }
         } else if (isP(i, ";")) {
           i = i + 1
         } else {
           i = recover(itemStart, i, end)
-          items = items :+ mk(proto = proto, itemStart = itemStart, k = RustItemKind.Error, name = "", nameSpanOpt = None(), endIdx = i)
+          items.append(mk(proto = proto, itemStart = itemStart, k = RustItemKind.Error, name = "", nameSpanOpt = None(), endIdx = i))
         }
       }
       if (i <= itemStart) {
         // every iteration must advance (§4)
         i = itemStart + 1
       }
+      // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
+      // never presented as exact
+      // (the items of a transparent `verus!` block were checked individually)
+      var ii = itemsBefore
+      while (!transparent && ii < items.size) {
+        val it = items.data(ii)
+        if (!it.uncertain && itemUncertain(itemStart, i)) {
+          items.data(ii) = it(uncertain = T)
+        }
+        ii = ii + 1
+      }
     }
-    return items
+    return items.toIS
   }
 
   @pure def mk(proto: RustItem, itemStart: Z, k: RustItemKind.Type, name: String, nameSpanOpt: Option[Span], endIdx: Z): RustItem = {
@@ -771,7 +1004,7 @@ object RustItemParser {
   def recover(itemStart: Z, at: Z, end: Z): Z = {
     error(at, s"Expected an item, found '${textOf(at, at + 1)}'")
     val r = recoverEnd(itemStart, at, end)
-    regions = regions :+ Region(RegionKind.Recovered, spanOf(itemStart, r), "item recovery")
+    regions.append(Region(RegionKind.Recovered, spanOf(itemStart, r), "item recovery"))
     return r
   }
 
@@ -823,13 +1056,14 @@ object RustItemParser {
     if (isP(k, "<")) {
       k = skipAngles(k, end)
     }
-    var params = ISZ[RustParam]()
-    var paramPats = ISZ[(Z, Z)]()
+    val params = Buffer.create[RustParam]()
+    val paramRanges = Buffer.create[(Z, Z)]()
+    val sigOpen: Z = if (isP(k, "(")) k else nameIdx
     if (isP(k, "(")) {
       val cl = closeOf(k, end)
       for (r <- splitTop(a = k + 1, b = cl, sep = ",", angles = T) if r._2 > r._1) {
-        params = params :+ param(r._1, r._2)
-        paramPats = paramPats :+ ((r._1, findTop(a = r._1, b = r._2, words = ISZ(), puncts = ISZ(":"))))
+        params.append(param(r._1, r._2))
+        paramRanges.append(r)
       }
       k = if (cl < end) cl + 1 else end
     } else {
@@ -837,7 +1071,14 @@ object RustItemParser {
     }
     var retText: String = ""
     if (isP(k, "->")) {
-      val re = findTop(a = k + 1, b = end, words = ops.ISZOps(RustItemParser.specKeywords) :+ "where", puncts = ISZ("{", ";"))
+      // Verus return mode `-> tracked T` / `-> ghost T`
+      val tyStart: Z = if (verus && (isId(k + 1, "tracked") || isId(k + 1, "ghost")) && !isP(k + 2, "::")) k + 2 else k + 1
+      val (re, diags) = RustBodyParser.typeEndAt(toks = toks, matchIdx = matchIdx, i = tyStart, end = end, verus = verus,
+        depth0 = depth, limits = limits)
+      reportAll(diags)
+      if (re <= tyStart) {
+        error(tyStart, s"Expected a return type for function '$name'")
+      }
       retText = textOf(k + 1, re)
       k = re
     }
@@ -845,46 +1086,73 @@ object RustItemParser {
       k = findTop(a = k + 1, b = end, words = RustItemParser.specKeywords, puncts = ISZ("{", ";"))
     }
     var clauses = ISZ[Clause]()
-    if (verus && tok(k).kind == RustTokenKind.Ident && ops.ISZOps(RustItemParser.specKeywords).contains(tok(k).text)) {
-      val (cs, next) = parseSpecs(k, end, SpecForm.Macro)
+    if (verus && isSpecKeyword(k)) {
+      val (cs, next) = parseSpecs(k, end, SpecForm.Macro, depth)
       clauses = cs
       k = next
     }
-    var bodyOpt: Option[Span] = None()
+    var bodyOpen: Z = -1
     var next: Z = k
-    var unc: B = item0.uncertain
-    var bodyResult: Option[BodyResult] = None()
-    var nested = ISZ[RustItem]()
     if (isP(k, "{")) {
-      val cl = closeOf(k, end)
-      bodyOpt = Some(spanOf(k, cl + 1))
-      next = if (cl < end) cl + 1 else end
-      unc = unc || matchIdx(k) < 0
-      // Phase 1: the body is fully parsed (§5.2); items inside it are parsed here as nested items
-      val br = RustBodyParser.parseFnBody(toks = toks, matchIdx = matchIdx, open = k, close = cl,
-        params = paramPats, verus = verus, scopeBase = scopeCount)
-      scopeCount = scopeCount + br.scopes.size
-      for (d <- br.diagnostics) {
-        errors = errors + 1
-        reporter.error(Some(toks.source.pos(d._1)), RustBodyParser.kind, d._2)
-      }
-      regions = regions ++ br.regions
-      for (r <- br.itemRanges) {
-        nested = nested ++ parseItems(start = r._1, end = r._2, modPath = item0.path :+ name, verus = verus,
-          uncertain = unc, depth = depth + 1)
-      }
-      bodyResult = Some(br)
+      bodyOpen = k
     } else if (isP(k, ";")) {
       next = k + 1
     } else {
-      error(k, s"Expected a body or ';' for function '$name'")
-      next = findTop(a = k, b = end, words = ISZ(), puncts = ISZ(";", "{"))
-      next = skipTree(next, end)
+      // §4 recovery: resynchronize at this item's `;` or body `{`, but never past the next item
+      // boundary (`fn a() junk fn b() {}` keeps `b`)
+      error(k, s"Expected a body or ';' for function '$name', found '${textOf(k, k + 1)}'")
+      var r = k
+      while (r < end && !isP(r, ";") && !isP(r, "{") && !(r > k && isItemBoundary(r))) {
+        r = skipTree(r, end)
+      }
+      if (r > k) {
+        regions.append(Region(RegionKind.Recovered, spanOf(k, r), "function signature"))
+      }
+      if (isP(r, "{")) {
+        bodyOpen = r
+      } else if (isP(r, ";")) {
+        next = r + 1
+      } else {
+        next = if (r > k) r else k + 1
+      }
+    }
+    var bodyOpt: Option[Span] = None()
+    var unc: B = item0.uncertain
+    val nested = Buffer.create[RustItem]()
+    val bodyClose: Z = if (bodyOpen >= 0) closeOf(bodyOpen, end) else -1
+    if (bodyOpen >= 0) {
+      bodyOpt = Some(spanOf(bodyOpen, bodyClose + 1))
+      next = if (bodyClose < end) bodyClose + 1 else end
+      unc = unc || matchIdx(bodyOpen) < 0
+    }
+    // Phase 1: parameters (also of bodyless functions) and the body are parsed (§5.2, §5.5); items
+    // inside the body are parsed here as nested items
+    val br = RustBodyParser.parseFn(toks = toks, matchIdx = matchIdx, sigOpen = sigOpen, params = paramRanges.toIS,
+      bodyOpen = bodyOpen, bodyClose = bodyClose, sigEnd = next, verus = verus, scopeBase = scopeCount,
+      depth0 = depth, limits = limits)
+    scopeCount = scopeCount + br.scopes.size
+    reportAll(br.diagnostics)
+    for (r <- br.regions) {
+      regions.append(r)
+    }
+    for (r <- br.itemRanges) {
+      for (ni <- parseItems(start = r._1, end = r._2, modPath = item0.path :+ name, verus = verus,
+        uncertain = unc, depth = depth + 1)) {
+        nested.append(ni)
+      }
     }
     val item = item0(kind = RustItemKind.Fn, name = name, path = item0.path :+ name,
-      nameSpanOpt = Some(tok(nameIdx).span), params = params, retText = retText, bodySpanOpt = bodyOpt,
-      clauses = clauses, uncertain = unc, body = bodyResult, children = nested)
+      nameSpanOpt = Some(tok(nameIdx).span), params = params.toIS, retText = retText, bodySpanOpt = bodyOpt,
+      clauses = clauses, uncertain = unc, body = Some(br), children = nested.toIS)
     return (item(span = Span(item0.span.offset, spanOf(kwIdx, next).end - item0.span.offset)), next)
+  }
+
+  /** report diagnostics returned by a body parser */
+  def reportAll(diags: ISZ[(Span, String)]): Unit = {
+    for (d <- diags) {
+      errors = errors + 1
+      reporter.error(Some(toks.source.pos(d._1)), RustBodyParser.kind, d._2)
+    }
   }
 
   def param(a: Z, b: Z): RustParam = {
@@ -927,14 +1195,14 @@ object RustItemParser {
     // a tuple struct's `(` follows the name/generics directly; otherwise skip a where clause
     // (whose bounds may contain `Fn(u8)`) to the `{` or `;`
     k = if (isP(k, "(")) k else findTop(a = k, b = end, words = ISZ(), puncts = ISZ("{", ";"))
-    var fields = ISZ[RustField]()
+    val fields = Buffer.create[RustField]()
     var next: Z = k
     if (isP(k, "{")) {
       val cl = closeOf(k, end)
       if (k0 != RustItemKind.Enum) {
         for (r <- splitTop(a = k + 1, b = cl, sep = ",", angles = T) if r._2 > r._1) {
           field(r._1, r._2) match {
-            case Some(f) => fields = fields :+ f
+            case Some(f) => fields.append(f)
             case _ =>
           }
         }
@@ -947,7 +1215,7 @@ object RustItemParser {
       next = k + 1
     }
     val item = item0(kind = k0, name = name, path = item0.path :+ name, nameSpanOpt = Some(tok(nameIdx).span),
-      fields = fields)
+      fields = fields.toIS)
     return (item(span = Span(item0.span.offset, spanOf(kwIdx, next).end - item0.span.offset)), next)
   }
 

@@ -17,7 +17,7 @@ Slang (`// #Sireum`), module `hamr-codegen-shared`, package `org.sireum.hamr.cod
 
 Tests (plain Scala, `hamr-codegen` module, `org.sireum.hamr.codegen.test.parsers`):
 `RustParserSpikeTest` (whole corpus), `RustParserUnitTest` (8 inline-source cases), and
-`CParserSpikeTest` (C corpus), with `ParserCorpus` extracting the expected-result bundles. All 24 tests pass (run with `--out out-parsers`, since other
+`CParserSpikeTest` (C corpus), with `ParserCorpus` extracting the expected-result bundles. All 25 tests pass (run with `--out out-parsers`, since other
 sessions compile into the shared `out`).
 
 ## Results (Rust/Verus)

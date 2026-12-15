@@ -41,6 +41,23 @@ import org.sireum.message.{FlatPos, Position}
     return lo + 1
   }
 
+  /** offset of the first character of the line containing `offset` */
+  @pure def lineStartOf(offset: Z): Z = {
+    return lineStarts(lineOf(offset) - 1)
+  }
+
+  /** whether only spaces and tabs precede `offset` on its line */
+  @pure def onlyIndentBefore(offset: Z): B = {
+    var k = lineStartOf(offset)
+    while (k < offset) {
+      if (!(cis(k) == ' ' || cis(k) == '\t')) {
+        return F
+      }
+      k = k + 1
+    }
+    return T
+  }
+
   /** 1-based column of `offset` on its line. */
   @pure def columnOf(offset: Z): Z = {
     return offset - lineStarts(lineOf(offset) - 1) + 1
@@ -137,11 +154,12 @@ object SourceText {
 
 @datatype class Region(val kind: RegionKind.Type, val span: Span, val reason: String)
 
-object ParserLimits {
-  /** maximum item nesting depth (§4); deeper input is reported and kept as one opaque region */
-  val maxNesting: Z = 128
+/** Per-parse limits (§4: documented and configurable). `maxNesting` bounds item, statement,
+  * expression, pattern, and type nesting together; deeper input is reported and kept as one opaque
+  * region, never a stack overflow. `maxSearch` is how far down the delimiter or marker stack a
+  * mismatched closer is matched, bounding those passes to O(n · maxSearch). */
+@datatype class ParserLimits(val maxNesting: Z, val maxSearch: Z)
 
-  /** how far down the delimiter or marker stack a mismatched closer is matched; bounds the
-    * delimiter and marker passes to O(n · maxSearch) (§4, linear time) */
-  val maxSearch: Z = 256
+object ParserLimits {
+  val default: ParserLimits = ParserLimits(maxNesting = 128, maxSearch = 256)
 }

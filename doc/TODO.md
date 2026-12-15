@@ -28,6 +28,7 @@ once it is done; the changelog records it. Add each new entry to the contents be
   - [hamr/sysml: lost lexer errors, an empty-annex crash, and a tree despite errors](#hamrsysml-lost-lexer-errors-an-empty-annex-crash-and-a-tree-despite-errors)
   - [Unescaped text in generated doc comments and JSON](#unescaped-text-in-generated-doc-comments-and-json)
   - [`ReportUtil.parseAadl` misses components and mixes up library annexes](#reportutilparseaadl-misses-components-and-mixes-up-library-annexes)
+  - [Rust reporting parser: positions drift after skipped constructs](#rust-reporting-parser-positions-drift-after-skipped-constructs) (found 2026-12-15 by the Phase 1 parity test)
 
 ## Should `--system-testing` gate the JVM/Slang system tests too?
 
@@ -575,4 +576,15 @@ annex's end line from a following non-GUMBO annex; keeps `libraryAnnexes` in one
 *so far* in an unsorted walk, so earlier packages miss later libraries; and halts on two assertions (`package ` substring, more than one GUMBO subclause).
 The robust AADL parser (`RobustParsers-requirements.md` §7.1, §8 step 6) replaces it; fix it
 here only if the reports need to be right sooner.
+
+### Rust reporting parser: positions drift after skipped constructs
+
+The legacy Rust scanner (`microkit/plugins/reporting/RustParser.scala`) loses line and offset
+count over some constructs it skips, so later function positions point too early: in the Isolette
+Microkit `domain_monitor/src/lib.rs` it puts `panic` at line 44 (offset 1748) where it is at
+line 83 (offset 2962), and `logging.rs`'s `init_logging` at line 24 instead of 32 (attributes and
+`use`/`static` items precede it). The Phase 1 GUMBO parity test (`RustParserSpikeTest`) finds 828
+of 51,105 matched functions skewed this way. Not investigated further: the report's source links
+for those functions are wrong today, and the robust parser replaces the scanner (§8); the
+compatibility matrix (§8) must not reproduce this.
 

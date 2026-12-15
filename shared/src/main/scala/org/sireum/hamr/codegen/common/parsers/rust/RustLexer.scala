@@ -54,10 +54,17 @@ import org.sireum.ops.COps
   * ordinary literal suffixes). It never halts: an unterminated literal or comment runs to the end
   * of the input with a diagnostic, and a character no token can start with becomes `Unknown`
   * trivia with a diagnostic. Verus operators (`==>`, `&&&`, …) are not lexed as single tokens;
-  * the Verus expression parser recombines adjacent punctuation (§5.1). Linear in the input. */
+  * the Verus expression parser recombines adjacent punctuation (§5.1). `>` is always its own
+  * token (`>>`, `>=`, `>>=` are recombined the same way), so generic closers split without
+  * duplicating source. Linear in the input. */
 object RustLexer {
 
   val kind: String = "RustLexer"
+
+  /** Rust whitespace: Unicode `Pattern_White_Space` (Rust Reference, *Whitespace*) */
+  @strictpure def isRustWhitespace(c: C): B =
+    ('\u0009' <= c && c <= '\u000D') || c == ' ' || c == '\u0085' || c == '\u200E' || c == '\u200F' ||
+      c == '\u2028' || c == '\u2029'
 
   @pure def isIdentStart(c: C): B = {
     if (('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_') {
@@ -223,8 +230,8 @@ object RustLexer {
           if (c1 == '<' || c1 == '=') { return 2 }
           return 1
         case '>' =>
-          if (c1 == '>' && c2 == '=') { return 3 }
-          if (c1 == '>' || c1 == '=') { return 2 }
+          // always one character: `>>`, `>=`, and `>>=` are recombined by the expression parser
+          // from adjacent `>` and `=` tokens, so a generic closer never swallows an operator (§4)
           return 1
         case '.' =>
           if (c1 == '.' && (c2 == '.' || c2 == '=')) { return 3 }
@@ -281,8 +288,8 @@ object RustLexer {
     while (i < n) {
       val start = i
       val c = cis(i)
-      if (c.isWhitespace) {
-        while (i < n && cis(i).isWhitespace) {
+      if (RustLexer.isRustWhitespace(c)) {
+        while (i < n && RustLexer.isRustWhitespace(cis(i))) {
           i = i + 1
         }
         addTrivia(TriviaKind.Whitespace, start)
