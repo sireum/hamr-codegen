@@ -189,23 +189,7 @@ object GumboCNorm {
       case e: EnumType => return CTy.EnumT(e.classifier, e.values)
       case r: RecordType => return CTy.Aggregate(r)
       case a: ArrayType => return CTy.Aggregate(a)
-      case b: BaseType =>
-        b.name match {
-          case "Base_Types::Boolean" => return CTy.Bool()
-          case "Base_Types::Integer_8" => return CTy.Wrapped(8, T)
-          case "Base_Types::Integer_16" => return CTy.Wrapped(16, T)
-          case "Base_Types::Integer_32" => return CTy.Wrapped(32, T)
-          case "Base_Types::Integer_64" => return CTy.Wrapped(64, T)
-          case "Base_Types::Unsigned_8" => return CTy.Wrapped(8, F)
-          case "Base_Types::Unsigned_16" => return CTy.Wrapped(16, F)
-          case "Base_Types::Unsigned_32" => return CTy.Wrapped(32, F)
-          case "Base_Types::Unsigned_64" => return CTy.Wrapped(64, F)
-          case "Base_Types::Float_32" => return CTy.Float(32)
-          case "Base_Types::Float_64" => return CTy.Float(64)
-          case "Base_Types::Character" => return CTy.Char()
-          case "Base_Types::String" => return CTy.Str()
-          case x => return CTy.Unsupported(s"the base type $x is outside the profile")
-        }
+      case b: BaseType => return GumboCTyping.baseCTy(b.name)
       case x => return CTy.Unsupported(s"the type ${x.name} is outside the profile")
     }
   }
@@ -249,6 +233,20 @@ object GumboCNorm {
       invariantOwner = Some(datatype),
       clause = Clause.Invariant,
       th = g.gclSymbolTable.slangTypeHierarchy,
+      aadlTypes = aadlTypes,
+      indexHelpers = GclResolver.getIndexingTypeFingerprints(store))
+  }
+
+  /** The context of a GUMBO library function's body: its parameters only. */
+  @pure def functionCtx(th: TypeHierarchy, aadlTypes: AadlTypes, store: Store): Ctx = {
+    return Ctx(
+      valueTy = CTy.Unsupported("a function has no datatype value"),
+      ports = Map.empty,
+      stateVars = Set.empty,
+      threadOwner = ISZ(),
+      invariantOwner = None(),
+      clause = Clause.Function,
+      th = th,
       aadlTypes = aadlTypes,
       indexHelpers = GclResolver.getIndexingTypeFingerprints(store))
   }
@@ -610,7 +608,7 @@ import GumboCNorm._
           case Some(_) => return err(i.posOpt, s"the index of ${i.prettyST.render} does not go through the resolver's index helper")
           case _ => return None()
         }
-      // a GUMBO function (the thread's, a library's, or a datatype's)
+      // a GUMBO function (the thread's or a library's; the resolver rejects functions in datatype annexes)
       case Some(m: AST.ResolvedInfo.Method) if m.mode == AST.MethodMode.Method && (i.receiverOpt.isEmpty || m.isInObject) =>
         normalizeArgs(i.args, ctx) match {
           case Some(args) => return Some(NCall(m.owner :+ m.id, args, cty(i, ctx), i.posOpt))

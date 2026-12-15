@@ -87,7 +87,7 @@ object GumboCTypes {
   /** Families of the runtime's `hamr_<family>_...` helpers (hamr_gumbox_rt.h): a generated type
     * name `hamr_<family>_...` could collide with one of them. */
   val runtimeFamilies: ISZ[String] = ISZ("s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "c", "z",
-    "nw", "f32", "f64", "to", "in", "asr32", "asr64", "utf8", "String")
+    "nw", "f32", "f64", "to", "in", "asr32", "asr64", "utf8", "String", "gx")
 
   /** The portable C name of a model type (in the profile). */
   @pure def cName(t: AadlType): String = {

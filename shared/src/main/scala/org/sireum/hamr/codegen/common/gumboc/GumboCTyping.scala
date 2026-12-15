@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.gumboc
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArrayType, RecordType, TypeUtil}
+import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArrayType, BaseType, EnumType, RecordType, TypeUtil}
 import org.sireum.lang.{ast => AST}
 import org.sireum.lang.symbol.TypeInfo
 import org.sireum.lang.tipe.TypeHierarchy
@@ -63,6 +63,26 @@ object GumboCTyping {
 
   val int64Min: Z = z"-9223372036854775808"
   val int64Max: Z = z"9223372036854775807"
+
+  /** The C representation of a Base_Types type, by its AADL name. */
+  @pure def baseCTy(name: String): CTy = {
+    name match {
+      case "Base_Types::Boolean" => return CTy.Bool()
+      case "Base_Types::Integer_8" => return CTy.Wrapped(8, T)
+      case "Base_Types::Integer_16" => return CTy.Wrapped(16, T)
+      case "Base_Types::Integer_32" => return CTy.Wrapped(32, T)
+      case "Base_Types::Integer_64" => return CTy.Wrapped(64, T)
+      case "Base_Types::Unsigned_8" => return CTy.Wrapped(8, F)
+      case "Base_Types::Unsigned_16" => return CTy.Wrapped(16, F)
+      case "Base_Types::Unsigned_32" => return CTy.Wrapped(32, F)
+      case "Base_Types::Unsigned_64" => return CTy.Wrapped(64, F)
+      case "Base_Types::Float_32" => return CTy.Float(32)
+      case "Base_Types::Float_64" => return CTy.Float(64)
+      case "Base_Types::Character" => return CTy.Char()
+      case "Base_Types::String" => return CTy.Str()
+      case x => return CTy.Unsupported(s"the base type $x is outside the profile")
+    }
+  }
 
   @strictpure def isBuiltin(ids: ISZ[String], simple: String): B = ids == ISZ[String]("org", "sireum", simple)
 
@@ -144,6 +164,9 @@ object GumboCTyping {
           aadlTypes.typeMap.get(st"${(n.ids, "::")}".render) match {
             case Some(r: RecordType) => return CTy.Aggregate(r)
             case Some(a: ArrayType) => return CTy.Aggregate(a)
+            case Some(e: EnumType) => return CTy.EnumT(e.classifier, e.values)
+            // a declared Base_Types type (a GUMBO function's parameter or result)
+            case Some(b: BaseType) => return baseCTy(b.name)
             case _ =>
           }
         }

@@ -437,4 +437,59 @@ static inline bool hamr_utf8_valid(const uint8_t *s, uint32_t len) {
   return true;
 }
 
+/* ---------------------------------------------------------------------------------------------
+ * Evaluation status of generated GUMBOX functions.  Every generated function returns true with its
+ * value, or false having recorded why in `error` (one of HAMR_GX_ERR_*) and where in `site` (a
+ * generated site number, listed in the generated code's comments).  `nan_site` is the first NaN
+ * observation site that saw a NaN (-1 if none): its verdict may differ from the JVM's, where the
+ * NaN's bits are unspecified (a computed NaN) or may be quieted (a signalling one).
+ *   DIV_BY_ZERO       an integer / or % by zero
+ *   Z_LIMIT           a value Slang has but the C core cannot hold (a Z or non-wrapped value
+ *                     outside int64_t)
+ *   TYPE_RANGE        a non-wrapped result outside its type
+ *   CONVERSION_RANGE  a checked conversion's argument outside the target type
+ *   INDEX_RANGE       an array index outside the array
+ *   ABSENT_EVENT      an event-data port's payload read when no event arrived
+ * ------------------------------------------------------------------------------------------- */
+
+enum {
+  HAMR_GX_OK = 0,
+  HAMR_GX_ERR_DIV_BY_ZERO = 1,
+  HAMR_GX_ERR_Z_LIMIT = 2,
+  HAMR_GX_ERR_TYPE_RANGE = 3,
+  HAMR_GX_ERR_CONVERSION_RANGE = 4,
+  HAMR_GX_ERR_INDEX_RANGE = 5,
+  HAMR_GX_ERR_ABSENT_EVENT = 6
+};
+
+typedef struct hamr_gx_ctx {
+  uint32_t error;
+  uint32_t site;
+  int32_t nan_site;
+} hamr_gx_ctx;
+
+static inline void hamr_gx_init(hamr_gx_ctx *cx) {
+  cx->error = HAMR_GX_OK;
+  cx->site = 0;
+  cx->nan_site = -1;
+}
+
+static inline bool hamr_gx_fail(hamr_gx_ctx *cx, uint32_t error, uint32_t site) {
+  cx->error = error;
+  cx->site = site;
+  return false;
+}
+
+static inline void hamr_gx_nan(hamr_gx_ctx *cx, int32_t site, bool saw) {
+  if (saw && cx->nan_site < 0) cx->nan_site = site;
+}
+
+/* a signalling NaN: a NaN whose quiet bit (the significand's top bit) is clear */
+static inline bool hamr_f32_is_snan(float x) {
+  return hamr_f32_is_nan(x) && (hamr_f32_bits(x) & UINT32_C(0x00400000)) == 0;
+}
+static inline bool hamr_f64_is_snan(double x) {
+  return hamr_f64_is_nan(x) && (hamr_f64_bits(x) & UINT64_C(0x0008000000000000)) == 0;
+}
+
 #endif /* HAMR_GUMBOX_RT_H */
