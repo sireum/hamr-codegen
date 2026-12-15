@@ -160,7 +160,9 @@ object GclResolverUtil {
   val emptyAttr: AST.Attr = AST.Attr(None())
   val emptyRAttr: AST.ResolvedAttr = AST.ResolvedAttr(None(), None(), None())
 
+  // the quantifier binders in scope (innermost last), each with its type
   var quantifierParams: ISZ[Exp.Fun.Param] = ISZ()
+  var quantifierTypes: ISZ[AadlType] = ISZ()
 
   val reporter: Reporter = Reporter.create
 
@@ -221,7 +223,9 @@ object GclResolverUtil {
                 case Some(a: ArrayType) =>
                   arrayType = Some(a)
                   isFunctionCall = T
-                case x => halt(s"Unexpected: ${x}")
+                case _ =>
+                  GclResolver.reportError(o.posOpt, s"'$identv' does not return an array, so its result cannot be indexed", reporter)
+                  return irMTransformer.PreResult(F, MNone())
               }
               // the call's own arguments are ordinary expressions (e.g. getRow(g(1))(2))
               currType = None()
@@ -248,13 +252,17 @@ object GclResolverUtil {
               aadlTypes.typeMap.get(sv.classifier) match {
                 case Some(a: ArrayType) =>
                   arrayType = Some(a)
-                case x =>
-                  halt(x.string)
+                case _ =>
+                  GclResolver.reportError(o.posOpt, s"'${id.value}' is not an array, so In(${id.value}) cannot be indexed", reporter)
+                  return irMTransformer.PreResult(F, MNone())
               }
-            case x =>
-              halt(x.string)
+            case _ =>
+              GclResolver.reportError(o.posOpt, s"In(${id.value}) can only be indexed when ${id.value} is a state variable of this component", reporter)
+              return irMTransformer.PreResult(F, MNone())
           }
-        case x => halt(s"Unexpected: $x")
+        case _ =>
+          GclResolver.reportError(o.posOpt, s"Unsupported indexing: ${o.prettyST.render}", reporter)
+          return irMTransformer.PreResult(F, MNone())
       }
     }
     else {
@@ -270,7 +278,8 @@ object GclResolverUtil {
         case Some(r: RecordType) =>
 
         case Some(x) =>
-          halt("Unexpected")
+          GclResolver.reportError(o.posOpt, s"'$potentialTypeName' is a ${x.name}, which cannot be constructed or indexed this way", reporter)
+          return irMTransformer.PreResult(F, MNone())
         case _ =>
           currType = None()
           receiverOpt = irMTransformer.transformOption(o.receiverOpt, transform_langastExp _)
@@ -308,9 +317,9 @@ object GclResolverUtil {
                   currType = None()
                   info.ast.sig.returnType match {
                     case t: AST.Type.Named =>
+                      // any result type: a record's field, an array's index, a scalar's conversion follow
                       aadlTypes.getTypeByPathOpt(for (i <- t.name.ids) yield i.value) match {
-                        case Some(r: RecordType) => currType = Some(r)
-                        case Some(a: ArrayType) => currType = Some(a)
+                        case Some(rt) => currType = Some(rt)
                         case _ =>
                       }
                     case _ =>
@@ -397,15 +406,40 @@ object GclResolverUtil {
     }
   }
 
-  override def pre_langastExpQuantRange(o: Exp.QuantRange): MTransformer.PreResult[Exp.Quant] = {
-    quantifierParams = quantifierParams ++ o.fun.params
-    return irMTransformer.PreResult(T, MNone())
+  /** A binder's type: its range's, from a typed literal lower bound (`0 [i8] .. 3 [i8]` binds an S8),
+    * otherwise Z. (The binder has no resolved type yet: the type checker runs after this rewriting.) */
+  def binderType(lo: Exp): AadlType = {
+    val z: AadlType = aadlTypes.typeMap.get("Base_Types::Integer").get
+    lo match {
+      case s: Exp.StringInterpolate =>
+        val p: String = s.prefix
+        val name: String =
+          if (ops.StringOps(p).startsWith("s")) s"Base_Types::Integer_${ops.StringOps(p).substring(1, p.size)}"
+          else if (ops.StringOps(p).startsWith("u")) s"Base_Types::Unsigned_${ops.StringOps(p).substring(1, p.size)}"
+          else "Base_Types::Integer"
+        return aadlTypes.typeMap.get(name).getOrElse(z)
+      case _ => return z
+    }
   }
 
-  override def post_langastExpQuantRange(o: Exp.QuantRange): MOption[Exp.Quant] = {
-    // the binders leave scope
+  override def pre_langastExpQuantRange(o: Exp.QuantRange): MTransformer.PreResult[Exp.Quant] = {
+    // the bounds are outside the binders' scope: rewrite them first, then the body with the binders
+    currType = None()
+    val lo = transform_langastExp(o.lo)
+    currType = None()
+    val hi = transform_langastExp(o.hi)
+    currType = None()
+    val t = binderType(o.lo)
+    quantifierParams = quantifierParams ++ o.fun.params
+    quantifierTypes = quantifierTypes ++ (for (_ <- o.fun.params) yield t)
+    val fun = transform_langastExpFun(o.fun)
+    currType = None()
     quantifierParams = ops.ISZOps(quantifierParams).dropRight(o.fun.params.size)
-    return MNone()
+    quantifierTypes = ops.ISZOps(quantifierTypes).dropRight(o.fun.params.size)
+    if (lo.isEmpty && hi.isEmpty && fun.isEmpty) {
+      return irMTransformer.PreResult(F, MNone())
+    }
+    return irMTransformer.PreResult(F, MSome(o(lo = lo.getOrElse(o.lo), hi = hi.getOrElse(o.hi), fun = fun.getOrElse(o.fun))))
   }
 
   override def pre_langastExpSelect(o: Exp.Select): irMTransformer.PreResult[Exp] = {
@@ -491,10 +525,14 @@ object GclResolverUtil {
     }
 
     // is it a quantifier param
-    // (the innermost binder of that name: quantifiers in one clause may reuse a name)
-    if (ops.ISZOps(quantifierParams).exists(p => p.idOpt.get.value == o.id.value)) {
-      pushType(aadlTypes.typeMap.get("Base_Types::Integer").get)
-      return irMTransformer.PreResult(F, MNone())
+    // (the innermost binder of that name, with its type: quantifiers in one clause may reuse a name)
+    var bi = quantifierParams.size - 1
+    while (bi >= 0) {
+      if (quantifierParams(bi).idOpt.get.value == o.id.value) {
+        pushType(quantifierTypes(bi))
+        return irMTransformer.PreResult(F, MNone())
+      }
+      bi = bi - 1
     }
 
     context match {
@@ -536,7 +574,9 @@ object GclResolverUtil {
               case Some(t) =>
                 pushType(t)
                 return irMTransformer.PreResult(F, MNone())
-              case _ => halt(s"Couldn't resolve ${a.classifier}")
+              case _ =>
+                GclResolver.reportError(o.posOpt, s"Couldn't resolve the type ${a.classifier} of state variable ${o.id.value}", reporter)
+                return irMTransformer.PreResult(F, MNone())
             }
           case ISZ() =>
           case _ => halt("Infeasible")
@@ -553,7 +593,8 @@ object GclResolverUtil {
                     pushType(tpe)
                     return irMTransformer.PreResult(F, MNone())
                   case _ =>
-                    halt(name)
+                    GclResolver.reportError(o.posOpt, s"Couldn't resolve the return type $name of ${o.id.value}", reporter)
+                    return irMTransformer.PreResult(F, MNone())
                 }
               case _ =>
             }

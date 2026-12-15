@@ -627,7 +627,8 @@ object SlangExpUtil {
                        |  ${nestedRewriteExp(exp.elseExp, None())}
                        |}"""
           }
-        case exp: Exp.LitZ => return exp.prettyST
+        // the number itself: Slang's printer writes z"..." for a value outside Int, which no target reads
+        case exp: Exp.LitZ => return st"${exp.value}"
         case exp: Exp.LitB => return if (exp.value) st"true" else st"false"
 
         case exp: Exp.Unary =>
