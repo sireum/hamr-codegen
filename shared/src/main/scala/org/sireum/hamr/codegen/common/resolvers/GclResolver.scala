@@ -692,12 +692,17 @@ object GclResolver {
         // receiverOpt is nonEmpty: the ident is a member of the receiver (e.g. the field vals in
         // r.vals(0)), never a port or state variable, even when one has its name; rewrite only the
         // receiver and the arguments
-        val newReceiver: Option[Exp] = transform_langastExp(o.receiverOpt.get) match {
-          case MSome(e) => Some(e)
-          case _ => o.receiverOpt
-        }
+        // (changes are tracked from the transformer's results: Exp equality ignores the receiver of
+        // an object member's invocation, e.g. api. or a GUMBO function's qualification)
+        var newReceiver: Option[Exp] = o.receiverOpt
         var newArgs = ISZ[Exp]()
-        var changed = newReceiver != o.receiverOpt
+        var changed = F
+        transform_langastExp(o.receiverOpt.get) match {
+          case MSome(e) =>
+            newReceiver = Some(e)
+            changed = T
+          case _ =>
+        }
         for (a <- o.args) {
           transform_langastExp(a) match {
             case MSome(e) =>

@@ -178,6 +178,26 @@ object GclResolverUtil {
 
   override def pre_langastExpInvoke(o: Exp.Invoke): irMTransformer.PreResult[Exp] = {
     if (GclResolver.uifs.contains(o.ident.id.value)) {
+      // the port argument is a name; a further argument (MustSend's value) is an ordinary
+      // expression, whose indices need the helper too
+      var uifArgs = ISZ[Exp]()
+      var uifChanged = F
+      for (i <- o.args.indices) {
+        if (i == 0) {
+          uifArgs = uifArgs :+ o.args(i)
+        } else {
+          transform_langastExp(o.args(i)) match {
+            case MSome(e) =>
+              uifArgs = uifArgs :+ e
+              uifChanged = T
+            case _ => uifArgs = uifArgs :+ o.args(i)
+          }
+        }
+        currType = None()
+      }
+      if (uifChanged) {
+        return irMTransformer.PreResult(F, MSome(o(args = uifArgs)))
+      }
       return irMTransformer.PreResult(F, MNone())
     }
 
@@ -203,6 +223,10 @@ object GclResolverUtil {
                   isFunctionCall = T
                 case x => halt(s"Unexpected: ${x}")
               }
+              // the call's own arguments are ordinary expressions (e.g. getRow(g(1))(2))
+              currType = None()
+              receiverOpt = irMTransformer.transformOption(o.receiverOpt, transform_langastExp _)
+              currType = None()
             case x =>
               // e.g. g(1)(2): an element of an indexed array is itself an array (the inner
               // indexing leaves its element type in currType)
@@ -321,7 +345,7 @@ object GclResolverUtil {
               args = args,
               targs = typeAlias.typeArgs)
           else if (isFunctionCall)
-            o(args = args)
+            o(receiverOpt = receiverOpt.getOrElse(o.receiverOpt), args = args)
           else
             o(
               receiverOpt = receiverOpt.getOrElse(o.receiverOpt),
