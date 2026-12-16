@@ -250,6 +250,8 @@ object Generator {
   }
 
   // The topics an out port publishes to, one per edge (or one when explicitly named/unconnected).
+  // A node has one publisher for each, so whatever declares, creates or uses them takes their number
+  // from here and not from the number of connections; likewise for subscriptions.
   def publisherTopicNames(outPort: AadlPort, derived: ISZ[String]): ISZ[String] = {
     topicBindings.get(outPort.path.toISZ) match {
       case Some(topics) if topics.nonEmpty => return topics
@@ -1710,7 +1712,8 @@ object Generator {
 
   // Example:
   //  rclcpp::Subscription<example_interfaces::msg::Int32>::SharedPtr temp_control_currentTemp_subscription;
-  def genCppTopicSubscriptionVarHeader(inPort: AadlPort, portType: String, outputPortCount: Z): ST = {
+  def genCppTopicSubscriptionVarHeader(inPort: AadlPort, portType: String, derivedTopicNames: ISZ[String]): ST = {
+    val outputPortCount: Z = subscriptionTopicNames(inPort, derivedTopicNames).size
     val portName = genPortName(inPort)
 
     if (outputPortCount == 1) {
@@ -1908,7 +1911,8 @@ object Generator {
 
   // Example:
   //  rclcpp::Publisher<example_interfaces::msg::Int32>::SharedPtr temp_control_currentTemp_publisher;
-  def genCppTopicPublisherVarHeader(outPort: AadlPort, portType: String, inputPortCount: Z): ST = {
+  def genCppTopicPublisherVarHeader(outPort: AadlPort, portType: String, derivedTopicNames: ISZ[String]): ST = {
+    val inputPortCount: Z = publisherTopicNames(outPort, derivedTopicNames).size
     val portName = genPortName(outPort)
 
     if (inputPortCount == 1) {
@@ -1999,7 +2003,8 @@ object Generator {
   //  {
   //    temp_control_currentTemp_publisher->publish(msg);
   //  }
-  def genCppTopicPublishMethod(outPort: AadlPort, nodeName: String, portType: String, inputPortCount: Z): ST = {
+  def genCppTopicPublishMethod(outPort: AadlPort, nodeName: String, portType: String, derivedTopicNames: ISZ[String]): ST = {
+    val inputPortCount: Z = publisherTopicNames(outPort, derivedTopicNames).size
     val portName = genPortName(outPort)
     val handlerName = outPort.identifier
 
@@ -2039,7 +2044,8 @@ object Generator {
     return publisherCode
   }
 
-  def genCppTopicPublishMethodStrict(outPort: AadlPort, nodeName: String, portType: String, inputPortCount: Z): ST = {
+  def genCppTopicPublishMethodStrict(outPort: AadlPort, nodeName: String, portType: String, derivedTopicNames: ISZ[String]): ST = {
+    val inputPortCount: Z = publisherTopicNames(outPort, derivedTopicNames).size
     val portName = genPortName(outPort)
     val handlerName = outPort.identifier
 
@@ -2882,16 +2888,16 @@ object Generator {
           if (invertTopicBinding) {
             if (connectionMap.get(p.path).nonEmpty) {
               val outputPorts = connectionMap.get(p.path).get
-              subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, outputPorts.size)
+              subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, getPortNames(outputPorts))
             }
             else {
               // In ports with no connections should still subscribe to a topic (for other non-generated components
               // to publish to, for example)
-              subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, 1)
+              subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, getPortNames(IS(p.path.toISZ)))
             }
           }
           else {
-            subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, 1)
+            subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, getPortNames(IS(p.path.toISZ)))
           }
           subscriptionMessageAcceptorHeaders = subscriptionMessageAcceptorHeaders :+
             genCppMessageAcceptorHeader(p, portDatatype)
@@ -2914,17 +2920,17 @@ object Generator {
           strictPublisherHeaders = strictPublisherHeaders :+ genCppTopicPublishMethodHeaderStrict(p)
           putMethodHeaders = putMethodHeaders :+ genCppPutMsgMethodHeader(p, portDatatype)
           if (invertTopicBinding) {
-            publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, 1)
+            publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, getPortNames(IS(p.path.toISZ)))
           }
           else {
             if (connectionMap.get(p.path).nonEmpty) {
               val inputPorts = connectionMap.get(p.path).get
-              publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, inputPorts.size)
+              publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, getPortNames(inputPorts))
             }
             else {
               // Out ports with no connections should still publish to a topic (for other non-generated components
               // to subscribe to, for example)
-              publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, 1)
+              publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, getPortNames(IS(p.path.toISZ)))
             }
           }
         }
@@ -2939,16 +2945,16 @@ object Generator {
           if (invertTopicBinding) {
             if (connectionMap.get(p.path).nonEmpty) {
               val outputPorts = connectionMap.get(p.path).get
-              subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, outputPorts.size)
+              subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, getPortNames(outputPorts))
             }
             else {
               // In ports with no connections should still subscribe to a topic (for other non-generated components
               // to publish to, for example)
-              subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, 1)
+              subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, getPortNames(IS(p.path.toISZ)))
             }
           }
           else {
-            subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, 1)
+            subscriptionHeaders = subscriptionHeaders :+ genCppTopicSubscriptionVarHeader(p, portDatatype, getPortNames(IS(p.path.toISZ)))
           }
           if (component.dispatchesOnArrival() && !p.isInstanceOf[AadlDataPort]) {
             subscriptionHandlerHeaders = subscriptionHandlerHeaders :+
@@ -2964,18 +2970,18 @@ object Generator {
         }
         else {
           if (invertTopicBinding) {
-            publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, 1)
+            publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, getPortNames(IS(p.path.toISZ)))
             putMethodHeaders = putMethodHeaders :+ genCppPutMsgMethodHeader(p, portDatatype)
           }
           else {
             if (connectionMap.get(p.path).nonEmpty) {
               val inputPorts = connectionMap.get(p.path).get
-              publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, inputPorts.size)
+              publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, getPortNames(inputPorts))
               putMethodHeaders = putMethodHeaders :+ genCppPutMsgMethodHeader(p, portDatatype)
             }
             else {
               // Out ports with no connections should still publish to a topic
-              publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, 1)
+              publisherHeaders = publisherHeaders :+ genCppTopicPublisherVarHeader(p, portDatatype, getPortNames(IS(p.path.toISZ)))
               putMethodHeaders = putMethodHeaders :+ genCppPutMsgMethodHeader(p, portDatatype)
             }
           }
@@ -3288,7 +3294,7 @@ object Generator {
           if (invertTopicBinding) {
             publishers = publishers :+ genCppTopicPublisher(p, portDatatype, getPortNames(IS(p.path.toISZ)))
             publisherMethods = publisherMethods :+
-              genCppTopicPublishMethodStrict(p, nodeName, portDatatype, 1)
+              genCppTopicPublishMethodStrict(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)))
           }
           else {
             if (connectionMap.get(p.path).nonEmpty) {
@@ -3296,13 +3302,13 @@ object Generator {
               val inputPortNames = getPortNames(inputPorts)
               publishers = publishers :+ genCppTopicPublisher(p, portDatatype, inputPortNames)
               publisherMethods = publisherMethods :+
-                genCppTopicPublishMethodStrict(p, nodeName, portDatatype, inputPortNames.size)
+                genCppTopicPublishMethodStrict(p, nodeName, portDatatype, inputPortNames)
             }
             else {
               // Out ports with no connections should still publish to a topic
               publishers = publishers :+ genCppTopicPublisher(p, portDatatype, getPortNames(IS(p.path.toISZ)))
               publisherMethods = publisherMethods :+
-                genCppTopicPublishMethodStrict(p, nodeName, portDatatype, 1)
+                genCppTopicPublishMethodStrict(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)))
             }
           }
           strictPutMsgMethods = strictPutMsgMethods :+ genCppPutMsgMethodStrict(p, nodeName, portDatatype)
@@ -3346,7 +3352,7 @@ object Generator {
           if (invertTopicBinding) {
             publishers = publishers :+ genCppTopicPublisher(p, portDatatype, getPortNames(IS(p.path.toISZ)))
             publisherMethods = publisherMethods :+
-              genCppTopicPublishMethod(p, nodeName, portDatatype, 1)
+              genCppTopicPublishMethod(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)))
           }
           else {
             if (connectionMap.get(p.path).nonEmpty) {
@@ -3354,13 +3360,13 @@ object Generator {
               val inputPortNames = getPortNames(inputPorts)
               publishers = publishers :+ genCppTopicPublisher(p, portDatatype, inputPortNames)
               publisherMethods = publisherMethods :+
-                genCppTopicPublishMethod(p, nodeName, portDatatype, inputPortNames.size)
+                genCppTopicPublishMethod(p, nodeName, portDatatype, inputPortNames)
             }
             else {
               // Out ports with no connections should still publish to a topic
               publishers = publishers :+ genCppTopicPublisher(p, portDatatype, getPortNames(IS(p.path.toISZ)))
               publisherMethods = publisherMethods :+
-                genCppTopicPublishMethod(p, nodeName, portDatatype, 1)
+                genCppTopicPublishMethod(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)))
             }
           }
         }
@@ -4487,6 +4493,15 @@ object Generator {
   //  M i c r o R O S   B a s e   H e a d e r
   //================================================
 
+  // The topics of an out port's publishers, for everything that declares, creates, uses or counts them
+  def microRosPublisherTopicNames(outPort: AadlPort, connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
+                                  invertTopicBinding: B): ISZ[String] = {
+    val derived: ISZ[String] =
+      if (!invertTopicBinding && connectionMap.get(outPort.path).nonEmpty) getPortNames(connectionMap.get(outPort.path).get)
+      else getPortNames(IS(outPort.path.toISZ))
+    return publisherTopicNames(outPort, derived)
+  }
+
   def genMicroRosPublisherStructFields(outPorts: ISZ[AadlPort], cppPkgName: String,
                                       datatypeMap: Map[AadlType, Ros2Datatype],
                                       connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
@@ -4495,7 +4510,7 @@ object Generator {
     for (p <- outPorts) {
       val portName = genPortName(p)
       val portDatatype = genPortDatatype(p, cppPkgName, datatypeMap, reporter)
-      val numPubs: Z = if (invertTopicBinding) 1 else if (connectionMap.get(p.path).nonEmpty) connectionMap.get(p.path).get.size else 1
+      val numPubs: Z = microRosPublisherTopicNames(p, connectionMap, invertTopicBinding).size
       if (numPubs == 1) {
         fields = fields :+ st"rcl_publisher_t ${portName}_publisher;"
       } else {
@@ -5063,8 +5078,7 @@ object Generator {
       val portDatatype = genPortDatatype(p, cppPkgName, datatypeMap, reporter)
       val rosidlSupport = cppTypeToROSIDLSupport(portDatatype)
 
-      val derivedTopicNames: ISZ[String] = if (invertTopicBinding) getPortNames(IS(p.path.toISZ)) else if (connectionMap.get(p.path).nonEmpty) getPortNames(connectionMap.get(p.path).get) else getPortNames(IS(p.path.toISZ))
-      val topicNames: ISZ[String] = publisherTopicNames(p, derivedTopicNames)
+      val topicNames: ISZ[String] = microRosPublisherTopicNames(p, connectionMap, invertTopicBinding)
 
       if (topicNames.size == 1) {
         inits = inits :+
@@ -5139,7 +5153,7 @@ object Generator {
       val portName = genPortName(p)
       val portDatatype = genPortDatatype(p, cppPkgName, datatypeMap, reporter)
       val cType = cppTypeToCStructName(portDatatype)
-      val numPubs: Z = if (invertTopicBinding) 1 else if (connectionMap.get(p.path).nonEmpty) connectionMap.get(p.path).get.size else 1
+      val numPubs: Z = microRosPublisherTopicNames(p, connectionMap, invertTopicBinding).size
       val msgArg: String = if (isEventPort(portDatatype)) "&msg" else s"&self->${portName}_out"
 
       var publishStmts: ISZ[ST] = IS()
@@ -6188,7 +6202,7 @@ object Generator {
   // Each generated node is its own executable, so the pools compiled into rmw_microxrcedds
   // must hold the LARGEST node's entities rather than the sum over nodes.  The counts mirror
   // what genMicroRosPublisherInits and genMicroRosSubscriptionInits actually emit: one
-  // publisher per connected in port (one for an unconnected out port), and one subscription
+  // publisher per topic of an out port (microRosPublisherTopicNames), and one subscription
   // per in port -- but only for sporadic nodes, since periodic nodes generate none.
   def getMicroRosEntityCounts(microRosThreads: ISZ[AadlThread],
                               connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
@@ -6199,10 +6213,7 @@ object Generator {
     for (comp <- microRosThreads) {
       var publishers: Z = 0
       for (outPort <- ISZOps(generatedPorts(comp)).filter(port => port.direction == Direction.Out)) {
-        val fanOut: Z =
-          if (!invertTopicBinding && connectionMap.get(outPort.path).nonEmpty) connectionMap.get(outPort.path).get.size
-          else 1
-        publishers = publishers + fanOut
+        publishers = publishers + microRosPublisherTopicNames(outPort, connectionMap, invertTopicBinding).size
       }
 
       // A periodic node subscribes too -- to its data ports for latching and its event ports for

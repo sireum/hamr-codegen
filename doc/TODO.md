@@ -17,6 +17,7 @@ once it is done; the changelog records it. Add each new entry to the contents be
   (proposed 2026-11-10; verus-lang/verus#3583 fixed upstream, waits on the Verus bump below)
 - [ROS 2 platform-provided topic remaps: follow-ups](#ros-2-platform-provided-topic-remaps-follow-ups)
   (2026-12-14; the remaps themselves are done, C13)
+- [micro-ROS: an in port with several topics hears only the first](#micro-ros-an-in-port-with-several-topics-hears-only-the-first)
 - [Microkit dependency updates held back by upstream](#microkit-dependency-updates-held-back-by-upstream)
   (2026-12-07; R2U2 added and every blocker rechecked 2026-12-10, none has moved)
 - Toolchain findings from the RASE experiments (proposed 2026-11-18):
@@ -140,6 +141,17 @@ yields a topic-only remap rule on the node's launch entry. Left for later:
 - **The turtle models.** `turtle-control-naming` and `-logging` declare turtlesim's own names with
   `Ros_Topic_Name` on the definition. `Native_Name` is now the recommended form for that. Moving
   them changes their AIR goldens (source offsets).
+
+## micro-ROS: an in port with several topics hears only the first
+
+`genMicroRosSubscriptionInits` creates one subscription per in port, for the first of
+`subscriptionTopicNames`. An in port has several topics if its writers have topic names of their own
+(`Ros_Topic_Name`), or with `--invert-topic-binding` if it has several writers. The messages of the others
+never arrive, and nothing is reported. rclcpp and rclpy nodes subscribe to each topic.
+
+Either subscribe to each, which also changes the executor's handle count and the entity counts in
+`getMicroRosEntityCounts`, or reject such a model. The `named-fan-in-fan-out-micro-ros` tests in `Ros2Tests` generate
+the case but check only that names agree.
 
 ## Microkit dependency updates held back by upstream
 
