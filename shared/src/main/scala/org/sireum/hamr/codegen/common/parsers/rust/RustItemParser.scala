@@ -434,10 +434,12 @@ object MarkerIndex {
 
   /** The GUMBO id comment of entry `e` (§5.4): the last id comment (with its description lines) before its
     * expression, also before or between its attributes, else the first one inside it that is not in `inner`,
-    * the source ranges of the contracts inside it, whose labels are theirs; and whether a marker line precedes
+    * the source ranges of the contracts and items inside it, whose labels are theirs; and whether a marker line precedes
     * it. */
   @pure def gumboComment(e: EntryHead, inner: ISZ[(Z, Z)]): (Option[GumboId], B) = {
-    val (lead, sawMarker) = gumboCommentIn(tok(e.first).triviaStart, tok(e.exprFirst).triviaEnd, T)
+    // (without an expression, the comments before the next token are not this entry's)
+    val x = tok(e.exprFirst)
+    val (lead, sawMarker) = gumboCommentIn(a = tok(e.first).triviaStart, b = if (e.end > e.exprFirst) x.triviaEnd else x.triviaStart, last = T, inner = inner)
     if (lead.nonEmpty || e.end <= e.exprFirst + 1) {
       return (lead, sawMarker)
     }
@@ -446,7 +448,7 @@ object MarkerIndex {
     while (k < end) {
       val tr = stream.toks.trivia(k)
       if (tr.kind == TriviaKind.LineComment && !inRanges(inner, tr.span.offset) && RustItemParser.gumboIdOf(RustItemParser.lineCommentBody(stream.toks.source, tr)).nonEmpty) {
-        return (gumboCommentIn(k, end, F)._1, sawMarker)
+        return (gumboCommentIn(a = k, b = end, last = F, inner = inner)._1, sawMarker)
       }
       k = k + 1
     }
@@ -469,35 +471,56 @@ object MarkerIndex {
     return lo < rs.size && rs(lo)._1 <= offset
   }
 
-  /** The source ranges of the contracts of closures, loops, and assertions inside entry `e`, disjoint and in
-    * order, where `heads` are all clauses of the item, by increasing keyword. */
-  @pure def innerContracts(e: EntryHead, heads: ISZ[ClauseHead]): ISZ[(Z, Z)] = {
+  /** The source ranges of the contracts of closures, loops, and assertions and of the items inside entry `e`,
+    * disjoint and in order, where `heads` are all clauses and `items` the token ranges of the nested items of the
+    * item, both in source order. */
+  @pure def innerContracts(e: EntryHead, heads: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B)]): ISZ[(Z, Z)] = {
     // the first clause whose keyword is in the entry
-    var lo: Z = 0
+    var i: Z = 0
     var hi: Z = heads.size
-    while (lo < hi) {
-      val mid = (lo + hi) / 2
+    while (i < hi) {
+      val mid = (i + hi) / 2
       if (heads(mid).keyword <= e.first) {
-        lo = mid + 1
+        i = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    // the first item in it
+    var j: Z = 0
+    hi = items.size
+    while (j < hi) {
+      val mid = (j + hi) / 2
+      if (items(mid)._1 < e.first) {
+        j = mid + 1
       } else {
         hi = mid
       }
     }
     val r = Buffer.create[(Z, Z)]()
-    while (lo < heads.size && heads(lo).keyword < e.end) {
-      val h = heads(lo)
-      val start = tok(h.keyword).span.offset
-      val end = tok(clauseEnd(h) - 1).span.end
-      if (r.size > 0 && start < r.data(r.size - 1)._2) {
-        // a contract inside the one before it
-        val last = r.data(r.size - 1)
-        r.data(r.size - 1) = (last._1, if (end > last._2) end else last._2)
+    while ((i < heads.size && heads(i).keyword < e.end) || (j < items.size && items(j)._1 < e.end)) {
+      var range: (Z, Z) = (0, 0)
+      if (j >= items.size || items(j)._1 >= e.end || (i < heads.size && heads(i).keyword < items(j)._1)) {
+        range = (heads(i).keyword, clauseEnd(heads(i)))
+        i = i + 1
       } else {
-        r.append((start, end))
+        range = (items(j)._1, items(j)._2)
+        j = j + 1
       }
-      lo = lo + 1
+      addRange(r, tok(range._1).span.offset, tok(range._2 - 1).span.end)
     }
     return r.toIS
+  }
+
+  /** add `[start, end)` to the disjoint ranges `r`, which start before it */
+  def addRange(r: Buffer[(Z, Z)], start: Z, end: Z): Unit = {
+    if (r.size > 0 && start < r.data(r.size - 1)._2) {
+      // it starts inside the one before it
+      val last = r.data(r.size - 1)
+      r.data(r.size - 1) = (last._1, if (end > last._2) end else last._2)
+    } else if (end > start) {
+      r.append((start, end))
+    }
   }
 
   /** the index after the last entry or part of clause `h` */
@@ -509,8 +532,9 @@ object MarkerIndex {
   }
 
   /** GUMBO id comment among trivia `[a, b)`: the last one (`last`) or the first one, with the
-    * description lines that directly follow it (only whitespace between, no token) */
-  @pure def gumboCommentIn(a: Z, b: Z, last: B): (Option[GumboId], B) = {
+    * description lines that directly follow it (only whitespace between, no token). Comments in the source
+    * ranges `inner` are skipped. */
+  @pure def gumboCommentIn(a: Z, b: Z, last: B, inner: ISZ[(Z, Z)]): (Option[GumboId], B) = {
     var found: Option[GumboId] = None()
     // the description is the indented lines directly after the id (§5.4)
     var inDesc = F
@@ -523,7 +547,7 @@ object MarkerIndex {
       if (!last && found.nonEmpty && k > a && stream.toks.trivia(k - 1).span.end != tr.span.offset) {
         // a token separates this trivia from the first id's comment: its description has ended
         done = T
-      } else if (tr.kind == TriviaKind.LineComment) {
+      } else if (tr.kind == TriviaKind.LineComment && !inRanges(inner, tr.span.offset)) {
         val raw = RustItemParser.lineCommentBody(stream.toks.source, tr)
         val body = RustItemParser.trimmed(raw)
         val meta = RustItemParser.metaBody(raw)
@@ -571,16 +595,17 @@ object MarkerIndex {
     return ClauseEntry(span = sp, attrs = for (a <- e.attrs) yield attrAt(a), mode = e.mode, typeText = if (e.typ._2 > e.typ._1) textOf(e.typ._1, e.typ._2) else "", scope = e.scope, nodeOpt = e.nodeOpt, gumboOpt = gumboOpt, markerOpt = markerAt(sp.offset))
   }
 
-  /** The clauses `heads` with their GUMBO ids and markers (§5.4), where `all` are all clauses of the item. A
+  /** The clauses `heads` with their GUMBO ids and markers (§5.4), where `all` are all clauses of the item and `items` the
+    * token ranges of its nested items. A
     * synthetic id labels the entries after it until the next id or marker line. The offsets of the labels that
     * belong to an entry, or were warned about, are added to `done`. */
-  def clausesOf(heads: ISZ[ClauseHead], all: ISZ[ClauseHead], done: Buffer[Z]): ISZ[Clause] = {
+  def clausesOf(heads: ISZ[ClauseHead], all: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B)], done: Buffer[Z]): ISZ[Clause] = {
     val r = Buffer.create[Clause]()
     for (h <- heads) {
       val entries = Buffer.create[ClauseEntry]()
       var active: Option[GumboId] = None()
       for (e <- h.entries) {
-        val inner = innerContracts(e, all)
+        val inner = innerContracts(e, all, items)
         val (gOpt, sawMarker) = gumboComment(e, inner)
         if (sawMarker) {
           active = None()
@@ -615,35 +640,33 @@ object MarkerIndex {
   /** Warn about the labels in the contracts of the item with header `h` (in Verus or not) and clauses `heads` that no entry has
     * and that are not in `done`: one before a first clause keyword, after a last entry, or on a part labels
     * nothing. Other comments in a body are no labels. */
-  def warnOrphans(h: ItemHead, verus: B, heads: ISZ[ClauseHead], done: ISZ[Z]): Unit = {
+  def warnOrphans(h: ItemHead, verus: B, heads: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B)], done: ISZ[Z]): Unit = {
     // the tokens of the attributes that are contracts, of the header, and of the contracts in the body up to
     // the token after each, in order; disjoint after merging
     val ranges = Buffer.create[(Z, Z)]()
-    def add(a: Z, b: Z): Unit = {
-      if (ranges.size > 0 && a < ranges.data(ranges.size - 1)._2) {
-        val last = ranges.data(ranges.size - 1)
-        ranges.data(ranges.size - 1) = (last._1, if (b > last._2) b else last._2)
-      } else if (b > a) {
-        ranges.append((a, b))
-      }
-    }
     for (a <- h.attrs if RustStream.isVerusSpec(stream, a)) {
-      add(a._1 + 1, a._2)
+      addRange(ranges, a._1 + 1, a._2)
     }
     if (verus) {
-      add(h.keyword + 1, if (h.bodyOpen >= 0) h.bodyOpen + 1 else h.end)
+      addRange(ranges, h.keyword + 1, if (h.bodyOpen >= 0) h.bodyOpen + 1 else h.end)
     }
     for (c <- heads) {
       val e = clauseEnd(c)
-      add(c.keyword + 1, if (e < h.end) e + 1 else e)
+      addRange(ranges, c.keyword + 1, if (e < h.end) e + 1 else e)
     }
+    // the labels of nested items are theirs
+    val itemSpans = Buffer.create[(Z, Z)]()
+    for (r <- items) {
+      addRange(itemSpans, tok(r._1).span.offset, tok(r._2 - 1).span.end)
+    }
+    val nested = itemSpans.toIS
     val sorted = ops.ISZOps(done).sortWith((x: Z, y: Z) => x < y)
     var i: Z = 0
     for (r <- ranges.toIS; l <- labelsIn(tok(r._1).triviaStart, tok(r._2 - 1).triviaEnd)) {
       while (i < sorted.size && sorted(i) < l.idSpan.offset) {
         i = i + 1
       }
-      if (i >= sorted.size || sorted(i) != l.idSpan.offset) {
+      if ((i >= sorted.size || sorted(i) != l.idSpan.offset) && !inRanges(nested, l.idSpan.offset)) {
         warnLabel(l, "labels no clause entry")
       }
     }
@@ -788,6 +811,8 @@ object MarkerIndex {
     while (i < end && tok(i).kind != RustTokenKind.Eof) {
       val attrsEnd = stream.attrsEnd(i, end)
       if (isP(attrsEnd, ";") && attrsEnd < end) {
+        error(attrsEnd, "Expected an item, found ';'")
+        regions.append(Region(RegionKind.Recovered, spanOf(attrsEnd, attrsEnd + 1), "item"))
         i = attrsEnd + 1
       } else if (attrsEnd >= end || tok(attrsEnd).kind == RustTokenKind.Eof) {
         // only (inner) attributes are left
@@ -844,10 +869,10 @@ object MarkerIndex {
     val close: Z = if (h.bodyOpen >= 0) stream.closeOf(h.bodyOpen, h.end) else h.end
     val bodySpanOpt: Option[Span] = if (hasBody) Some(spanOf(h.bodyOpen, stream.skipTree(h.bodyOpen, h.end))) else None()
     val labels = Buffer.create[Z]()
-    val ownClauses = clausesOf(for (c <- br.clauses if c.isItemClause) yield c, br.clauses, labels)
-    val innerClauses = clausesOf(for (c <- br.clauses if !c.isItemClause) yield c, br.clauses, labels)
+    val ownClauses = clausesOf(heads = for (c <- br.clauses if c.isItemClause) yield c, all = br.clauses, items = br.itemRanges, done = labels)
+    val innerClauses = clausesOf(heads = for (c <- br.clauses if !c.isItemClause) yield c, all = br.clauses, items = br.itemRanges, done = labels)
     if (h.kind == RustItemKind.Fn || h.kind == RustItemKind.AssumeSpecification || h.kind == RustItemKind.Const || h.kind == RustItemKind.Static) {
-      warnOrphans(h = h, verus = verus, heads = br.clauses, done = labels.toIS)
+      warnOrphans(h = h, verus = verus, heads = br.clauses, items = br.itemRanges, done = labels.toIS)
     }
     // a constant without an initializer, or an item of another kind, has a body only for its clauses
     val hasResult = h.kind == RustItemKind.Fn || br.nodeOpt.nonEmpty || br.scopes.nonEmpty
@@ -865,9 +890,9 @@ object MarkerIndex {
     h.kind match {
       case RustItemKind.Fn =>
         collectDocIds(start, h.keyword, path)
-        return base(children = nestedItems(br, base, verus))
-      case RustItemKind.Const => return base(children = nestedItems(br, base, verus))
-      case RustItemKind.Static => return base(children = nestedItems(br, base, verus))
+        return base(children = nestedItems(br, base))
+      case RustItemKind.Const => return base(children = nestedItems(br, base))
+      case RustItemKind.Static => return base(children = nestedItems(br, base))
       case RustItemKind.Struct => return base(fields = fieldsOf(h, close))
       case RustItemKind.Union => return base(fields = fieldsOf(h, close))
       case RustItemKind.Impl =>
@@ -916,10 +941,10 @@ object MarkerIndex {
   /** The items nested in a function, in a constant's initializer (which often holds whole impls,
     * `const _: () = { … };`), or in a clause, parsed at the depth where the body parser met them (§5.2,
     * §5.5). */
-  def nestedItems(br: BodyResult, base: RustItem, verus: B): ISZ[RustItem] = {
+  def nestedItems(br: BodyResult, base: RustItem): ISZ[RustItem] = {
     val nested = Buffer.create[RustItem]()
     for (r <- br.itemRanges) {
-      for (ni <- parseItems(start = r._1, end = r._2, modPath = base.path, verus = verus, uncertain = base.uncertain, depth = r._3)) {
+      for (ni <- parseItems(start = r._1, end = r._2, modPath = base.path, verus = r._4, uncertain = base.uncertain, depth = r._3)) {
         nested.append(ni)
       }
     }

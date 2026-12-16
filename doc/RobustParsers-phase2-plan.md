@@ -129,6 +129,30 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   55,925 clauses of the same files. Of 23,540 one-token edits of Verus code, 596 that Verus's parser rejects are
   accepted without a diagnostic (1,218 before step 5). The other way round, we report a clause keyword where an
   operand or type must be, which Verus's parser reads as a name.
+- **Step 6 done (2026-12-16).** Most binders came with steps 3–5 and the review's fixes. The rest is the mode of a
+  name that `Ghost(x)` or `Tracked(x)` declares, where Verus unwraps it: a whole parameter or input of `with`, and
+  any part of an initialized `let` around a plain name; not in match arms, closures, or the attribute form's plain
+  Rust. Such a name is never a constant. The resolver computes the same from `verus_syn`: all 458,000 bindings of
+  its four lists agree in name, kind, mutability, and mode, 7,100 of them with a mode. Left for the steps that parse
+  their containers: the iterator name `it =>`, outputs of `with` on calls and locals, and `proof_decl!` (step 8), and
+  the binders of `atomic_with_ghost!` and the other macros (step 9).
+- **Codex review p4 (2026-12-16)** of everything since p3 (`codex-p4-review.md`, on the state in
+  `codex-p4-snapshot/`): 0 P1, 12 P2. Each was checked by running it. All are fixed except one half of finding 10:
+  Verus rejects `#[trigger()]`, as we do; it does accept `#![trigger]`.
+  - An installed Verus turned out to be built from the pin, so it can judge small programs itself, its macros
+    included (`rv.sh`, `many.py` in `phase2-tools/p4-fixes/`; about 7 ms each). This settles what reading the
+    macros could not: `with` in the macro form and `atomically` in an attribute are parsed and then ignored, so their
+    names are visible nowhere; a return name in an attribute counts only with a return type or outputs of `with`; and
+    the parameters shadow the permissions inside an atomic spec, but not in the function's `ensures`.
+  - The unit test has over 130 programs with Verus's verdict. Of 13,946 one-token edits of a source with all constructs of
+    contracts, we accept 106 that Verus rejects (175 at first); about 90 of them are in the path of `assume_specification`
+    (step 7). We reject 121 that it accepts, nearly all because of a clause keyword used as a name or a prover that
+    Verus checks later.
+  - The grid of one-token edits now compares the owner, clause, and entry of every id. It found ids on two entries
+    after damage, and one in valid code: a label of a function nested in a contract also went to the outer entry.
+  - The resolver also says which declaration a name means, so shadowing is compared, not only what is visible.
+  - Left to Verus, because it depends on whether code is ghost: a ghost closure with a contract, and `proof_fn`
+    closures outside of proofs.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.
@@ -160,7 +184,7 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
    their continuation, atomic-spec and `atomically` binders, and `Ghost(x)`/`Tracked(x)` modes, each
    with the scope the inventory gives it.
 7. **Items** (§4.A): `global`, modes and publish slots as fields instead of text, the return's mode,
-   name or pattern, and type as fields (`retText` is `(r: T)` today), enum variants with their fields,
+   name or pattern, and type as fields (`retText` is `(r: T)` today), the target path of `assume_specification` (opaque today), enum variants with their fields,
    data modes, the limited set of Verus items recognized inside bodies, `verus_impl!`/
    `verus_trait_impl!`, and a diagnostic for a wrong modifier order (`spec open spec fn`).
 8. **Attribute form** (§4.H): `#[verus_spec]` on loops, closures, locals, calls, and constants, also
@@ -173,6 +197,10 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
 10. **Derived names** (§5.5 `Derived` records) and the inventory's UNVERIFIED items, which §5.3 leaves to
    this phase: each is settled against the pinned sources, and the inventory updated.
 11. **Review**, then results here.
+
+For every step from 7 on, its exit includes: fixtures with the verdict of Verus itself for what the step adds,
+accepted and rejected; which declaration a name means where its constructs shadow one another; the mode (Verus or
+plain Rust) in which items nested in them are parsed; and its constructs in the grids, with ids.
 
 ## Oracle
 
@@ -204,7 +232,7 @@ The oracle cannot see everything the exit criterion claims yet; it gains, in thi
   (`calc_macro.rs`, `atomic_ghost.rs`, `struct_decl_inv.rs`) and are built on `verus_syn`, so the program
   can include them at the pin. The element grammar of the collection and `assert_*_equal!` macros is in
   `syntax.rs`.
-- **What only the macros reject.** `verus_syn` accepts some input that `builtin_macros` then refuses (a
+- **What only the macros reject.** (Now judged by Verus itself, see "Codex review p4".) `verus_syn` accepts some input that `builtin_macros` then refuses (a
   `proof_fn` type with a type argument and options, a named return in a `spec_fn` type). Such rules are in
   the inventory's context column; each gets a negative fixture from the cited line, because the oracle
   cannot see them.

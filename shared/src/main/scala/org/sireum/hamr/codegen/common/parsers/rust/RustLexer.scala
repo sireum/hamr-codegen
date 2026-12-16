@@ -216,6 +216,21 @@ object RustLexer {
           while (i < n && (isDigit(cis(i)) || cis(i) == '_')) {
             i = i + 1
           }
+        } else if (at(i) == 'e' || at(i) == 'E') {
+          // `1e_5` has a digit; `1e`, `1e+`, and `1else` do not
+          var j: Z = if (at(i + 1) == '+' || at(i + 1) == '-') i + 2 else i + 1
+          while (at(j) == '_') {
+            j = j + 1
+          }
+          isFloat = T
+          if (isDigit(at(j))) {
+            i = j
+            while (i < n && (isDigit(cis(i)) || cis(i) == '_')) {
+              i = i + 1
+            }
+          } else {
+            error(Span(start, i + 1 - start), "Expected a digit in the exponent")
+          }
         }
       }
       // suffix (`u8`, `f64`, Verus `int`/`nat`/`real`)
