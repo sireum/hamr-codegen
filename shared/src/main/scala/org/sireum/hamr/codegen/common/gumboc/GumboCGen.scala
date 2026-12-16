@@ -63,10 +63,14 @@ object GumboCGen {
         else if (byPtr(ty)) ISZ[ST](st"const ${GumboCTypes.cName(valueType.get)} *$cName")
         else ISZ[ST](st"${GumboCTypes.cName(valueType.get)} $cName"))
 
-    /** its arguments, read from a container `c` (a pointer) */
+    /** its arguments, read from a container `c` (a pointer): an absent event's scalar payload is
+      * not read (its storage may hold anything, e.g. a bool that is neither 0 nor 1), 0 is passed */
     @strictpure def fromContainer(c: String): ISZ[ST] =
       (if (presence) ISZ[ST](st"$c->${cName}_present") else ISZ[ST]()) ++
-        (if (valueType.nonEmpty) ISZ[ST](if (byPtr(ty)) st"&$c->$cName" else st"$c->$cName") else ISZ[ST]())
+        (if (valueType.isEmpty) ISZ[ST]()
+        else if (byPtr(ty)) ISZ[ST](st"&$c->$cName")
+        else if (presence) ISZ[ST](st"($c->${cName}_present ? $c->$cName : 0)")
+        else ISZ[ST](st"$c->$cName"))
 
     /** a container's fields for it */
     @strictpure def fields: ISZ[ST] =
@@ -194,22 +198,64 @@ import GumboCGen._
     invTypes = for (t <- portable.types if ops.ISZOps(arsitInvariantTypes()).contains(t.name)) yield t
     val inv: Option[(ST, ST)] = if (invTypes.isEmpty) None() else Some(invariants(portable.stringCapacity))
     var threads = ISZ[ThreadFiles]()
-    for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
-      thread(t, portable.stringCapacity, defined) match {
-        case Some(f) => threads = threads :+ f
-        case _ =>
+    // two thread paths can mangle to one prefix (`a_b.t`, `a.b_t`): neither gets files
+    val accepted: ISZ[AadlThread] = for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) yield t
+    val prefixes: ISZ[String] = for (t <- accepted) yield threadPrefix(t)
+    for (i <- accepted.indices) {
+      val t = accepted(i)
+      val others: ISZ[String] = for (j <- accepted.indices if j != i && prefixes(j) == prefixes(i)) yield st"${(accepted(j).path, ".")}".render
+      if (others.nonEmpty) {
+        reporter.error(t.component.identifier.pos, GumboCGen.toolName,
+          s"${st"${(t.path, ".")}".render} and ${st"${(others, ", ")}".render} would both be the C GUMBOX files ${prefixes(i)}_gumbox.*: neither gets a C GUMBOX")
+      } else {
+        thread(t, portable.stringCapacity, defined) match {
+          case Some(f) => threads = threads :+ f
+          case _ =>
+        }
       }
     }
-    // the header defines what the expressions name too (a String or enum literal); its diagnostics
-    // were reported by the first call
+    // devices: arsit's GumboX covers them, the C GUMBOX does not yet
+    for (d <- symbolTable.getDevices() if ops.ISZOps(symbolTable.annexClauseInfos.get(d.path).getOrElse(ISZ())).exists((i: AnnexClauseInfo) => i.isInstanceOf[GclAnnexClauseInfo])) {
+      reporter.warn(d.component.identifier.pos, GumboCGen.toolName,
+        s"${d.identifier} is a device: the C GUMBOX does not generate a device's contracts yet")
+    }
+    // the header defines what the expressions name too (a String or enum literal); the first call
+    // reported the diagnostics of every type it knew, so only new ones are reported (a type that
+    // only an expression names)
+    val r2 = Reporter.create
     val header = GumboCTypes.generate(aadlTypes = aadlTypes, symbolTable = symbolTable, maxStringSize = maxStringSize,
-      extraTypes = ISZ(), exprTypes = exprTypes, exprString = usesString, reporter = Reporter.create)
+      extraTypes = ISZ(), exprTypes = exprTypes, exprString = usesString, reporter = r2)
+    for (m <- r2.messages if !ops.ISZOps(reporter.messages).contains(m)) {
+      reporter.reports(ISZ(m))
+    }
     return Files(
       types = header.header,
       stringCapacity = header.stringCapacity,
       invariantsHeader = inv.map((p: (ST, ST)) => p._1),
       invariantsSource = inv.map((p: (ST, ST)) => p._2),
       threads = threads)
+  }
+
+  @pure def threadPrefix(t: AadlThread): String = {
+    return s"gx_${GumboCTypes.mangle(t.path)}"
+  }
+
+  /** Reports each C name that a file would define twice (a clause id `X` beside `X_u`, a port `p`
+    * beside `p_u`: the generated suffixes can make arsit's distinct names collide). */
+  def checkNames(names: ISZ[String], what: String, posOpt: Option[org.sireum.message.Position], r: Reporter): Unit = {
+    var seen = ISZ[String]()
+    var reported = ISZ[String]()
+    for (n <- names) {
+      if (ops.ISZOps(seen).contains(n) && !ops.ISZOps(reported).contains(n)) {
+        r.error(posOpt, GumboCGen.toolName, s"$what: the C name $n would be defined twice (rename a clause, port or datatype)")
+        reported = reported :+ n
+      }
+      seen = seen :+ n
+    }
+  }
+
+  @pure def predNames(p: Pred): ISZ[String] = {
+    return ISZ(p.name, s"${p.name}_u") ++ (if (p.leaf.nonEmpty) ISZ[String](s"${p.name}_e", s"${p.name}_clause") else ISZ[String]())
   }
 
   /** arsit's types with a D_Inv (`GumboXPlugin.handleArsitInitializePlugin`): fixed arrays, types with
@@ -361,6 +407,7 @@ import GumboCGen._
             value = if (byPtr(vty)) "(*value)" else "value", aggByPtr = F, payloadPresent = F)
           for (i <- g.annex.invariants) {
             val name = s"hamr_gx_${GumboCTypes.mangle(t.classifier)}_${methodName(i.id)}_Invariant"
+            val before = r.messages.size
             nz.normalize(i.exp, ctx) match {
               case Some(n) =>
                 em.function(s"${name}_e", value.decls, n, env, T, None()) match {
@@ -369,6 +416,9 @@ import GumboCGen._
                   case _ => ok = F
                 }
               case _ => ok = F
+            }
+            if (!ok && !ops.ISZOps(ops.ISZOps(r.messages).drop(before)).exists((m: org.sireum.message.Message) => m.isError)) {
+              r.error(i.exp.posOpt, GumboCGen.toolName, s"the invariant ${i.id} of ${t.name} could not be generated")
             }
           }
         case _ =>
@@ -399,6 +449,15 @@ import GumboCGen._
           changed = T
         }
       }
+    }
+    // a C name defined twice: no invariant generates (the file would not compile)
+    val errorsBefore = r.errors.size
+    checkNames(
+      (for (d <- dinvs; p <- d._2; n <- predNames(p)) yield n) ++
+        (for (d <- dinvs; n <- ISZ(dInvName(d._1), s"${dInvName(d._1)}_u", dInvGuardName(d._1), s"${dInvGuardName(d._1)}_u")) yield n),
+      "the datatype invariants", None(), r)
+    if (r.errors.size > errorsBefore) {
+      failed = for (t <- invTypes) yield t.name
     }
     reporter.reports(r.messages)
     val good: ISZ[(AadlType, ISZ[Pred])] = for (d <- dinvs if !ops.ISZOps(failed).contains(d._1.name)) yield d
@@ -457,7 +516,7 @@ import GumboCGen._
             |}""")
       val guardCheck: Option[ST] = validity.map((v: ST) =>
         st"""if (present && !$v) {
-            |  return hamr_gx_invalid(2u);
+            |  return hamr_gx_invalid(1u);
             |}""")
       pubProtos = pubProtos :+
         st"""/* D-Inv: the datatype invariant of ${t.name} */
@@ -547,7 +606,7 @@ import GumboCGen._
     val r = Reporter.create
     val nz = GumboCNormalizer(r)
     val em = GumboCEmitter(aadlTypes, capacity, nz, r)
-    val prefix = s"gx_${GumboCTypes.mangle(t.path)}"
+    val prefix = threadPrefix(t)
     val owner = st"${(t.path, ".")}".render
     val gOpt: Option[GclAnnexClauseInfo] = symbolTable.annexClauseInfos.get(t.path) match {
       case Some(infos) =>
@@ -612,11 +671,14 @@ import GumboCGen._
 
     /** a clause of the thread: its parameters (those its normalized body reads, sorted), its body's
       * C function, its descriptor */
+    // clauses that did not normalize or emit
+    var dropped = ISZ[String]()
     def leaf(name: String, kind: String, id: String, doc: String, n: NExp, integration: Option[String]): Option[Pred] = {
       val refs = Refs(ISZ(), ISZ(), ISZ(), F)
       refs.add(n)
       if (integration.nonEmpty && refs.presence) {
         r.error(n.posOpt, GumboCGen.toolName, s"$name: an integration constraint may not read its port's presence (it applies to a value that arrives)")
+        dropped = dropped :+ s"$kind $id"
         return None()
       }
       var ps = ISZ[Param]()
@@ -640,13 +702,20 @@ import GumboCGen._
           val p = Pred(fname, doc, sorted, Some(Leaf(owner, kind, id, f)), None(), ISZ())
           leaves = leaves :+ p
           return Some(p)
-        case _ => return None()
+        case _ =>
+          dropped = dropped :+ s"$kind $id"
+          return None()
       }
     }
 
     def norm(e: AST.Exp, clause: Clause.Type): Option[NExp] = {
       gOpt match {
-        case Some(g) => return nz.normalize(e, GumboCNorm.threadCtx(t, g, aadlTypes, store, clause))
+        case Some(g) =>
+          val n = nz.normalize(e, GumboCNorm.threadCtx(t, g, aadlTypes, store, clause))
+          if (n.isEmpty) {
+            dropped = dropped :+ s"the clause at ${e.posOpt.map((p: org.sireum.message.Position) => s"line ${p.beginLine}").getOrElse("?")}"
+          }
+          return n
         case _ => return None()
       }
     }
@@ -655,10 +724,12 @@ import GumboCGen._
       Pred(s"${prefix}_$name", doc, sortParams(params), None(), guard, segments)
 
     /** the D-Inv guards of sorted params whose (immediate) type has an invariant: arsit's choice */
+    var missingInv = ISZ[String]()
     def dInvCalls(params: ISZ[Param]): ISZ[Call] = {
       var calls = ISZ[Call]()
       for (p <- sortParams(params); vt <- p.valueType.toIS if isInv(vt)) {
-        if (!ops.ISZOps(invOk).contains(vt.name)) {
+        if (!ops.ISZOps(invOk).contains(vt.name) && !ops.ISZOps(missingInv).contains(vt.name)) {
+          missingInv = missingInv :+ vt.name
           r.error(t.component.identifier.pos, GumboCGen.toolName, s"${t.identifier}: ${p.arsitName}'s type ${vt.name} has no datatype invariant in C")
         }
         calls = calls :+ (if (p.presence) Call(s"${dInvGuardName(vt)}_u", argsOf(ISZ(p))) else Call(s"${dInvName(vt)}_u", argsOf(ISZ(p))))
@@ -880,6 +951,15 @@ import GumboCGen._
       r.error(t.component.identifier.pos, GumboCGen.toolName,
         s"${t.identifier}: ${l.leaf.get.kind} ${l.leaf.get.id} calls ${st"${(names, ", ")}".render}, which could not be generated")
     }
+    if (dropped.nonEmpty && !r.hasError) {
+      r.error(t.component.identifier.pos, GumboCGen.toolName, s"${t.identifier}: ${st"${(dropped, ", ")}".render} could not be generated")
+    }
+    // C names defined twice
+    checkNames(
+      (for (p <- leaves ++ guardPreds ++ aggs; n <- predNames(p)) yield n) ++
+        ISZ[String](s"${prefix}_PreState_Container_PS", s"${prefix}_PostState_Container_PS",
+          s"${prefix}_initialize_IEP_Post_Container", s"${prefix}_compute_CEP_Pre_Container", s"${prefix}_compute_CEP_Post_Container"),
+      t.identifier, t.component.identifier.pos, r)
     reporter.reports(r.messages)
     if (r.hasError) {
       reporter.error(t.component.identifier.pos, GumboCGen.toolName, s"${t.identifier} gets no C GUMBOX: see the errors above")

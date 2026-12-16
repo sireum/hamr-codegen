@@ -493,7 +493,8 @@ static inline void hamr_gx_nan(hamr_gx_ctx *cx, int32_t site, bool saw) {
  * calls.
  *   holds       the verdict, when error is HAMR_GX_OK
  *   clause      the first false clause, or the clause whose evaluation failed; NULL if it holds
- *               (and for INVALID_INPUT, whose site is the parameter's 1-based position)
+ *               (and for INVALID_INPUT, whose site is the invalid parameter's 1-based position,
+ *               an event's presence flag and payload counting as one parameter)
  *   nan_clause  the first clause, in evaluation order, with a NaN observation at nan_site (-1: none)
  * ------------------------------------------------------------------------------------------- */
 

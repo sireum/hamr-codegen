@@ -15,7 +15,9 @@ import org.sireum.message.{Position, Reporter}
   * "2b-3 design").  A-normal form: every operation into a fresh temporary, operands left to right;
   * a failing operation returns at once through hamr_gx_fail (no goto), so declarations with
   * initializers anywhere are valid C11 and C++17.  Every emitted function has the protocol
-  * `static bool f(hamr_gx_ctx *cx, <params>, <T> *out)`. */
+  * `static bool f(hamr_gx_ctx *cx, <params>, <T> *out)`; it marks `cx` and every parameter used (a
+  * body that cannot fail does not use `cx`, and a clause or function need not read every
+  * parameter: a presence-only clause on an event-data port, a GUMBO function's unused parameter). */
 object GumboCEmit {
 
   /** Where expressions read their inputs: a port's value `<inPort|outPort><port>`, its presence
@@ -172,6 +174,16 @@ object GumboCEmit {
 
   @pure def i64Lit(v: Z): String = {
     return if (v == GumboCTyping.int64Min) "INT64_MIN" else s"INT64_C($v)"
+  }
+
+  /** a C parameter declaration's name: what follows its last space or `*` */
+  @pure def paramName(decl: ST): String = {
+    val cis = conversions.String.toCis(decl.render)
+    var i = cis.size
+    while (i > 0 && cis(i - 1) != ' ' && cis(i - 1) != '*') {
+      i = i - 1
+    }
+    return conversions.String.fromCis(ops.ISZOps(cis).slice(i, cis.size))
   }
 
   @pure def localName(n: String): String = {
@@ -902,7 +914,7 @@ import GumboCEmit._
         return Some(CFun(
           st"$sig;",
           st"""$sig {
-              |  (void) cx; /* (a body that cannot fail does not use it) */
+              |  ${(for (n <- "cx" +: (for (p <- params) yield paramName(p))) yield st"(void) $n;", "\n")}
               |  ${(em.stmts, "\n")}
               |  *out = ${em.value};
               |  return true;
