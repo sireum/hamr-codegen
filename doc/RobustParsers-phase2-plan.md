@@ -84,7 +84,8 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   entries that begin with an attribute, where `verus_syn` starts the entry after it (step 3).
 - **Step 2 done (2026-12-15).** Own-grammar clauses, attributes on expressions, and Verus macros are `Opaque`
   regions with a kind. `RustParserSpikeTest` prints their numbers for the Verus corpus, and requires that each
-  clause entry is parsed or recorded and that the number of files with errors does not grow.
+  clause entry is parsed or recorded and that the number of files with errors does not grow. (The review found
+  skipped parts without a region, and that the test could not fail; see below.)
 - **Step 3 done (2026-12-15).** `assert` in all its forms, `assert forall`, `assume`, `reveal`, `hide`, `final`,
   `is`, `has`, `matches` with what continues it, `=~~=` and `!~~=`, bullet lists, triggers, and call-site
   `atomically`, with their scopes and bindings (the binders of step 6 for these constructs are done too). In the
@@ -102,11 +103,32 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   `opens_invariants`, `with`, and atomic specs, for functions, constants, `assume_specification`, loops, closures,
   assertions, and call-site `atomically`. `clauseRank` has each owner's clauses in order; one that is missing
   there, repeated, or misplaced is diagnosed and still recorded. Entries keep their attributes, and `ensures` the
-  triggers for all of it. The resolver models all of this now, atomic specs included: on the 16,400 files of
-  the four lists it covers, none of its variables is missing from ours, and the trees and scopes agree up to the
-  conventions above and the attribute form, which it does not read. Of 23,540 one-token edits of Verus code, 622
-  that Verus's parser rejects are accepted without a diagnostic (1,218 before). The other way round, we report a
-  stray `requires` inside a clause, which Verus's parser reads as a variable.
+  triggers for all of it. (The resolver shared a mistake with the parser about atomic specs; see below.)
+- **Review of steps 1–5 (2026-12-16)** by a fresh Claude subagent; report and tools are in the review archive
+  (`claude-review-phase2-steps1-5.md`, `review5-tools/`). All its findings were reproduced and fixed:
+  - *Scopes.* A `Scope` has the scopes it sees besides its parent (`sees`), instead of chains of parents that were
+    rebuilt for `ensures`, which crashed on some input and took quadratic time. As `builtin_macros` expands an
+    atomic spec, the clauses in its block see the parameters and permissions, its masks the parameters only, and
+    none of them the update. The iterator name of a `for` is bound (from step 6). `visibleScopes` in the index
+    answers what is visible where.
+  - *Damage.* A missing operand, type, comma, or `;` no longer takes the next clause or statement along. Atomic
+    specs, loops, and call-site `atomically` go on at the next clause keyword after damage, as functions did.
+  - *GUMBO ids* belong to the innermost entry around them, also before or after triggers and inside parentheses;
+    one that labels nothing is reported, in contracts inside bodies too.
+  - *Recorded.* Contracts in attributes of statements and expressions, or inside `cfg_attr`, the contents of
+    `broadcast group`, and the path of `assume_specification` are regions until steps 7 and 8.
+  - *Form and owner.* `Clause.form` says attribute or macro, and `context` always what the clause belongs to.
+  - *Names.* `by`, `with`, and the like are names where no clause can be, and forms Verus rejects are diagnosed.
+  - *Tests.* Four tests had required what Verus rejects and were corrected. The deletion grid has items with the
+    constructs of steps 3–5, and a new grid edits each token of a source with all of them: no id may disappear
+    without an error or a warning.
+- **How this is compared now.** The resolver (`orc3`) lists for each name in an expression the declarations
+  visible there, which does not depend on how either side arranges its scopes. On 16,265 files with 1.06 million
+  such names, both give the same declarations, except for `box` patterns and `verus!` inside `verus!`, which the
+  resolver does not read; nor does it read the attribute form. An independent dump of clauses agrees on the
+  55,925 clauses of the same files. Of 23,540 one-token edits of Verus code, 596 that Verus's parser rejects are
+  accepted without a diagnostic (1,218 before step 5). The other way round, we report a clause keyword where an
+  operand or type must be, which Verus's parser reads as a name.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.
@@ -187,5 +209,5 @@ The oracle cannot see everything the exit criterion claims yet; it gains, in thi
   the inventory's context column; each gets a negative fixture from the cited line, because the oracle
   cannot see them.
 
-The deletion grid (`RustParserUnitTest`) grows with each step: each new construct is added both as a
-damaged item and as the item or statement after one.
+The deletion grid (`RustParserUnitTest`) must grow with each step: each new construct is added both as a
+damaged item and as the item or statement after one. (Steps 1–5 had not done so; the review's fixes did.)

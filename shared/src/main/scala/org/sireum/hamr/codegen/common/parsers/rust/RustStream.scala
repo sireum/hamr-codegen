@@ -93,10 +93,45 @@ import org.sireum.hamr.codegen.common.parsers.{Span, TriviaKind}
     return nameable(i) && !beginsItem(i, verus)
   }
 
+  /** A word that starts a clause is at `k`, and not as a path segment (`invariant::Alignment`) or a member
+    * (`f.requires((x,))`). `by`, `with`, and `atomically` are ordinary names unless what follows can follow
+    * the clause. */
   @pure def isSpecKeyword(k: Z): B = {
     val t = tok(k)
-    // not a path segment (`invariant::Alignment`)
-    return t.kind == RustTokenKind.Ident && RustStream.isSpecWord(t.text) && !isP(k + 1, "::") && !isP(k - 1, "::")
+    if (t.kind != RustTokenKind.Ident || !RustStream.isSpecWord(t.text) || isP(k + 1, "::") || isP(k - 1, "::") || isP(k - 1, ".")) {
+      return F
+    }
+    val w = t.text
+    if (w == "by") {
+      return isP(k + 1, "(")
+    }
+    if (w == "atomically") {
+      return isP(k + 1, "(") || isP(k + 1, "|") || isId(k + 1, "loop")
+    }
+    if (w == "with") {
+      // (a group is a pattern with a type, not the arguments of a call)
+      return tok(k + 1).isIdentLike || isP(k + 1, "->") || isP(k + 1, "#") || isP(k + 1, "&") || (isP(k + 1, "(") && matchIdx(k + 1) > 0 && isP(matchIdx(k + 1) + 1, ":"))
+    }
+    return T
+  }
+
+  /** A clause keyword that is no name in a contract or the rest of a signature is at `k`: one of those whose
+    * entries are lists, so it ends an entry or a type even where an operand or the type is missing. */
+  @pure def isClauseWord(k: Z): B = {
+    return isSpecKeyword(k) && !isId(k, "by") && !isId(k, "with") && !isId(k, "atomically")
+  }
+
+  /** a line break is between token `k` and the one before it */
+  @pure def startsLine(k: Z): B = {
+    var i: Z = if (k > 0) tok(k - 1).span.end else 0
+    val end = tok(k).span.offset
+    while (i < end) {
+      if (toks.source.cis(i) == '\n') {
+        return T
+      }
+      i = i + 1
+    }
+    return k == 0
   }
 
   /** index past the attribute `#[…]` or `#![…]` at `i`, or `i` when there is none */
@@ -537,6 +572,15 @@ object RustStream {
   @pure def isItemWord(w: String, verus: B): B = {
     return w == "pub" || w == "use" || w == "mod" || w == "macro_rules" || w == "verus" || w == "assume_specification" ||
       isQualifierWord(w, verus) || isQualifiedItemWord(w)
+  }
+
+  /** the attribute `a` is `#[verus_spec…]`, also with a path before the name */
+  @pure def isVerusSpec(stream: RustStream, a: (Z, Z)): B = {
+    var k: Z = if (stream.isP(a._1 + 1, "!")) a._1 + 3 else a._1 + 2
+    while (k + 1 < a._2 && stream.isP(k + 1, "::")) {
+      k = k + 2
+    }
+    return k < a._2 && stream.isId(k, "verus_spec")
   }
 
   /** macros of the attribute form that hold Verus proof code in plain Rust (inventory §4.H) */

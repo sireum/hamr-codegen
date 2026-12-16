@@ -53,18 +53,22 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                         val synthetic: B)
 
 /** One comma-separated entry of a clause; `span` excludes its attributes (`#![verifier::proof_note(…)]`) and
-  * the trailing comma, `scope` holds the names bound in it, and `nodeOpt` is its tree. */
+  * the trailing comma, `scope` holds the names bound in it, and `nodeOpt` is its tree. An argument of `with`
+  * and a permission of an atomic spec have a mode (`tracked`) and the text of their type. */
 @datatype class ClauseEntry(val span: Span,
                             val attrs: ISZ[RustAttr],
+                            val mode: String,
+                            val typeText: String,
                             val scope: Z,
                             val nodeOpt: Option[SyntaxNode[RustNodeKind.Type]],
                             val gumboOpt: Option[GumboId],
                             val markerOpt: Option[String])
 
-/** A part after the entries of a clause: `when e`, `via e`, or an output `-> p: T` of `with`. */
+/** A part after the entries of a clause: `when e`, `via e`, or an output `-> p: T` of `with`; of the clause
+  * `atomically (u)`, the name in `type P` and the permissions before (`(`) and after (`->`) the arrow. */
 @datatype class ClausePart(val keyword: String, val keywordSpan: Span, val entry: ClauseEntry)
 
-/** A clause: its entries, the parts after them, and the triggers that apply to all of an `ensures`. The prover
+/** A clause: `form` is how it is written; its entries, the parts after them, and the triggers that apply to all of an `ensures`. The prover
   * of `by(p)`, the set of `opens_invariants`, and the name in `atomically (u)` are entries. `context` says what it belongs to and `ownerSpan` is the first word of that. */
 @datatype class Clause(val keyword: String,
                        val form: SpecForm.Type,
@@ -185,6 +189,17 @@ object ChainIndex {
 
 object RustIndex {
   @strictpure def bindingHash(scope: Z, name: String): Z = scope * 31 + name.hash
+
+  @pure def isLocal(k: BindingKind.Type): B = {
+    k match {
+      case BindingKind.Param => return F
+      case BindingKind.Return => return F
+      case BindingKind.WithInput => return F
+      case BindingKind.WithOutput => return F
+      case BindingKind.AtomicPerm => return F
+      case _ => return T
+    }
+  }
 }
 
 @datatype class RustIndex(val source: SourceText,
@@ -239,10 +254,11 @@ object RustIndex {
     return r.toIS
   }
 
-  /** every clause entry of function `fnPath` carrying GUMBO id `id`, in source order */
+  /** Every clause entry of function `fnPath` carrying GUMBO id `id`, with its keyword: of the function's contract,
+    * then of those inside it, each in source order. */
   @pure def gumboClauses(fnPath: String, id: String): ISZ[(String, ClauseEntry)] = {
     val r = Buffer.create[(String, ClauseEntry)]()
-    for (f <- fnsByPath(fnPath); c <- f.clauses; e <- c.entries) {
+    for (f <- fnsByPath(fnPath); c <- f.clauses ++ f.innerClauses; e <- c.entries) {
       e.gumboOpt match {
         case Some(g) if g.id == id => r.append((c.keyword, e))
         case _ =>
@@ -265,13 +281,26 @@ object RustIndex {
     return r
   }
 
-  /** Local bindings of the function(s) at path `p`, in source order, shadowed ones included: every one
-    * but the parameters and the names of return values, which only `ensures` see (`returnNames`). */
+  /** Local bindings of the function(s) at path `p`, in source order, shadowed ones included: those its
+    * body or the expressions of its contracts declare. Not the parameters, the arguments of `with`
+    * (`erasedArguments`), the permissions of an atomic spec, or the names of return values (`returnNames`). */
   @pure def locals(p: String): ISZ[Binding] = {
     var r = ISZ[Binding]()
     for (f <- fnsByPath(p)) {
       f.body match {
-        case Some(b) => r = r ++ (for (x <- b.bindings if x.kind != BindingKind.Param && x.kind != BindingKind.Return) yield x)
+        case Some(b) => r = r ++ (for (x <- b.bindings if RustIndex.isLocal(x.kind)) yield x)
+        case _ =>
+      }
+    }
+    return r
+  }
+
+  /** the erased inputs and outputs (`WithInput`, `WithOutput`) that a `with` gives the function(s) at path `p` */
+  @pure def erasedArguments(p: String): ISZ[Binding] = {
+    var r = ISZ[Binding]()
+    for (f <- fnsByPath(p)) {
+      f.body match {
+        case Some(b) => r = r ++ (for (x <- b.bindings if x.kind == BindingKind.WithInput || x.kind == BindingKind.WithOutput) yield x)
         case _ =>
       }
     }
@@ -313,6 +342,42 @@ object RustIndex {
             r.append(x)
           }
         case _ =>
+      }
+    }
+    return r.toIS
+  }
+
+  /** scopes by id, built once and in linear time (§4) */
+  @memoize def scopesById: ChainIndex = {
+    return ChainIndex.create(for (s <- allScopes) yield s.id)
+  }
+
+  @pure def scopeOf(id: Z): Option[Scope] = {
+    var i = scopesById.first(id)
+    while (i >= 0) {
+      if (allScopes(i).id == id) {
+        return Some(allScopes(i))
+      }
+      i = scopesById.nexts(i)
+    }
+    return None()
+  }
+
+  /** The scopes whose bindings are visible in scope `id`, the innermost first (§5.5): a name refers to the
+    * binding in the first of them that has it. A `let` is visible in all of its block or
+    * condition: also before it and in its own initializer. */
+  @pure def visibleScopes(id: Z): ISZ[Z] = {
+    val r = Buffer.create[Z]()
+    var next = id
+    while (next >= 0) {
+      scopeOf(next) match {
+        case Some(s) =>
+          r.append(s.id)
+          for (x <- s.sees) {
+            r.append(x)
+          }
+          next = s.parent
+        case _ => next = -1
       }
     }
     return r.toIS

@@ -432,16 +432,80 @@ object MarkerIndex {
     return markerIndex.at(offset)
   }
 
-  /** The GUMBO id comment of the entry spanning tokens `[i, e)`: the last id comment (with its
-    * description lines) in the entry's leading trivia, else the first one inside the entry
-    * (§5.4: these comments are recognized anywhere); and whether a marker line precedes it. */
-  @pure def gumboComment(i: Z, e: Z): (Option[GumboId], B) = {
-    val (lead, sawMarker) = gumboCommentIn(tok(i).triviaStart, tok(i).triviaEnd, T)
-    if (lead.nonEmpty || e <= i + 1) {
+  /** The GUMBO id comment of entry `e` (§5.4): the last id comment (with its description lines) before its
+    * expression, also before or between its attributes, else the first one inside it that is not in `inner`,
+    * the source ranges of the contracts inside it, whose labels are theirs; and whether a marker line precedes
+    * it. */
+  @pure def gumboComment(e: EntryHead, inner: ISZ[(Z, Z)]): (Option[GumboId], B) = {
+    val (lead, sawMarker) = gumboCommentIn(tok(e.first).triviaStart, tok(e.exprFirst).triviaEnd, T)
+    if (lead.nonEmpty || e.end <= e.exprFirst + 1) {
       return (lead, sawMarker)
     }
-    val (inner, _) = gumboCommentIn(tok(i + 1).triviaStart, tok(e - 1).triviaEnd, F)
-    return (inner, sawMarker)
+    var k = tok(e.exprFirst + 1).triviaStart
+    val end = tok(e.end - 1).triviaEnd
+    while (k < end) {
+      val tr = stream.toks.trivia(k)
+      if (tr.kind == TriviaKind.LineComment && !inRanges(inner, tr.span.offset) && RustItemParser.gumboIdOf(RustItemParser.lineCommentBody(stream.toks.source, tr)).nonEmpty) {
+        return (gumboCommentIn(k, end, F)._1, sawMarker)
+      }
+      k = k + 1
+    }
+    return (None(), sawMarker)
+  }
+
+  /** `offset` is in one of the disjoint ranges `rs`, which are in increasing order */
+  @pure def inRanges(rs: ISZ[(Z, Z)], offset: Z): B = {
+    // the first range that ends after the offset
+    var lo: Z = 0
+    var hi: Z = rs.size
+    while (lo < hi) {
+      val mid = (lo + hi) / 2
+      if (rs(mid)._2 <= offset) {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    return lo < rs.size && rs(lo)._1 <= offset
+  }
+
+  /** The source ranges of the contracts of closures, loops, and assertions inside entry `e`, disjoint and in
+    * order, where `heads` are all clauses of the item, by increasing keyword. */
+  @pure def innerContracts(e: EntryHead, heads: ISZ[ClauseHead]): ISZ[(Z, Z)] = {
+    // the first clause whose keyword is in the entry
+    var lo: Z = 0
+    var hi: Z = heads.size
+    while (lo < hi) {
+      val mid = (lo + hi) / 2
+      if (heads(mid).keyword <= e.first) {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    val r = Buffer.create[(Z, Z)]()
+    while (lo < heads.size && heads(lo).keyword < e.end) {
+      val h = heads(lo)
+      val start = tok(h.keyword).span.offset
+      val end = tok(clauseEnd(h) - 1).span.end
+      if (r.size > 0 && start < r.data(r.size - 1)._2) {
+        // a contract inside the one before it
+        val last = r.data(r.size - 1)
+        r.data(r.size - 1) = (last._1, if (end > last._2) end else last._2)
+      } else {
+        r.append((start, end))
+      }
+      lo = lo + 1
+    }
+    return r.toIS
+  }
+
+  /** the index after the last entry or part of clause `h` */
+  @pure def clauseEnd(h: ClauseHead): Z = {
+    if (h.parts.nonEmpty) {
+      return h.parts(h.parts.size - 1).entry.end
+    }
+    return if (h.entries.isEmpty) h.keyword + 1 else h.entries(h.entries.size - 1).end
   }
 
   /** GUMBO id comment among trivia `[a, b)`: the last one (`last`) or the first one, with the
@@ -502,53 +566,87 @@ object MarkerIndex {
   }
 
   def entryOf(e: EntryHead, gumboOpt: Option[GumboId]): ClauseEntry = {
-    val sp = spanOf(e.exprFirst, e.end)
-    return ClauseEntry(span = sp, attrs = for (a <- e.attrs) yield attrAt(a), scope = e.scope, nodeOpt = e.nodeOpt, gumboOpt = gumboOpt, markerOpt = markerAt(sp.offset))
+    // (an entry that is missing is right after what precedes it)
+    val sp: Span = if (e.end > e.exprFirst || e.exprFirst == 0) spanOf(e.exprFirst, e.end) else Span(tok(e.exprFirst - 1).span.end, 0)
+    return ClauseEntry(span = sp, attrs = for (a <- e.attrs) yield attrAt(a), mode = e.mode, typeText = if (e.typ._2 > e.typ._1) textOf(e.typ._1, e.typ._2) else "", scope = e.scope, nodeOpt = e.nodeOpt, gumboOpt = gumboOpt, markerOpt = markerAt(sp.offset))
   }
 
-  /** The clauses `heads` with their GUMBO ids and markers (§5.4). A synthetic id labels the entries
-    * after it until the next id or marker line. */
-  def clausesOf(heads: ISZ[ClauseHead]): ISZ[Clause] = {
+  /** The clauses `heads` with their GUMBO ids and markers (§5.4), where `all` are all clauses of the item. A
+    * synthetic id labels the entries after it until the next id or marker line. The offsets of the labels that
+    * belong to an entry, or were warned about, are added to `done`. */
+  def clausesOf(heads: ISZ[ClauseHead], all: ISZ[ClauseHead], done: Buffer[Z]): ISZ[Clause] = {
     val r = Buffer.create[Clause]()
     for (h <- heads) {
       val entries = Buffer.create[ClauseEntry]()
       var active: Option[GumboId] = None()
       for (e <- h.entries) {
-        val (gOpt, sawMarker) = gumboComment(e.first, e.end)
+        val inner = innerContracts(e, all)
+        val (gOpt, sawMarker) = gumboComment(e, inner)
         if (sawMarker) {
           active = None()
         }
         val g: Option[GumboId] = gOpt match {
           case Some(gid) =>
             active = if (gid.synthetic) Some(gid) else None()
+            done.append(gid.idSpan.offset)
             gOpt
           case _ => active
         }
         // an entry has one id: any other comment in front of or inside it labels nothing
-        for (l <- labelsIn(tok(e.first).triviaStart, tok(e.end - 1).triviaEnd)) {
+        for (l <- labelsIn(tok(e.first).triviaStart, tok(e.end - 1).triviaEnd) if !inRanges(inner, l.idSpan.offset)) {
           val isOwn: B = gOpt match {
             case Some(own) => own.idSpan == l.idSpan
             case _ => F
           }
           if (!isOwn) {
+            done.append(l.idSpan.offset)
             warnLabel(l, "has no clause entry of its own")
           }
         }
         entries.append(entryOf(e, g))
       }
-      // an id comment after the last entry labels nothing
-      var after: Z = if (h.entries.isEmpty) h.keyword + 1 else h.entries(h.entries.size - 1).end
-      if (isP(after, ",")) {
-        after = after + 1
-      }
-      for (l <- labelsIn(tok(after).triviaStart, tok(after).triviaEnd)) {
-        warnLabel(l, "has no clause entry after it")
-      }
       val parts: ISZ[ClausePart] = for (q <- h.parts) yield ClausePart(keyword = tok(q.keyword).text, keywordSpan = tok(q.keyword).span, entry = entryOf(q.entry, None()))
-      r.append(Clause(keyword = tok(h.keyword).text, triggers = h.triggers, parts = parts, form = if (h.context == ClauseContext.Attribute) SpecForm.Attribute else SpecForm.Macro,
-        context = h.context, ownerSpan = tok(h.owner).span, keywordSpan = tok(h.keyword).span, entries = entries.toIS))
+      r.append(Clause(keyword = tok(h.keyword).text, form = if (h.inAttr) SpecForm.Attribute else SpecForm.Macro, context = h.context,
+        ownerSpan = tok(h.owner).span, keywordSpan = tok(h.keyword).span, triggers = h.triggers, entries = entries.toIS, parts = parts))
     }
     return r.toIS
+  }
+
+  /** Warn about the labels in the contracts of the item with header `h` (in Verus or not) and clauses `heads` that no entry has
+    * and that are not in `done`: one before a first clause keyword, after a last entry, or on a part labels
+    * nothing. Other comments in a body are no labels. */
+  def warnOrphans(h: ItemHead, verus: B, heads: ISZ[ClauseHead], done: ISZ[Z]): Unit = {
+    // the tokens of the attributes that are contracts, of the header, and of the contracts in the body up to
+    // the token after each, in order; disjoint after merging
+    val ranges = Buffer.create[(Z, Z)]()
+    def add(a: Z, b: Z): Unit = {
+      if (ranges.size > 0 && a < ranges.data(ranges.size - 1)._2) {
+        val last = ranges.data(ranges.size - 1)
+        ranges.data(ranges.size - 1) = (last._1, if (b > last._2) b else last._2)
+      } else if (b > a) {
+        ranges.append((a, b))
+      }
+    }
+    for (a <- h.attrs if RustStream.isVerusSpec(stream, a)) {
+      add(a._1 + 1, a._2)
+    }
+    if (verus) {
+      add(h.keyword + 1, if (h.bodyOpen >= 0) h.bodyOpen + 1 else h.end)
+    }
+    for (c <- heads) {
+      val e = clauseEnd(c)
+      add(c.keyword + 1, if (e < h.end) e + 1 else e)
+    }
+    val sorted = ops.ISZOps(done).sortWith((x: Z, y: Z) => x < y)
+    var i: Z = 0
+    for (r <- ranges.toIS; l <- labelsIn(tok(r._1).triviaStart, tok(r._2 - 1).triviaEnd)) {
+      while (i < sorted.size && sorted(i) < l.idSpan.offset) {
+        i = i + 1
+      }
+      if (i >= sorted.size || sorted(i) != l.idSpan.offset) {
+        warnLabel(l, "labels no clause entry")
+      }
+    }
   }
 
   /** GUMBOX / contracts.rs doc ids in the leading trivia of token `i`, owned by `owner` */
@@ -745,12 +843,18 @@ object MarkerIndex {
     val unc = uncertain || (hasBody && stream.matchIdx(h.bodyOpen) < 0)
     val close: Z = if (h.bodyOpen >= 0) stream.closeOf(h.bodyOpen, h.end) else h.end
     val bodySpanOpt: Option[Span] = if (hasBody) Some(spanOf(h.bodyOpen, stream.skipTree(h.bodyOpen, h.end))) else None()
+    val labels = Buffer.create[Z]()
+    val ownClauses = clausesOf(for (c <- br.clauses if c.isItemClause) yield c, br.clauses, labels)
+    val innerClauses = clausesOf(for (c <- br.clauses if !c.isItemClause) yield c, br.clauses, labels)
+    if (h.kind == RustItemKind.Fn || h.kind == RustItemKind.AssumeSpecification || h.kind == RustItemKind.Const || h.kind == RustItemKind.Static) {
+      warnOrphans(h = h, verus = verus, heads = br.clauses, done = labels.toIS)
+    }
     // a constant without an initializer, or an item of another kind, has a body only for its clauses
     val hasResult = h.kind == RustItemKind.Fn || br.nodeOpt.nonEmpty || br.scopes.nonEmpty
     val base = RustItem(kind = h.kind, name = name, path = path, span = spanOf(start, h.end), nameSpanOpt = nameSpanOpt,
       vis = if (h.vis._2 > h.vis._1) textOf(h.vis._1, h.vis._2) else "", attrs = attrs.toIS, qualifiers = quals,
       params = for (r <- h.params) yield param(r._1, r._2, verus), retText = if (h.ret._2 > h.ret._1) textOf(h.ret._1, h.ret._2) else "", bodySpanOpt = bodySpanOpt,
-      clauses = clausesOf(for (c <- br.clauses if c.isItemClause) yield c), innerClauses = clausesOf(for (c <- br.clauses if !c.isItemClause) yield c), fields = ISZ(), selfType = "", traitOpt = None(), children = ISZ(), inVerus = verus,
+      clauses = ownClauses, innerClauses = innerClauses, fields = ISZ(), selfType = "", traitOpt = None(), children = ISZ(), inVerus = verus,
       uncertain = unc, body = if (hasResult) Some(br) else None())
     if (h.bodyOpen >= 0 && (h.kind == RustItemKind.Struct || h.kind == RustItemKind.Union || h.kind == RustItemKind.Enum)) {
       val (diags, regs) = RustBodyParser.memberTypesAt(stream = stream, open = h.bodyOpen, end = h.end, isEnum = h.kind == RustItemKind.Enum,
