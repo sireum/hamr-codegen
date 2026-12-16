@@ -215,6 +215,30 @@ object GumboCGen {
         |  hamr_gx_result r_;
         |};
         |
+        |/* The site lookups, in C++: the C runtime's (hamr_gx_error_site, hamr_gx_nan_observation) are
+        | * static inline, a different function in each translation unit, which an inline function with
+        | * external linkage such as describe may not call (the one-definition rule). */
+        |inline const hamr_gx_site *findSite(const hamr_gx_site *ss, std::uint32_t n, std::uint32_t id) {
+        |  for (std::uint32_t i = 0; i < n; i++) {
+        |    if (ss[i].id == id) {
+        |      return &ss[i];
+        |    }
+        |  }
+        |  return nullptr;
+        |}
+        |
+        |/* where a result's error happened (nullptr if unknown, or for an invalid input) */
+        |inline const hamr_gx_site *errorSite(const Result &r) {
+        |  return r.clause() != nullptr ? findSite(r.clause()->sites, r.clause()->n_sites, r.site()) : nullptr;
+        |}
+        |
+        |/* where a result's first NaN observation happened (nullptr if none or unknown) */
+        |inline const hamr_gx_site *nanObservation(const Result &r) {
+        |  return r.nanClause() != nullptr && r.nanSite() >= 0
+        |    ? findSite(r.nanClause()->nan_sites, r.nanClause()->n_nan_sites, static_cast<std::uint32_t>(r.nanSite()))
+        |    : nullptr;
+        |}
+        |
         |/* a site as <file>:<line>:<column> (<what>) */
         |inline std::string describe(const hamr_gx_site &s) {
         |  return std::string(s.file) + ":" + std::to_string(s.line) + ":" + std::to_string(s.column) + " (" + s.what + ")";
@@ -233,7 +257,7 @@ object GumboCGen {
         |      s += " is false";
         |    } else {
         |      s += " failed: " + std::string(to_string(r.error()));
-        |      const hamr_gx_site *e = hamr_gx_error_site(r.clause(), r.site());
+        |      const hamr_gx_site *e = errorSite(r);
         |      if (e != nullptr) {
         |        s += " at " + describe(*e);
         |      }
@@ -241,7 +265,7 @@ object GumboCGen {
         |  }
         |  if (r.nanSite() >= 0) {
         |    s += "; a NaN was observed";
-        |    const hamr_gx_site *n = hamr_gx_nan_observation(r.nanClause(), r.nanSite());
+        |    const hamr_gx_site *n = nanObservation(r);
         |    if (n != nullptr) {
         |      s += " at " + describe(*n);
         |    }
@@ -318,22 +342,29 @@ import GumboCGen._
       }
     }
     exprTypes = invRoots
+    val typeErrors0 = reporter.errors.size
     val portable = GumboCTypes.generate(aadlTypes = aadlTypes, symbolTable = symbolTable, maxStringSize = maxStringSize,
       extraTypes = ISZ(), exprTypes = invRoots, exprString = F, reporter = reporter)
     val defined: ISZ[String] = for (t <- portable.types) yield t.name
     invTypes = for (t <- portable.types if ops.ISZOps(arsitSet).contains(t.name)) yield t
-    val inv: Option[(ST, ST, ST)] = if (invTypes.isEmpty) None() else Some(invariants(portable.stringCapacity))
+    // a types header with errors (a C name generated twice) breaks every file that includes it
+    val typesOk = reporter.errors.size == typeErrors0
+    val inv: Option[(ST, ST, ST)] = if (invTypes.isEmpty || !typesOk) None() else Some(invariants(portable.stringCapacity))
     var threads = ISZ[ThreadFiles]()
     var skipped = ISZ[ST]()
-    // two thread paths can mangle to one prefix (`a_b.t`, `a.b_t`): neither gets files
-    val accepted: ISZ[AadlThread] = for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) yield t
-    val prefixes: ISZ[String] = for (t <- accepted) yield threadPrefix(t)
+    // two thread paths can mangle to one prefix (`a_b.t`, `a.b_t`), or to prefixes that differ only
+    // in case (`pp.t`, `PP.t`: the include guards are upper case, and on a case-insensitive file
+    // system the files coincide): neither gets files
+    val accepted: ISZ[AadlThread] =
+      if (typesOk) for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) yield t
+      else ISZ()
+    val prefixes: ISZ[String] = for (t <- accepted) yield ops.StringOps(threadPrefix(t)).toLower
     for (i <- accepted.indices) {
       val t = accepted(i)
       val others: ISZ[String] = for (j <- accepted.indices if j != i && prefixes(j) == prefixes(i)) yield st"${(accepted(j).path, ".")}".render
       if (others.nonEmpty) {
         reporter.error(t.component.identifier.pos, GumboCGen.toolName,
-          s"${st"${(t.path, ".")}".render} and ${st"${(others, ", ")}".render} would both be the C GUMBOX files ${prefixes(i)}_gumbox.*: neither gets a C GUMBOX")
+          s"${st"${(t.path, ".")}".render} and ${st"${(others, ", ")}".render} would both be the C GUMBOX files ${threadPrefix(t)}_gumbox.* (ignoring case): neither gets a C GUMBOX")
         skipped = skipped :+ st"${(t.path, ".")}: none (its C names clash with another thread's)"
       } else {
         val before = reporter.errors.size
@@ -348,6 +379,11 @@ import GumboCGen._
     for (t <- symbolTable.getThreads() if !ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
       skipped = skipped :+ st"${(t.path, ".")}: none (outside the C GUMBOX profile, reported)"
     }
+    if (!typesOk) {
+      for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
+        skipped = skipped :+ st"${(t.path, ".")}: none (the portable types have errors, reported)"
+      }
+    }
     // devices: arsit's GumboX covers them, the C GUMBOX does not yet
     for (d <- symbolTable.getDevices() if ops.ISZOps(symbolTable.annexClauseInfos.get(d.path).getOrElse(ISZ())).exists((i: AnnexClauseInfo) => i.isInstanceOf[GclAnnexClauseInfo])) {
       reporter.warn(d.component.identifier.pos, GumboCGen.toolName,
@@ -359,8 +395,16 @@ import GumboCGen._
     val r2 = Reporter.create
     val header = GumboCTypes.generate(aadlTypes = aadlTypes, symbolTable = symbolTable, maxStringSize = maxStringSize,
       extraTypes = ISZ(), exprTypes = exprTypes, exprString = usesString, reporter = r2)
+    var newErrors: B = F
     for (m <- r2.messages if !ops.ISZOps(reporter.messages).contains(m)) {
       reporter.reports(ISZ(m))
+      newErrors = newErrors || m.isError
+    }
+    if (newErrors) {
+      for (f <- threads) {
+        skipped = skipped :+ st"${(f.path, ".")}: none (the portable types have errors, reported)"
+      }
+      threads = ISZ()
     }
     val summary =
       st"""C GUMBOX: ${threads.size} thread(s) with contracts, ${invOk.size} datatype invariant(s)
@@ -376,6 +420,15 @@ import GumboCGen._
       invariantsSource = inv.map((p: (ST, ST, ST)) => p._2),
       invariantsCppHeader = inv.map((p: (ST, ST, ST)) => p._3),
       threads = threads)
+  }
+
+  /** the errors of a file's generation: the generator's own, the emitter's and its normalizer's */
+  def errorCount(r: Reporter, em: GumboCEmitter): Z = {
+    return r.errors.size + em.reporter.errors.size + em.nz.reporter.errors.size
+  }
+
+  def allMessages(r: Reporter, em: GumboCEmitter): ISZ[org.sireum.message.Message] = {
+    return em.nz.reporter.messages ++ em.reporter.messages ++ r.messages
   }
 
   /** where a model type is declared */
@@ -626,9 +679,11 @@ import GumboCGen._
     * element in index order (a fixed array's size, arsit's first check, always holds in C). A type
     * whose clauses do not generate, or that holds one that does not, gets none: an error says why. */
   def invariants(capacity: Z): (ST, ST, ST) = {
+    // Slang stores a copy of a mutable argument: the emitter's normalizer and reporter are its own,
+    // so every normalization goes through `em.nz` (one NaN-site numbering per file) and every
+    // diagnostic is collected from `r` (the generator's), `em.reporter` and `em.nz.reporter`
     val r = Reporter.create
-    val nz = GumboCNormalizer(r)
-    val em = GumboCEmitter(aadlTypes, capacity, nz, r)
+    val em = GumboCEmitter(aadlTypes, capacity, GumboCNormalizer(Reporter.create), Reporter.create)
     var leaves = ISZ[Pred]()
     var dinvs = ISZ[(AadlType, ISZ[Pred])]()
     for (t <- invTypes) {
@@ -644,8 +699,8 @@ import GumboCGen._
             value = if (byPtr(vty)) "(*value)" else "value", aggByPtr = F, payloadPresent = F)
           for (i <- g.annex.invariants) {
             val name = s"hamr_gx_${GumboCTypes.mangle(t.classifier)}_${methodName(i.id)}_Invariant"
-            val before = r.messages.size
-            nz.normalize(i.exp, ctx) match {
+            val before = errorCount(r, em)
+            em.nz.normalize(i.exp, ctx) match {
               case Some(n) =>
                 em.function(s"${name}_e", value.decls, n, env, T, None()) match {
                   case Some(f) =>
@@ -654,7 +709,7 @@ import GumboCGen._
                 }
               case _ => ok = F
             }
-            if (!ok && !ops.ISZOps(ops.ISZOps(r.messages).drop(before)).exists((m: org.sireum.message.Message) => m.isError)) {
+            if (!ok && errorCount(r, em) == before) {
               r.error(i.exp.posOpt, GumboCGen.toolName, s"the invariant ${i.id} of ${t.name} could not be generated")
             }
           }
@@ -667,7 +722,15 @@ import GumboCGen._
     }
     val fs0 = em.functions(symbolTable, store)
     // a type fails with a clause calling a failed function, and with a field or element type that failed
-    var failed: ISZ[String] = for (d <- dinvs if ops.ISZOps(d._2).exists((p: Pred) => em.callsFailed(p.leaf.get.body.callees, fs0))) yield d._1.name
+    var failed = ISZ[String]()
+    for (d <- dinvs; p <- d._2 if em.callsFailed(p.leaf.get.body.callees, fs0)) {
+      val names: ISZ[String] = for (q <- p.leaf.get.body.callees if ops.ISZOps(fs0.failed).contains(q)) yield st"${(q, "::")}".render
+      r.error(typePos(d._1), GumboCGen.toolName,
+        s"${d._1.name} has no datatype invariant in C: its invariant ${p.leaf.get.id} calls ${st"${(names, ", ")}".render}, which could not be generated")
+      if (!ops.ISZOps(failed).contains(d._1.name)) {
+        failed = failed :+ d._1.name
+      }
+    }
     for (t <- invTypes if !ops.ISZOps(dinvs).exists((d: (AadlType, ISZ[Pred])) => d._1.name == t.name)) {
       failed = failed :+ t.name
     }
@@ -688,15 +751,15 @@ import GumboCGen._
       }
     }
     // a C name defined twice: no invariant generates (the file would not compile)
-    val errorsBefore = r.errors.size
+    val errorsBefore = errorCount(r, em)
     checkNames(
       (for (d <- dinvs; p <- d._2; n <- predNames(p)) yield n) ++
         (for (d <- dinvs; n <- ISZ(dInvName(d._1), s"${dInvName(d._1)}_u", dInvGuardName(d._1), s"${dInvGuardName(d._1)}_u")) yield n),
       "the datatype invariants", None(), r)
-    if (r.errors.size > errorsBefore) {
+    if (errorCount(r, em) > errorsBefore) {
       failed = for (t <- invTypes) yield t.name
     }
-    reporter.reports(r.messages)
+    reporter.reports(allMessages(r, em))
     val good: ISZ[(AadlType, ISZ[Pred])] = for (d <- dinvs if !ops.ISZOps(failed).contains(d._1.name)) yield d
     invOk = for (d <- good) yield d._1.name
     val goodLeaves: ISZ[Pred] = for (d <- good; p <- d._2) yield p
@@ -882,9 +945,11 @@ import GumboCGen._
 
   /** A thread's predicates and containers, or none if any part fails (reported). */
   def thread(t: AadlThread, capacity: Z, defined: ISZ[String]): Option[ThreadFiles] = {
+    // Slang stores a copy of a mutable argument: the emitter's normalizer and reporter are its own,
+    // so every normalization goes through `em.nz` (one NaN-site numbering per file) and every
+    // diagnostic is collected from `r` (the generator's), `em.reporter` and `em.nz.reporter`
     val r = Reporter.create
-    val nz = GumboCNormalizer(r)
-    val em = GumboCEmitter(aadlTypes, capacity, nz, r)
+    val em = GumboCEmitter(aadlTypes, capacity, GumboCNormalizer(Reporter.create), Reporter.create)
     val prefix = threadPrefix(t)
     val owner = st"${(t.path, ".")}".render
     val gOpt: Option[GclAnnexClauseInfo] = symbolTable.annexClauseInfos.get(t.path) match {
@@ -990,7 +1055,7 @@ import GumboCGen._
     def norm(e: AST.Exp, clause: Clause.Type): Option[NExp] = {
       gOpt match {
         case Some(g) =>
-          val n = nz.normalize(e, GumboCNorm.threadCtx(t, g, aadlTypes, store, clause))
+          val n = em.nz.normalize(e, GumboCNorm.threadCtx(t, g, aadlTypes, store, clause))
           if (n.isEmpty) {
             dropped = dropped :+ s"the clause at ${e.posOpt.map((p: org.sireum.message.Position) => s"line ${p.beginLine}").getOrElse("?")}"
           }
@@ -1233,7 +1298,7 @@ import GumboCGen._
       r.error(t.component.identifier.pos, GumboCGen.toolName,
         s"${t.identifier}: ${l.leaf.get.kind} ${l.leaf.get.id} calls ${st"${(names, ", ")}".render}, which could not be generated")
     }
-    if (dropped.nonEmpty && !r.hasError) {
+    if (dropped.nonEmpty && errorCount(r, em) == 0) {
       r.error(t.component.identifier.pos, GumboCGen.toolName, s"${t.identifier}: ${st"${(dropped, ", ")}".render} could not be generated")
     }
     // C names defined twice
@@ -1242,8 +1307,8 @@ import GumboCGen._
         ISZ[String](s"${prefix}_PreState_Container_PS", s"${prefix}_PostState_Container_PS",
           s"${prefix}_initialize_IEP_Post_Container", s"${prefix}_compute_CEP_Pre_Container", s"${prefix}_compute_CEP_Post_Container"),
       t.identifier, t.component.identifier.pos, r)
-    reporter.reports(r.messages)
-    if (r.hasError) {
+    reporter.reports(allMessages(r, em))
+    if (errorCount(r, em) > 0) {
       reporter.error(t.component.identifier.pos, GumboCGen.toolName, s"${t.identifier} gets no C GUMBOX: see the errors above")
       return None()
     }

@@ -183,19 +183,26 @@ object GumboCTypes {
     return if (max > 0) max else maxStringSize
   }
 
-  /** The C identifiers a generated type defines: its typedef name, its `_eq` and `_valid`
-    * helpers, and an enum's literal constants. */
+  /** The C identifiers a generated type defines: its typedef name, its `_eq` and `_valid` helpers
+    * (and `_has_nan`, the NaN observation helper of a record or array holding a float), and an
+    * enum's literal constants. */
   @pure def definedNames(t: AadlType): ISZ[String] = {
     val n = cName(t)
     val lits: ISZ[String] = t match {
       case e: EnumType => for (v <- e.values) yield s"${n}_${mangle(ISZ(v))}"
       case _ => ISZ()
     }
-    return ISZ(n, s"${n}_eq", s"${n}_valid") ++ lits
+    // a record or array holding a float may get a NaN observation helper (GumboCEmitter.nanHelpers)
+    val nan: ISZ[String] = t match {
+      case _: RecordType if containsFloat(t) => ISZ(s"${n}_has_nan")
+      case _: ArrayType if containsFloat(t) => ISZ(s"${n}_has_nan")
+      case _ => ISZ()
+    }
+    return ISZ(n, s"${n}_eq", s"${n}_valid") ++ lits ++ nan
   }
 
   /** Generation-time errors for generated C names that would collide: any two identifiers the
-    * generated types define (type names, `_eq`/`_valid` helpers, enum literals), a type name in a
+    * generated types define (type names, `_eq`/`_valid`/`_has_nan` helpers, enum literals), a type name in a
     * family of the runtime's helpers, and two fields of one record with the same C name. */
   def checkNames(types: ISZ[AadlType], reporter: Reporter): Unit = {
     var owner: Map[String, String] = Map.empty
