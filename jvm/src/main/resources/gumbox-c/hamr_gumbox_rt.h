@@ -498,11 +498,48 @@ static inline void hamr_gx_nan(hamr_gx_ctx *cx, int32_t site, bool saw) {
  *   nan_clause  the first clause, in evaluation order, with a NaN observation at nan_site (-1: none)
  * ------------------------------------------------------------------------------------------- */
 
+/* A site of a generated file: an error site (`kind` one of the HAMR_GX_ERR_* names without the
+ * prefix, e.g. "DIV_BY_ZERO") or a NaN observation site (`kind` "NAN"), with its source position
+ * (`file` is the model file's name, without its directory; line and column 0 if unknown) and what
+ * fails or is observed there. */
+typedef struct hamr_gx_site {
+  uint32_t id;
+  const char *kind;
+  const char *file;
+  uint32_t line;
+  uint32_t column;
+  const char *what;
+} hamr_gx_site;
+
 typedef struct hamr_gx_clause {
-  const char *owner; /* the thread's or the datatype's name */
-  const char *kind;  /* e.g. "compute assume", "invariant" */
-  const char *id;    /* the clause's id */
+  const char *owner;                /* the thread's or the datatype's name */
+  const char *kind;                 /* e.g. "compute assume", "invariant" */
+  const char *id;                   /* the clause's id */
+  const hamr_gx_site *sites;        /* the error sites of the clause's file */
+  uint32_t n_sites;
+  const hamr_gx_site *nan_sites;    /* the NaN observation sites of the clause's file */
+  uint32_t n_nan_sites;
 } hamr_gx_clause;
+
+static inline const hamr_gx_site *hamr_gx_find_site(const hamr_gx_site *ss, uint32_t n, uint32_t id) {
+  for (uint32_t i = 0; i < n; i++) {
+    if (ss[i].id == id) {
+      return &ss[i];
+    }
+  }
+  return NULL;
+}
+
+/* where a result's error happened: its site in the failing clause's file (NULL if unknown, or
+ * for INVALID_INPUT, which has no clause) */
+static inline const hamr_gx_site *hamr_gx_error_site(const hamr_gx_clause *c, uint32_t site) {
+  return c != NULL ? hamr_gx_find_site(c->sites, c->n_sites, site) : NULL;
+}
+
+/* where a result's first NaN observation happened (NULL if none or unknown) */
+static inline const hamr_gx_site *hamr_gx_nan_observation(const hamr_gx_clause *c, int32_t site) {
+  return c != NULL && site >= 0 ? hamr_gx_find_site(c->nan_sites, c->n_nan_sites, (uint32_t) site) : NULL;
+}
 
 typedef struct hamr_gx_result {
   bool holds;

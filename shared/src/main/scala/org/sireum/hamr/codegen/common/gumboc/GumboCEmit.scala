@@ -186,6 +186,43 @@ object GumboCEmit {
     return conversions.String.fromCis(ops.ISZOps(cis).slice(i, cis.size))
   }
 
+  /** an operation's Slang symbol, for a site's description */
+  @pure def opSymbol(op: Op.Type): String = {
+    op match {
+      case Op.Add => return "+"
+      case Op.Sub => return "-"
+      case Op.Mul => return "*"
+      case Op.Div => return "/"
+      case Op.Rem => return "%"
+      case Op.Neg => return "unary -"
+      case Op.BitAnd => return "&"
+      case Op.BitOr => return "|"
+      case Op.BitXor => return "|^"
+      case Op.BitNot => return "~"
+      case Op.Shl => return "<<"
+      case Op.Shr => return ">>"
+      case Op.Ushr => return ">>>"
+      case Op.Lt => return "<"
+      case Op.Le => return "<="
+      case Op.Gt => return ">"
+      case Op.Ge => return ">="
+      case Op.Eq => return "=="
+      case Op.Ne => return "!="
+      case Op.Ieq => return "==="
+      case Op.Ine => return "=!="
+      case Op.Equiv => return "==="
+      case Op.Inequiv => return "=!="
+      case Op.Not => return "!"
+      case Op.And => return "&"
+      case Op.Or => return "|"
+      case Op.Xor => return "|^"
+      case Op.Imply => return "->:"
+      case Op.CondAnd => return "&&"
+      case Op.CondOr => return "||"
+      case Op.CondImply => return "-->:"
+    }
+  }
+
   @pure def localName(n: String): String = {
     return s"l_${GumboCTypes.mangle(ISZ(n))}"
   }
@@ -602,7 +639,7 @@ import GumboCEmit._
       case _ => return None()
     }
     val values: ISZ[ST] = for (a <- args) yield a.value
-    val stmts: ISZ[ST] = stmtsOf(args) ++ nanObservation(o.nanSite, o.args, values, o.posOpt, s"${o.op}")
+    val stmts: ISZ[ST] = stmtsOf(args) ++ nanObservation(o.nanSite, o.args, values, o.posOpt, s"${opSymbol(o.op)} reads a float's bits")
     val t0: CTy = o.args(0).ty
     val p = prefix(t0)
     val a: ST = values(0)
@@ -618,7 +655,7 @@ import GumboCEmit._
       val n = fresh()
       var ss = stmts :+ st"int64_t $n;"
       divisor match {
-        case Some(d) => ss = ss :+ check(st"$d != 0", "DIV_BY_ZERO", o.posOpt, s"${o.op} by zero")
+        case Some(d) => ss = ss :+ check(st"$d != 0", "DIV_BY_ZERO", o.posOpt, s"${opSymbol(o.op)} by zero")
         case _ =>
       }
       // leaving int64_t: a value Slang has (Z_LIMIT) unless the type's own bounds both lie within
@@ -640,14 +677,14 @@ import GumboCEmit._
             if (name == "add") st"(uint64_t) ${values(0)} > $hi - (uint64_t) ${values(1)}"
             else st"(uint64_t) ${values(0)} > $hi / (uint64_t) ${values(1)}"
           ss = ss :+ check(st"!(${values(0)} > 0 && ${values(1)} > 0 && $past)", "TYPE_RANGE", o.posOpt,
-            s"${o.op} past the maximum of ${st"${(nw.name, ".")}".render}")
+            s"${opSymbol(o.op)} past the maximum of ${st"${(nw.name, ".")}".render}")
         case _ =>
       }
-      ss = ss :+ check(st"hamr_z_$name($args2, &$n)", overflow, o.posOpt, s"${o.op} beyond int64_t")
+      ss = ss :+ check(st"hamr_z_$name($args2, &$n)", overflow, o.posOpt, s"${opSymbol(o.op)} beyond int64_t")
       o.ty match {
         case nw: CTy.NonWrapped =>
           ss = ss :+ check(st"hamr_in_range_i64($n, ${i64Lit(nw.lo)}, ${i64Lit(nw.hi)})", "TYPE_RANGE", o.posOpt,
-            s"${o.op} outside ${st"${(nw.name, ".")}".render}")
+            s"${opSymbol(o.op)} outside ${st"${(nw.name, ".")}".render}")
         case _ =>
       }
       return Some(Em(ss, st"$n"))
@@ -666,7 +703,7 @@ import GumboCEmit._
             case Some(ct) =>
               val n = fresh()
               return Some(Em(stmts ++ ISZ(st"$ct $n;",
-                check(st"hamr_${p}_$name($a, $b, &$n)", "DIV_BY_ZERO", o.posOpt, s"${o.op} by zero")), st"$n"))
+                check(st"hamr_${p}_$name($a, $b, &$n)", "DIV_BY_ZERO", o.posOpt, s"${opSymbol(o.op)} by zero")), st"$n"))
             case _ => return None()
           }
         case _ => return zArith(name, st"$a, $b", Some(b))
@@ -809,7 +846,7 @@ import GumboCEmit._
       case _ => return err(c.posOpt, s"conversions.${c.from}.${c.method} is not in the C GUMBOX's conversion table")
     }
     val a = argEm.value
-    val stmts = argEm.stmts ++ nanObservation(c.nanSite, ISZ(c.arg), ISZ(a), c.posOpt, s"${c.from}.${c.method}")
+    val stmts = argEm.stmts ++ nanObservation(c.nanSite, ISZ(c.arg), ISZ(a), c.posOpt, s"${c.from}.${c.method} reads a float's bits")
     def total(exp: ST): Option[Em] = {
       val n = fresh()
       return Some(Em(stmts :+ st"${tgt.cType} $n = $exp;", st"$n"))

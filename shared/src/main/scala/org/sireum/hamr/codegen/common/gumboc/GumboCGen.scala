@@ -132,7 +132,8 @@ object GumboCGen {
   }
 
   /** A thread's files: `<prefix>_gumbox.h` and `.c`, and the C++ facade `<prefix>_gumbox.hpp`. */
-  @datatype class ThreadFiles(val path: IdPath, val prefix: String, val header: ST, val source: ST, val cppHeader: ST)
+  @datatype class ThreadFiles(val path: IdPath, val prefix: String, val header: ST, val source: ST, val cppHeader: ST,
+                              val predicates: Z, val clauses: Z)
 
   /** The model's C GUMBOX: the portable types, the C++ facade's common header `hamr_gumbox.hpp`, the
     * datatype invariants (if any type has one, with their C++ facade), and the files of each thread
@@ -143,7 +144,8 @@ object GumboCGen {
                         val invariantsHeader: Option[ST],
                         val invariantsSource: Option[ST],
                         val invariantsCppHeader: Option[ST],
-                        val threads: ISZ[ThreadFiles])
+                        val threads: ISZ[ThreadFiles],
+                        val summary: ST)
 
   val invariantsName: String = "hamr_gumbox_invariants"
 
@@ -154,6 +156,7 @@ object GumboCGen {
         |#define HAMR_GUMBOX_HPP
         |
         |#include <cstdint>
+        |#include <string>
         |#include "hamr_gumbox_types.h"
         |
         |namespace hamr::gumbox {
@@ -211,6 +214,41 @@ object GumboCGen {
         | private:
         |  hamr_gx_result r_;
         |};
+        |
+        |/* a site as <file>:<line>:<column> (<what>) */
+        |inline std::string describe(const hamr_gx_site &s) {
+        |  return std::string(s.file) + ":" + std::to_string(s.line) + ":" + std::to_string(s.column) + " (" + s.what + ")";
+        |}
+        |
+        |/* a result in words: which clause is false or failed, where, and where a NaN was observed */
+        |inline std::string describe(const Result &r) {
+        |  std::string s;
+        |  if (r.error() == Error::InvalidInput) {
+        |    s = "invalid input: parameter " + std::to_string(r.site()) + " is outside its type";
+        |  } else if (r.holds()) {
+        |    s = "holds";
+        |  } else {
+        |    s = std::string(clauseKind(r.clause())) + " " + clauseId(r.clause()) + " of " + clauseOwner(r.clause());
+        |    if (r.ok()) {
+        |      s += " is false";
+        |    } else {
+        |      s += " failed: " + std::string(to_string(r.error()));
+        |      const hamr_gx_site *e = hamr_gx_error_site(r.clause(), r.site());
+        |      if (e != nullptr) {
+        |        s += " at " + describe(*e);
+        |      }
+        |    }
+        |  }
+        |  if (r.nanSite() >= 0) {
+        |    s += "; a NaN was observed";
+        |    const hamr_gx_site *n = hamr_gx_nan_observation(r.nanClause(), r.nanSite());
+        |    if (n != nullptr) {
+        |      s += " at " + describe(*n);
+        |    }
+        |    s += " in " + std::string(clauseKind(r.nanClause())) + " " + clauseId(r.nanClause()) + " (the verdict may differ from the JVM's)";
+        |  }
+        |  return s;
+        |}
         |
         |} // namespace hamr::gumbox
         |
@@ -274,7 +312,7 @@ import GumboCGen._
       GumboCTypes.outsideProfile(t) match {
         case Some(why) =>
           if (datatypeAnnex(t).nonEmpty) {
-            reporter.warn(None(), GumboCGen.toolName, s"${t.name} uses $why, outside the C GUMBOX profile: it has no datatype invariant in C")
+            reporter.warn(typePos(t), GumboCGen.toolName, s"${t.name} uses $why, outside the C GUMBOX profile: it has no datatype invariant in C")
           }
         case _ => invRoots = invRoots :+ t
       }
@@ -286,6 +324,7 @@ import GumboCGen._
     invTypes = for (t <- portable.types if ops.ISZOps(arsitSet).contains(t.name)) yield t
     val inv: Option[(ST, ST, ST)] = if (invTypes.isEmpty) None() else Some(invariants(portable.stringCapacity))
     var threads = ISZ[ThreadFiles]()
+    var skipped = ISZ[ST]()
     // two thread paths can mangle to one prefix (`a_b.t`, `a.b_t`): neither gets files
     val accepted: ISZ[AadlThread] = for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) yield t
     val prefixes: ISZ[String] = for (t <- accepted) yield threadPrefix(t)
@@ -295,12 +334,19 @@ import GumboCGen._
       if (others.nonEmpty) {
         reporter.error(t.component.identifier.pos, GumboCGen.toolName,
           s"${st"${(t.path, ".")}".render} and ${st"${(others, ", ")}".render} would both be the C GUMBOX files ${prefixes(i)}_gumbox.*: neither gets a C GUMBOX")
+        skipped = skipped :+ st"${(t.path, ".")}: none (its C names clash with another thread's)"
       } else {
+        val before = reporter.errors.size
         thread(t, portable.stringCapacity, defined) match {
           case Some(f) => threads = threads :+ f
           case _ =>
+            skipped = skipped :+ (if (reporter.errors.size > before) st"${(t.path, ".")}: none (generation errors, reported)"
+            else st"${(t.path, ".")}: none (no contracts to check)")
         }
       }
+    }
+    for (t <- symbolTable.getThreads() if !ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
+      skipped = skipped :+ st"${(t.path, ".")}: none (outside the C GUMBOX profile, reported)"
     }
     // devices: arsit's GumboX covers them, the C GUMBOX does not yet
     for (d <- symbolTable.getDevices() if ops.ISZOps(symbolTable.annexClauseInfos.get(d.path).getOrElse(ISZ())).exists((i: AnnexClauseInfo) => i.isInstanceOf[GclAnnexClauseInfo])) {
@@ -316,7 +362,13 @@ import GumboCGen._
     for (m <- r2.messages if !ops.ISZOps(reporter.messages).contains(m)) {
       reporter.reports(ISZ(m))
     }
+    val summary =
+      st"""C GUMBOX: ${threads.size} thread(s) with contracts, ${invOk.size} datatype invariant(s)
+          |  ${(for (f <- threads) yield st"${(f.path, ".")}: ${f.predicates} predicates, ${f.clauses} clauses (${f.prefix}_gumbox.*)", "\n")}
+          |  ${(skipped, "\n")}"""
+    reporter.info(None(), GumboCGen.toolName, summary.render)
     return Files(
+      summary = summary,
       types = header.header,
       stringCapacity = header.stringCapacity,
       cppHeader = GumboCGen.cppCommon,
@@ -324,6 +376,14 @@ import GumboCGen._
       invariantsSource = inv.map((p: (ST, ST, ST)) => p._2),
       invariantsCppHeader = inv.map((p: (ST, ST, ST)) => p._3),
       threads = threads)
+  }
+
+  /** where a model type is declared */
+  @pure def typePos(t: AadlType): Option[org.sireum.message.Position] = {
+    t.container match {
+      case Some(c) => return c.identifier.pos
+      case _ => return None()
+    }
   }
 
   @pure def threadPrefix(t: AadlThread): String = {
@@ -506,9 +566,59 @@ import GumboCGen._
     return p.leaf.map((l: Leaf) => st"extern const hamr_gx_clause ${p.name}_clause;")
   }
 
-  @pure def clauseDef(p: Pred): Option[ST] = {
+  /** a clause's descriptor, with its file's site tables (`tables`: their four initializers) */
+  @pure def clauseDef(p: Pred, tables: ST): Option[ST] = {
     return p.leaf.map((l: Leaf) =>
-      st"""const hamr_gx_clause ${p.name}_clause = {"${cString(l.owner)}", "${l.kind}", "${cString(l.id)}"};""")
+      st"""const hamr_gx_clause ${p.name}_clause = {"${cString(l.owner)}", "${l.kind}", "${cString(l.id)}", $tables};""")
+  }
+
+  /** a position's file name, without its directory (generated code names no machine's paths) */
+  @pure def fileName(uriOpt: Option[String]): String = {
+    uriOpt match {
+      case Some(u) =>
+        val cis = conversions.String.toCis(u)
+        var i = cis.size
+        while (i > 0 && cis(i - 1) != '/' && cis(i - 1) != '\\') {
+          i = i - 1
+        }
+        return conversions.String.fromCis(ops.ISZOps(cis).slice(i, cis.size))
+      case _ => return ""
+    }
+  }
+
+  /** a site table's entries, each id once */
+  @pure def siteEntries(sites: ISZ[SiteInfo]): ISZ[ST] = {
+    var seen = ISZ[Z]()
+    var r = ISZ[ST]()
+    for (si <- sites if !ops.ISZOps(seen).contains(si.id)) {
+      seen = seen :+ si.id
+      val (f, l, c): (String, Z, Z) = si.posOpt match {
+        case Some(q) => (fileName(q.uriOpt), q.beginLine, q.beginColumn)
+        case _ => ("", 0, 0)
+      }
+      r = r :+ st"""{${si.id}u, "${si.kind}", "${cString(f)}", ${l}u, ${c}u, "${cString(si.what)}"}"""
+    }
+    return r
+  }
+
+  /** A file's site tables (`<base>_sites`, `<base>_nan_sites`) and the initializers that refer to
+    * them in its clauses' descriptors. */
+  @pure def siteTables(base: String, em: GumboCEmitter): (ST, ST) = {
+    val es = siteEntries(em.sites)
+    val ns = siteEntries(em.nanSites)
+    @strictpure def table(name: String, xs: ISZ[ST], what: String): ST =
+      if (xs.isEmpty) st""
+      else
+        st"""/* $what */
+            |static const hamr_gx_site $name[] = {
+            |  ${(xs, ",\n")}
+            |};"""
+    val esRef: ST = if (es.isEmpty) st"NULL, 0u" else st"${base}_sites, ${es.size}u"
+    val nsRef: ST = if (ns.isEmpty) st"NULL, 0u" else st"${base}_nan_sites, ${ns.size}u"
+    return (
+      st"""${table(s"${base}_sites", es, "the error sites of this file (a result's site)")}
+          |${table(s"${base}_nan_sites", ns, "the NaN observation sites of this file (a result's nan_site)")}""",
+      st"$esRef, $nsRef")
   }
 
   /** The datatype invariants: `hamr_gx_D_Inv_<T>` per type of arsit's set, recursive (PLAN.md, 2c0):
@@ -571,7 +681,7 @@ import GumboCGen._
           case _ => ISZ()
         }
         for (f <- inner if ops.ISZOps(failed).contains(f.name) && !ops.ISZOps(failed).contains(d._1.name)) {
-          reporter.error(None(), GumboCGen.toolName, s"${d._1.name} has no datatype invariant in C: the invariant of ${f.name}, which it holds, could not be generated")
+          reporter.error(typePos(d._1), GumboCGen.toolName, s"${d._1.name} has no datatype invariant in C: the invariant of ${f.name}, which it holds, could not be generated")
           failed = failed :+ d._1.name
           changed = T
         }
@@ -697,7 +807,7 @@ import GumboCGen._
           |
           |#endif /* HAMR_GUMBOX_INVARIANTS_H */
           |"""
-    val source = file(st"""#include "$invariantsName.h"""", goodLeaves, fs, em, protos, defs, pubDefs, ISZ())
+    val source = file("hamr_gx_invariants", st"""#include "$invariantsName.h"""", goodLeaves, fs, em, protos, defs, pubDefs, ISZ())
     // the C++ facade
     var cpp = ISZ[ST]()
     for (d <- good) {
@@ -742,14 +852,17 @@ import GumboCGen._
 
   /** A file's source: its clauses' descriptors, NaN helpers, GUMBO functions and clause bodies, then
     * the `_u` forms, the public forms and `extra` (container wrappers). */
-  def file(includes: ST, leaves: ISZ[Pred], fs: Functions, em: GumboCEmitter, protos: ISZ[ST], defs: ISZ[ST],
+  def file(base: String, includes: ST, leaves: ISZ[Pred], fs: Functions, em: GumboCEmitter, protos: ISZ[ST], defs: ISZ[ST],
            pubDefs: ISZ[ST], extra: ISZ[ST]): ST = {
     val nanRoots: ISZ[AadlType] = (for (p <- leaves; t <- p.leaf.get.body.nanTypes) yield t) ++ (for (ts <- fs.nanTypes; t <- ts) yield t)
+    val tables = siteTables(base, em)
     return (
       st"""/* Do not edit: generated by HAMR codegen (the C GUMBOX). */
           |$includes
           |
-          |${(for (p <- leaves; c <- clauseDef(p).toIS) yield c, "\n")}
+          |${tables._1}
+          |
+          |${(for (p <- leaves; c <- clauseDef(p, tables._2).toIS) yield c, "\n")}
           |
           |${(em.nanHelpers(nanRoots), "\n\n")}
           |
@@ -1276,7 +1389,8 @@ import GumboCGen._
           |
           |#endif
           |"""
-    return Some(ThreadFiles(t.path, prefix, header, file(includes, leaves, fs, em, protos, defs, pubDefs, wrappers), cppHeader))
+    return Some(ThreadFiles(t.path, prefix, header, file(prefix, includes, leaves, fs, em, protos, defs, pubDefs, wrappers), cppHeader,
+      preds.size + wrappers.size, leaves.size))
   }
 }
 
