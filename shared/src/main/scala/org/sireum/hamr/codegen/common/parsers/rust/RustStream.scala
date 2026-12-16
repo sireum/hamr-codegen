@@ -47,6 +47,29 @@ import org.sireum.hamr.codegen.common.parsers.{Span, TriviaKind}
     return toks.source.text(spanOf(a, b))
   }
 
+  /** The path or type in the tokens `[a, b)`, written the same whatever its spaces and comments are: a space is
+    * after a comma, between two words, inside braces, and around `as`, `for`, `=`, `+`, and `->` only. */
+  @pure def nameText(a: Z, b: Z): String = {
+    val r = Buffer.create[String]()
+    var i = a
+    while (i < b) {
+      val t = tok(i)
+      val text: String = if (t.kind == RustTokenKind.Ident || t.kind == RustTokenKind.Punct) t.text else toks.source.text(t.span)
+      if (i > a) {
+        val p = tok(i - 1)
+        val words = p.kind != RustTokenKind.Punct && t.kind != RustTokenKind.Punct
+        val apart = t.isIdent("as") || t.isIdent("for") || p.isIdent("as") || p.isIdent("for") || isP(i, "=") || isP(i - 1, "=") || isP(i, "+") || isP(i - 1, "+") || isP(i, "->") || isP(i - 1, "->")
+        val braces = (isP(i - 1, "{") && !isP(i, "}")) || (isP(i, "}") && !isP(i - 1, "{"))
+        if (words || apart || braces || isP(i - 1, ",") || isP(i - 1, ";") || (isP(i - 1, ":") && !isP(i, ":"))) {
+          r.append(" ")
+        }
+      }
+      r.append(text)
+      i = i + 1
+    }
+    return st"${(r.toIS, "")}".render
+  }
+
   @pure def isOpener(i: Z): B = {
     return RustItemParser.isOpener(tok(i))
   }
@@ -93,12 +116,12 @@ import org.sireum.hamr.codegen.common.parsers.{Span, TriviaKind}
     return nameable(i) && !beginsItem(i, verus)
   }
 
-  /** A word that starts a clause is at `k`, and not as a path segment (`invariant::Alignment`) or a member
-    * (`f.requires((x,))`). `by`, `with`, and `atomically` are ordinary names unless what follows can follow
+  /** A word that starts a clause is at `k`, and not as a path segment (`invariant::Alignment`, unlike the entry
+    * of `ensures ::core::f()`) or a member (`f.requires((x,))`). `by`, `with`, and `atomically` are ordinary names unless what follows can follow
     * the clause. */
   @pure def isSpecKeyword(k: Z): B = {
     val t = tok(k)
-    if (t.kind != RustTokenKind.Ident || !RustStream.isSpecWord(t.text) || isP(k + 1, "::") || isP(k - 1, "::") || isP(k - 1, ".")) {
+    if (t.kind != RustTokenKind.Ident || !RustStream.isSpecWord(t.text) || (isP(k + 1, "::") && tok(k + 1).span.offset == t.span.end) || isP(k - 1, "::") || isP(k - 1, ".")) {
       return F
     }
     val w = t.text
@@ -575,13 +598,14 @@ object RustStream {
       isQualifierWord(w, verus) || isQualifiedItemWord(w)
   }
 
-  /** the attribute `a` is `#[verus_spec…]`, also with a path before the name */
-  @pure def isVerusSpec(stream: RustStream, a: (Z, Z)): B = {
+  /** the index after `verus_spec` in the attribute `a` (`#[verus_spec…]`, also with a path before the name), which
+    * is the opener of its contract or the `]`; -1 for another attribute */
+  @pure def verusSpecEnd(stream: RustStream, a: (Z, Z)): Z = {
     var k: Z = if (stream.isP(a._1 + 1, "!")) a._1 + 3 else a._1 + 2
     while (k + 1 < a._2 && stream.isP(k + 1, "::")) {
       k = k + 2
     }
-    return k < a._2 && stream.isId(k, "verus_spec")
+    return if (k < a._2 && stream.isId(k, "verus_spec")) k + 1 else -1
   }
 
   /** macros of the attribute form that hold Verus proof code in plain Rust (inventory §4.H) */
@@ -735,6 +759,8 @@ object RustStream {
 @datatype class ItemHead(val kind: RustItemKind.Type,
                          /** a transparent `verus! { … }` block */
                          val verusBlock: B,
+                         /** something unexpected is before its keyword */
+                         val isDamaged: B,
                          val attrs: ISZ[(Z, Z)],
                          val vis: (Z, Z),
                          val quals: ISZ[(Z, Z)],
@@ -746,7 +772,11 @@ object RustStream {
                          val paramsClose: Z,
                          /** the whole parameters, as ranges inside them */
                          val params: ISZ[(Z, Z)],
+                         /** the generic parameters, from the `<` past the `>` */
+                         val generics: (Z, Z),
                          val retOpt: Option[ReturnHead],
+                         /** the type of a constant, or what a type alias stands for */
+                         val typ: (Z, Z),
                          /** an impl's trait and self type */
                          val implTrait: (Z, Z),
                          val implSelf: (Z, Z),

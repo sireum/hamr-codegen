@@ -25,6 +25,52 @@ object RustItemParser {
   val broadcastRank: Z = 7
   val modeRank: Z = 8
 
+  /** an attribute of one word that neither removes nor rewrites what it is on (not `cfg`, `derive`, which adds
+    * items, counts as one, or `rustc_intrinsic`, which stands for a body) */
+  @pure def isInertAttr(w: String): B = {
+    w match {
+      case "allow" => return T
+      case "expect" => return T
+      case "warn" => return T
+      case "deny" => return T
+      case "forbid" => return T
+      case "deprecated" => return T
+      case "must_use" => return T
+      case "doc" => return T
+      case "inline" => return T
+      case "cold" => return T
+      case "no_mangle" => return T
+      case "unsafe" => return T
+      case "export_name" => return T
+      case "link_section" => return T
+      case "link" => return T
+      case "link_name" => return T
+      case "repr" => return T
+      case "derive" => return T
+      case "non_exhaustive" => return T
+      case "track_caller" => return T
+      case "target_feature" => return T
+      case "used" => return T
+      case "path" => return T
+      case "macro_use" => return T
+      case "macro_export" => return T
+      case "automatically_derived" => return T
+      case "feature" => return T
+      case "no_std" => return T
+      case "no_main" => return T
+      case "no_implicit_prelude" => return T
+      case "crate_name" => return T
+      case "crate_type" => return T
+      case "recursion_limit" => return T
+      case "type_length_limit" => return T
+      case "verifier" => return T
+      case "verus_verify" => return T
+      case "via_fn" => return T
+      case "trigger" => return T
+      case _ => return F
+    }
+  }
+
   /** the place of the qualifier `w` in the order before a function */
   @pure def qualifierRank(w: String): Z = {
     w match {
@@ -253,7 +299,7 @@ object RustItemParser {
     val unclosedSorted = ops.ISZOps(unclosed).sortWith((x: (Z, Z), y: (Z, Z)) => x._1 < y._1)
     val p = RustItemParser(stream = RustStream.create(toks, m, unclosedSorted), markerIndex = MarkerIndex.create(markers), reporter = reporter,
       limits = limits, covered = covered.toIS, unclosed = unclosedSorted, errors = 0, warnings = 0, opaque = 0, docIds = Buffer.create[GumboDocId](),
-      regions = regions, scopeCount = 0)
+      fileAttrs = Buffer.create[RustAttr](), regions = regions, scopeCount = 0)
     // unmatched delimiters: reported once each
     for (u <- unclosed) {
       val t = toks.tokens(u._1)
@@ -268,8 +314,9 @@ object RustItemParser {
       val from = toks.tokens(u._2).span.offset
       p.regions.append(Region(RegionKind.Uncertain, Span(from, t.span.end - from), st"unmatched '${t.text}'".render))
     }
-    val items = p.parseItems(start = 0, end = n - 1, modPath = ISZ(), container = RustItemKind.Module, verus = F, uncertain = F, depth = 0)
-    return RustIndex(source = toks.source, tokens = toks, items = items, markers = markers, placeholders = meta.placeholders,
+    p.innerAttrs(0, n - 1, p.fileAttrs)
+    val items = p.parseItems(start = 0, end = n - 1, modPath = ISZ(), container = RustItemKind.Module, verus = F, uncertain = F, isOpen = F, depth = 0)
+    return RustIndex(source = toks.source, tokens = toks, attrs = p.fileAttrs.toIS, items = items, markers = markers, placeholders = meta.placeholders,
       headers = meta.headers,
       docIds = p.docIds.toIS, lexErrors = toks.errorCount, parseErrors = p.errors, opaqueMacroCalls = p.opaque,
       regions = p.regions.toIS)
@@ -351,6 +398,8 @@ object MarkerIndex {
                              /** comments that label nothing; not errors */
                              var warnings: Z,
                              var opaque: Z,
+                             /** the inner attributes at the head of the file, and of `verus!` blocks in it */
+                             val fileAttrs: Buffer[RustAttr],
                              val docIds: Buffer[GumboDocId],
                              val regions: Buffer[Region],
                              var scopeCount: Z) {
@@ -667,14 +716,16 @@ object MarkerIndex {
     // the tokens of the attributes that are contracts, of the header, and of the contracts in the body up to
     // the token after each, in order; disjoint after merging
     val ranges = Buffer.create[(Z, Z)]()
-    for (a <- h.attrs if RustStream.isVerusSpec(stream, a)) {
+    for (a <- h.attrs if RustStream.verusSpecEnd(stream, a) >= 0) {
       addRange(ranges, a._1 + 1, a._2)
     }
     if (verus) {
-      addRange(ranges, h.keyword + 1, if (h.bodyOpen >= 0) h.bodyOpen + 1 else h.end)
+      addRange(ranges, h.keyword + 1, if (h.bodyOpen >= 0) h.bodyOpen + 1 else if (h.init._2 > h.init._1) h.init._1 else h.end)
     }
     for (c <- heads) {
-      val e = clauseEnd(c)
+      // up to the token after the contract, also after a trailing comma
+      val end = clauseEnd(c)
+      val e: Z = if (end < h.end && isP(end, ",")) end + 1 else end
       addRange(ranges, c.keyword + 1, if (e < h.end) e + 1 else e)
     }
     // the labels of nested items are theirs
@@ -811,8 +862,7 @@ object MarkerIndex {
   }
 
   def variantOf(v: VariantHead): RustVariant = {
-    val shape: RustShape.Type = if (v.open < 0) RustShape.Unit else if (isP(v.open, "(")) RustShape.Tuple else RustShape.Struct
-    return RustVariant(name = tok(v.name).text, shape = shape, fields = fieldsOf(v.fields), discriminantOpt = if (v.value._2 > v.value._1) Some(spanOf(v.value._1, v.value._2)) else None(),
+    return RustVariant(name = tok(v.name).text, shape = shapeOf(v.open), fields = fieldsOf(v.fields), discriminantOpt = if (v.value._2 > v.value._1) Some(spanOf(v.value._1, v.value._2)) else None(),
       span = spanOf(v.all._1, v.all._2), nameSpan = tok(v.name).span)
   }
 
@@ -823,8 +873,9 @@ object MarkerIndex {
   }
 
   /** Parse the items in `[start, end)`, which are in an item of kind `container` (`Module` also for a file, and
-    * `Fn` for any block). */
-  def parseItems(start: Z, end: Z, modPath: ISZ[String], container: RustItemKind.Type, verus: B, uncertain: B, depth: Z): ISZ[RustItem] = {
+    * `Fn` for any block). With `isOpen`, an attribute around them can be a macro or a `cfg` that rewrites or removes
+    * them (see `checkItem`). */
+  def parseItems(start: Z, end: Z, modPath: ISZ[String], container: RustItemKind.Type, verus: B, uncertain: B, isOpen: B, depth: Z): ISZ[RustItem] = {
     if (depth > limits.maxNesting) {
       // §4: a documented nesting limit; deeper input is one opaque region, never a stack overflow
       error(start, s"Item nesting deeper than ${limits.maxNesting}")
@@ -832,13 +883,19 @@ object MarkerIndex {
       return ISZ()
     }
     val items = Buffer.create[RustItem]()
-    var i = start
+    // the inner attributes at the head are the container's
+    var i = innerAttrsEnd(start, end)
+    val open = isOpen || canRewrite(attrRanges(start, i))
     while (i < end && tok(i).kind != RustTokenKind.Eof) {
       val attrsEnd = stream.attrsEnd(i, end)
-      if (isP(attrsEnd, ";") && attrsEnd < end) {
-        error(attrsEnd, "Expected an item, found ';'")
-        regions.append(Region(RegionKind.Recovered, spanOf(attrsEnd, attrsEnd + 1), "item"))
-        i = attrsEnd + 1
+      if (i < end && isP(i, ";")) {
+        error(i, "Expected an item, found ';'")
+        regions.append(Region(RegionKind.Recovered, spanOf(i, i + 1), "item"))
+        i = i + 1
+      } else if (i < end && isP(i, "}")) {
+        // the closer of something around an item here that lost its own, which is diagnosed
+        regions.append(Region(RegionKind.Recovered, spanOf(i, i + 1), "item"))
+        i = i + 1
       } else if (attrsEnd >= end || tok(attrsEnd).kind == RustTokenKind.Eof) {
         // only (inner) attributes are left
         i = end
@@ -848,23 +905,75 @@ object MarkerIndex {
         reportAll(br.diagnostics)
         addRegions(br.regions)
         if (h.verusBlock) {
-          // verus! { … } is transparent: its items join this level, in Verus mode
+          // verus! { … } is transparent: its items join this level, in Verus mode. `verus!` reads them as free items,
+          // also in an impl or trait, while `verus_impl!` and `verus_trait_impl!` read members of an impl.
+          if (modPath.isEmpty) {
+            innerAttrs(h.bodyOpen + 1, stream.closeOf(h.bodyOpen, end), fileAttrs)
+          }
           for (vi <- parseItems(start = h.bodyOpen + 1, end = stream.closeOf(h.bodyOpen, end), modPath = modPath,
-            container = if (container == RustItemKind.Fn) RustItemKind.Module else container, verus = T,
-            uncertain = uncertain || stream.matchIdx(h.bodyOpen) < 0, depth = depth + 1)) {
+            container = if (isId(h.bodyOpen - 2, "verus")) RustItemKind.Module else RustItemKind.Impl, verus = T,
+            uncertain = uncertain || stream.matchIdx(h.bodyOpen) < 0, isOpen = open || canRewrite(h.attrs), depth = depth + 1)) {
             items.append(vi)
           }
         } else {
           // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
           // never presented as exact
-          checkItem(h = h, br = br, container = container, verus = verus)
-          val item = itemOf(h = h, br = br, start = i, end = end, modPath = modPath, verus = verus, uncertain = uncertain, depth = depth)
+          checkItem(h = h, br = br, container = container, verus = verus, isOpen = open || canRewrite(h.attrs))
+          val item = itemOf(h = h, br = br, start = i, end = end, modPath = modPath, verus = verus, uncertain = uncertain, isOpen = open || canRewrite(h.attrs), depth = depth)
           items.append(if (!item.uncertain && itemUncertain(i, h.end)) item(uncertain = T) else item)
         }
         i = h.end
       }
     }
     return items.toIS
+  }
+
+  /** index past the inner attributes at `i` */
+  @pure def innerAttrsEnd(i: Z, end: Z): Z = {
+    var k = i
+    while (k < end && isP(k, "#") && isP(k + 1, "!") && stream.attrEnd(k, end) > k) {
+      k = stream.attrEnd(k, end)
+    }
+    return k
+  }
+
+  /** the token ranges of the attributes in `[a, b)` */
+  @pure def attrRanges(a: Z, b: Z): ISZ[(Z, Z)] = {
+    val r = Buffer.create[(Z, Z)]()
+    var k = a
+    var n = stream.attrEnd(k, b)
+    while (n > k) {
+      r.append((k, n))
+      k = n
+      n = stream.attrEnd(k, b)
+    }
+    return r.toIS
+  }
+
+  /** add the inner attributes at `i`, the first token in a file or in braces, to `r`, and check them */
+  def innerAttrs(i: Z, end: Z, r: Buffer[RustAttr]): Unit = {
+    val e = innerAttrsEnd(i, end)
+    if (e > i) {
+      reportAll(RustBodyParser.checkAttrsAt(stream, i, e, limits))
+      for (a <- attrRanges(i, e)) {
+        r.append(attrAt(a))
+      }
+    }
+  }
+
+  /** One of the attributes `as` is a `cfg` or can be a macro, which can remove or rewrite what it is on. Rust's and
+    * Verus's own that do not are known by name. */
+  @pure def canRewrite(as: ISZ[(Z, Z)]): B = {
+    for (a <- as) {
+      val k: Z = if (isP(a._1 + 1, "!")) a._1 + 3 else a._1 + 2
+      val w = tok(k).text
+      val inert: B = if (isP(k + 1, "::")) w == "verifier" || w == "verus" || w == "rustfmt" || w == "clippy" || w == "diagnostic"
+        else RustItemParser.isInertAttr(w)
+      if (!inert && RustStream.verusSpecEnd(stream, a) < 0) {
+        return T
+      }
+    }
+    return F
   }
 
   /** the attribute in the token range `a` */
@@ -881,17 +990,20 @@ object MarkerIndex {
 
   /** The item with header `h`, starting at token `start`, its members and nested items included.
     * `br` is what `itemAt` found in it: scopes, bindings, clauses, and its body or initializer. */
-  def itemOf(h: ItemHead, br: BodyResult, start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, depth: Z): RustItem = {
+  def itemOf(h: ItemHead, br: BodyResult, start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, isOpen: B, depth: Z): RustItem = {
     val attrs = Buffer.create[RustAttr]()
     for (a <- h.attrs) {
       attrs.append(attrAt(a))
+    }
+    if (h.bodyOpen >= 0 && (h.kind == RustItemKind.Module || h.kind == RustItemKind.Impl || h.kind == RustItemKind.Trait || h.kind == RustItemKind.ExternBlock)) {
+      innerAttrs(h.bodyOpen + 1, stream.closeOf(h.bodyOpen, h.end), attrs)
     }
     val quals = Buffer.create[String]()
     var mode: String = ""
     var publish: String = ""
     var isBroadcast = F
     for (q <- h.quals) {
-      val text: String = if (isId(q._1, "extern") && q._2 > q._1 + 1) st"extern ${textOf(q._1 + 1, q._2)}".render else textOf(q._1, q._2)
+      val text: String = if (isId(q._1, "extern") && q._2 > q._1 + 1) st"extern ${textOf(q._1 + 1, q._2)}".render else stream.nameText(q._1, q._2)
       val rank = RustItemParser.qualifierRank(tok(q._1).text)
       if (rank == RustItemParser.publishRank) {
         publish = text
@@ -903,17 +1015,21 @@ object MarkerIndex {
         quals.append(text)
       }
     }
+    if (h.kind == RustItemKind.Static && isId(h.keyword + 1, "mut")) {
+      quals.append("mut")
+    }
     val retOpt: Option[RustReturn] = h.retOpt match {
       case Some(r) => Some(returnOf(r))
       case _ => None()
     }
     val isTarget = h.kind == RustItemKind.AssumeSpecification && h.parts.nonEmpty
     val named = h.name >= 0 && h.kind != RustItemKind.MacroCall
-    val name: String = if (named) tok(h.name).text else if (h.kind == RustItemKind.MacroCall) textOf(h.keyword, h.name + 1) else if (isTarget) textOf(h.parts(0)._1, h.parts(0)._2) else ""
+    val name: String = if (named) tok(h.name).text else if (h.kind == RustItemKind.MacroCall) textOf(h.keyword, h.name + 1) else if (isTarget) stream.nameText(h.parts(0)._1, h.parts(0)._2) else ""
     val path: ISZ[String] = if (name == "") modPath else modPath :+ name
     val nameSpanOpt: Option[Span] = if (named) Some(tok(h.name).span) else if (isTarget) Some(spanOf(h.parts(0)._1, h.parts(0)._2)) else None()
     val hasBody = h.bodyOpen >= 0 && isP(h.bodyOpen, "{")
-    val unc = uncertain || (hasBody && stream.matchIdx(h.bodyOpen) < 0)
+    // (a list of members can end before what matches its opener, see `memberClose`)
+    val unc = uncertain || h.isDamaged || (hasBody && (stream.matchIdx(h.bodyOpen) < 0 || stream.matchIdx(h.bodyOpen) >= h.end))
     val close: Z = if (h.bodyOpen >= 0) stream.closeOf(h.bodyOpen, h.end) else h.end
     val bodySpanOpt: Option[Span] = if (hasBody) Some(spanOf(h.bodyOpen, stream.skipTree(h.bodyOpen, h.end))) else None()
     val labels = Buffer.create[Z]()
@@ -922,54 +1038,58 @@ object MarkerIndex {
     if (h.kind == RustItemKind.Fn || h.kind == RustItemKind.AssumeSpecification || h.kind == RustItemKind.Const || h.kind == RustItemKind.Static) {
       warnOrphans(h = h, verus = verus, heads = br.clauses, items = br.itemRanges, done = labels.toIS)
     }
+    val headStart: Z = if (h.vis._2 > h.vis._1) h.vis._1 else if (h.quals.nonEmpty) h.quals(0)._1 else h.keyword
     // a constant without an initializer, or an item of another kind, has a body only for its clauses
     val hasResult = h.kind == RustItemKind.Fn || br.nodeOpt.nonEmpty || br.scopes.nonEmpty
     val base = RustItem(kind = h.kind, name = name, path = path, span = spanOf(start, h.end), nameSpanOpt = nameSpanOpt,
       vis = if (h.vis._2 > h.vis._1) textOf(h.vis._1, h.vis._2) else "", attrs = attrs.toIS, qualifiers = quals.toIS, mode = mode, publish = publish, isBroadcast = isBroadcast,
-      params = for (r <- h.params) yield param(r._1, r._2, verus), retOpt = retOpt, bodySpanOpt = bodySpanOpt,
-      clauses = ownClauses, innerClauses = innerClauses, fields = ISZ(), variants = ISZ(),
-      paths = if (h.kind == RustItemKind.GlobalLayout) ISZ() else for (p <- h.parts) yield RustPathRef(text = textOf(p._1, p._2), span = spanOf(p._1, p._2)),
-      layoutOpt = if (h.kind == RustItemKind.GlobalLayout && h.parts.size > 1) Some(layoutOf(h)) else None(), selfType = "", traitOpt = None(), children = ISZ(), inVerus = verus,
+      generics = genericsOf(h.generics), params = for (r <- h.params) yield param(r._1, r._2, verus), retOpt = retOpt, typeText = textOf(h.typ._1, h.typ._2),
+      headSpan = spanOf(headStart, if (h.bodyOpen > headStart) h.bodyOpen else if (h.init._2 > h.init._1) h.init._1 - 1 else h.end), bodySpanOpt = bodySpanOpt,
+      clauses = ownClauses, innerClauses = innerClauses, fields = ISZ(), shapeOpt = if (h.kind != RustItemKind.Struct) None() else Some(shapeOf(h.bodyOpen)), variants = ISZ(),
+      paths = if (h.kind == RustItemKind.GlobalLayout) ISZ() else for (p <- h.parts) yield RustPathRef(text = stream.nameText(p._1, p._2), span = spanOf(p._1, p._2)),
+      layoutOpt = if (h.kind == RustItemKind.GlobalLayout && h.parts.size > 1) Some(layoutOf(h)) else None(), selfType = "", traitOpt = None(), isNegativeImpl = F, children = ISZ(), inVerus = verus,
       uncertain = unc, body = if (hasResult) Some(br) else None())
     if (h.bodyOpen >= 0 && (h.kind == RustItemKind.Struct || h.kind == RustItemKind.Union || h.kind == RustItemKind.Enum)) {
-      val (fs, vs, diags, regs) = RustBodyParser.memberHeadsAt(stream = stream, open = h.bodyOpen, end = h.end, isEnum = h.kind == RustItemKind.Enum,
+      val (fs, vs, nested, diags, regs) = RustBodyParser.memberHeadsAt(stream = stream, open = h.bodyOpen, end = h.end, isEnum = h.kind == RustItemKind.Enum,
         verus = verus, depth0 = depth, limits = limits)
       reportAll(diags)
       addRegions(regs)
-      return base(fields = fieldsOf(fs), variants = for (v <- vs) yield variantOf(v))
+      return base(fields = fieldsOf(fs), variants = for (v <- vs) yield variantOf(v), children = nestedItems(br.itemRanges ++ nested, base, isOpen))
     }
+    // any item can have items in its clauses, its body or value, or a constant in a type
+    val nested = nestedItems(br.itemRanges, base, isOpen)
     h.kind match {
       case RustItemKind.Fn =>
         collectDocIds(start, h.keyword, path)
-        return base(children = nestedItems(br, base))
-      case RustItemKind.Const => return base(children = nestedItems(br, base))
-      case RustItemKind.Static => return base(children = nestedItems(br, base))
+        return base(children = nested)
       case RustItemKind.Impl =>
-        val selfType: String = if (h.implSelf._2 > h.implSelf._1) textOf(h.implSelf._1, h.implSelf._2) else ""
+        val selfType: String = if (h.implSelf._2 > h.implSelf._1) stream.nameText(h.implSelf._1, h.implSelf._2) else ""
         val isTraitImpl = h.implTrait._2 > h.implTrait._1
-        val traitText: String = if (isTraitImpl) textOf(h.implTrait._1, h.implTrait._2) else ""
-        val seg: String = if (isTraitImpl) st"<$traitText for $selfType>".render else st"<$selfType>".render
+        val traitText: String = if (isTraitImpl) stream.nameText(h.implTrait._1, h.implTrait._2) else ""
+        val isNegative = isTraitImpl && isP(h.implTrait._1 - 1, "!")
+        val seg: String = if (isNegative) st"<!$traitText for $selfType>".render else if (isTraitImpl) st"<$traitText for $selfType>".render else st"<$selfType>".render
         val traitOpt: Option[String] = if (isTraitImpl) Some(traitText) else None()
-        return base(selfType = selfType, traitOpt = traitOpt, children = membersOf(h = h, close = close, path = modPath :+ seg, verus = verus, unc = unc, depth = depth))
+        return base(selfType = selfType, traitOpt = traitOpt, isNegativeImpl = isNegative,
+          children = nested ++ membersOf(h = h, close = close, path = modPath :+ seg, verus = verus, unc = unc, isOpen = isOpen, depth = depth))
       case RustItemKind.Trait =>
-        return base(children = membersOf(h = h, close = close, path = path, verus = verus, unc = unc, depth = depth))
+        return base(children = nested ++ membersOf(h = h, close = close, path = path, verus = verus, unc = unc, isOpen = isOpen, depth = depth))
       case RustItemKind.Module =>
-        return base(children = membersOf(h = h, close = close, path = path, verus = verus, unc = unc, depth = depth))
+        return base(children = nested ++ membersOf(h = h, close = close, path = path, verus = verus, unc = unc, isOpen = isOpen, depth = depth))
       case RustItemKind.ExternBlock =>
-        return base(children = membersOf(h = h, close = close, path = path, verus = verus, unc = unc, depth = depth))
+        return base(children = nested ++ membersOf(h = h, close = close, path = path, verus = verus, unc = unc, isOpen = isOpen, depth = depth))
       case RustItemKind.MacroCall =>
         opaque = opaque + 1
         regions.append(Region(RegionKind.Opaque, spanOf(h.keyword, h.end), "macro invocation"))
         return base
-      case _ => return base
+      case _ => return base(children = nested)
     }
   }
 
-  def membersOf(h: ItemHead, close: Z, path: ISZ[String], verus: B, unc: B, depth: Z): ISZ[RustItem] = {
+  def membersOf(h: ItemHead, close: Z, path: ISZ[String], verus: B, unc: B, isOpen: B, depth: Z): ISZ[RustItem] = {
     if (h.bodyOpen < 0) {
       return ISZ()
     }
-    return parseItems(start = h.bodyOpen + 1, end = close, modPath = path, container = h.kind, verus = verus, uncertain = unc, depth = depth + 1)
+    return parseItems(start = h.bodyOpen + 1, end = close, modPath = path, container = h.kind, verus = verus, uncertain = unc, isOpen = isOpen, depth = depth + 1)
   }
 
   def layoutOf(h: ItemHead): RustLayout = {
@@ -982,8 +1102,11 @@ object MarkerIndex {
 
   /** Whether the item with header `h` is what its container, its qualifiers, and its body allow. Most of it is
     * Verus's (syn `parse_signature`, `peek_signature`, and `stmt::parse_stmt`, and the checks in
-    * `builtin_macros`); rules about types, and whether a name is visible where `open` needs it, are left to it. */
-  def checkItem(h: ItemHead, br: BodyResult, container: RustItemKind.Type, verus: B): Unit = {
+    * `builtin_macros`); rules about types, and whether a name is visible where `open` needs it, are left to it.
+    *
+    * With `isOpen`, an attribute on the item or around it can rewrite or remove it. Then only the rules of the
+    * grammar count, not those that the compiler or `builtin_macros` check afterwards. */
+  def checkItem(h: ItemHead, br: BodyResult, container: RustItemKind.Type, verus: B, isOpen: B): Unit = {
     if (h.kind == RustItemKind.Error || h.kind == RustItemKind.MacroCall || h.kind == RustItemKind.MacroRules) {
       return
     }
@@ -1027,7 +1150,8 @@ object MarkerIndex {
       }
       val isData = w == "ghost" || w == "tracked"
       val allowed: B =
-        if (isFn) !isData && (rank < RustItemParser.broadcastRank && rank != RustItemParser.publishRank || container != RustItemKind.ExternBlock) && w != "auto" && (w != "safe" || container == RustItemKind.ExternBlock)
+        if (isOpen && (w == "safe" || w == "unsafe" || ((isConst || isStatic) && rank == RustItemParser.modeRank)) && (isFn || isConst || isStatic)) T
+        else if (isFn) !isData && (rank < RustItemParser.broadcastRank && rank != RustItemParser.publishRank || container != RustItemKind.ExternBlock) && w != "auto" && (w != "safe" || container == RustItemKind.ExternBlock)
         else if (isConst) (rank == RustItemParser.modeRank && !isData && w != "axiom") || (rank == RustItemParser.publishRank && w != "uninterp") || w == "default"
         else if (isStatic) (container == RustItemKind.ExternBlock && (w == "unsafe" || w == "safe")) || w == "exec" || rank == RustItemParser.publishRank
         else if (isType) isData || w == "exec"
@@ -1054,10 +1178,16 @@ object MarkerIndex {
     if (inTrait && isConst && (mode >= 0 || publish >= 0)) {
       error(if (publish >= 0) publish else mode, "A constant in a trait has no mode")
     }
+    if (inTrait && isConst) {
+      for (c <- br.clauses if !c.inAttr && c.context == ClauseContext.Constant) {
+        error(c.keyword, "A constant in a trait has no contract")
+      }
+    }
+    if (isOpen) {
+      return
+    }
     // (what is missing in a damaged item is diagnosed already)
     val intact = br.diagnostics.isEmpty
-    // an attribute can be a macro that adds what is missing, and so can `#[rustc_intrinsic]`
-    val bare = intact && h.attrs.isEmpty
     if (isFn) {
       val m: String = if (mode >= 0) tok(mode).text else ""
       val isProof = m == "proof" || m == "axiom"
@@ -1086,7 +1216,7 @@ object MarkerIndex {
       } else if (intact && container != RustItemKind.Trait && container != RustItemKind.ExternBlock) {
         if (m == "proof") {
           error(mode, "A 'proof' function must have a body; an 'axiom' has none")
-        } else if (!verus && bare) {
+        } else if (!verus) {
           error(h.name, "A function outside of a trait or an extern block must have a body")
         }
       }
@@ -1095,14 +1225,12 @@ object MarkerIndex {
       }
     } else if (isConst || isStatic) {
       val hasInit = h.init._2 > h.init._1
-      if (bare && !hasInit && !inTrait && container != RustItemKind.ExternBlock) {
+      if (intact && !hasInit && !inTrait && container != RustItemKind.ExternBlock) {
         error(h.name, "A constant outside of a trait must have a value")
       }
       for (c <- br.clauses if !c.inAttr && c.context == ClauseContext.Constant) {
-        if (inTrait) {
-          error(c.keyword, "A constant in a trait has no contract")
-        } else if (mode < 0 || !isId(mode, "exec")) {
-          error(c.keyword, "Only an 'exec' constant has a contract")
+        if (!inTrait && (mode < 0 || !(isId(mode, "exec") || isId(mode, "proof")))) {
+          error(c.keyword, "Only an 'exec' or 'proof' constant has a contract")
         }
       }
     }
@@ -1141,13 +1269,35 @@ object MarkerIndex {
   /** The items nested in a function, in a constant's initializer (which often holds whole impls,
     * `const _: () = { … };`), or in a clause, parsed at the depth where the body parser met them (§5.2,
     * §5.5). */
-  def nestedItems(br: BodyResult, base: RustItem): ISZ[RustItem] = {
+  def nestedItems(ranges: ISZ[(Z, Z, Z, B)], base: RustItem, isOpen: B): ISZ[RustItem] = {
     val nested = Buffer.create[RustItem]()
-    for (r <- br.itemRanges) {
-      for (ni <- parseItems(start = r._1, end = r._2, modPath = base.path, container = RustItemKind.Fn, verus = r._4, uncertain = base.uncertain, depth = r._3)) {
+    for (r <- ranges) {
+      for (ni <- parseItems(start = r._1, end = r._2, modPath = base.path, container = RustItemKind.Fn, verus = r._4, uncertain = base.uncertain, isOpen = isOpen,
+        depth = r._3)) {
         nested.append(ni)
       }
     }
     return nested.toIS
+  }
+
+  /** the generic parameters in the tokens `g`, from the `<` past the `>` */
+  def genericsOf(g: (Z, Z)): ISZ[RustGeneric] = {
+    val r = Buffer.create[RustGeneric]()
+    if (g._2 > g._1 + 2 && isP(g._1, "<") && stream.angleEnd(g._1, g._2) == g._2) {
+      for (p <- stream.splitTop(g._1 + 1, g._2 - 1, ",")) {
+        val a = stream.attrsEnd(p._1, p._2)
+        val isConst = isId(a, "const")
+        val x: Z = if (isConst) a + 1 else a
+        if (x < p._2) {
+          r.append(RustGeneric(name = stream.nameText(x, x + 1), isConst = isConst, text = textOf(a, p._2), span = spanOf(a, p._2), nameSpan = tok(x).span))
+        }
+      }
+    }
+    return r.toIS
+  }
+
+  /** the shape of a struct or variant whose list opens at `open`, or that has none (-1) */
+  @pure def shapeOf(open: Z): RustShape.Type = {
+    return if (open < 0) RustShape.Unit else if (isP(open, "(")) RustShape.Tuple else RustShape.Struct
   }
 }

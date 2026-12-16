@@ -174,6 +174,26 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
     nightly syntax (`try` blocks and `macro` items), which is out of scope. (Judging each file with the compiler found two
     wrong rules on the way: for `const trait`, and for functions whose body an attribute macro adds.)
   - No construct of Phase 2 is left in the corpus without being parsed, except the macros of steps 8 and 9.
+- **Review of step 7 (2026-12-16)** and of the fixes before it, by a fresh Claude subagent that could run the parser and
+  Verus (`claude-review-phase2-step7.md`, `review6-tools/`): 0 P1, 9 P2, 8 P3. All were reproduced, and fixed except as
+  noted. (The Codex review p5 is still to come; its brief is ready.)
+  - *Recovery.* A list of members or paths that lost its `}` ends at the next item also inside `verus!` and `mod`, where
+    the opener matches a closer of something else. An attribute that lost its `]` does not take the next item. A
+    misspelled word before a keyword (`pbu fn`) leaves the attributes, contract, visibility, and mode with the item, which
+    is marked uncertain.
+  - *Nothing dropped.* Items nested in the clauses of every kind of item, and in constants in types, are parsed.
+    `#[verus_spec { … }]` and `#[verus_spec[ … ]]` are read. An id after the last comma of a loop's, closure's, or
+    assertion's contract is reported.
+  - *False errors.* Rules that the compiler or the macros check after expansion do not apply under a `cfg` or an attribute
+    that can be a macro, also one of an enclosing item. An entry can start with `::`; `proof const` can have a contract;
+    `verus!` in an impl or trait holds free items.
+  - *The index* has generic parameters, the types of constants and aliases, shapes of structs, head spans, negative impls,
+    and the inner attributes of files and containers; modes and paths are written the same whatever their spacing; and
+    `gumboClauses` finds the ids of constants and `assume_specification`.
+  - One-token edits of step 7's own constructs, judged by Verus: of 14,331, we accept 12 that it rejects (120 at first).
+  - In the grid of step 5, an error excuses a lost id only when it is in the edited item, unless a bracket was edited.
+  - Not changed: parameters without a name in traits (Rust 2015) are an error, because accepting them would hide a missing
+    type; and nested constants are parsed once per level around them, which the nesting limit bounds.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.
@@ -215,12 +235,13 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
 9. **Containers** (§4.J): `calc!`, the collection literals, `assert_*_equal!`,
    `assert_by_contradiction!`, the invariant-opening macros, `atomic_with_ghost!`, and
    `struct_with_invariants!`. State-machine and contrib macros stay opaque, marked as such.
-10. **Derived names** (§5.5 `Derived` records) and the inventory's UNVERIFIED items, which §5.3 leaves to
+10. **Lookups** of §5.5 that are missing: `structs`, `traits`, `impls`, `getImpl`, `implMethod`, `traitMethod`, `fields`,
+   `implsForType`, `marker`, `gumboDocOwners`, and `allSymbols`. **Derived names** (§5.5 `Derived` records) and the inventory's UNVERIFIED items, which §5.3 leaves to
    this phase: each is settled against the pinned sources, and the inventory updated.
 11. **Review**, then results here.
 
 For every step from 7 on, its exit includes: fixtures with the verdict of Verus itself for what the step adds,
-accepted and rejected; which declaration a name means where its constructs shadow one another; the mode (Verus or
+accepted and rejected, and one-token edits of its own constructs judged the same way; which declaration a name means where its constructs shadow one another; the mode (Verus or
 plain Rust) in which items nested in them are parsed; and its constructs in the grids, with ids.
 
 ## Oracle

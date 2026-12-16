@@ -100,6 +100,10 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                           val span: Span,
                           val nameSpan: Span)
 
+/** a generic parameter: a lifetime, a type, or (`isConst`) a constant; `text` is all of it, with bounds and default */
+@datatype class RustGeneric(val name: String, val isConst: B, val text: String, val span: Span, val nameSpan: Span)
+
+/** what a struct or a variant has after its name */
 @enum object RustShape {
   "Unit"
   "Tuple"
@@ -140,7 +144,7 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          val nameSpanOpt: Option[Span],
                          val vis: String,
                          val attrs: ISZ[RustAttr],
-                         /** Rust's own: `const`, `async`, `unsafe`, `extern "C"`, `default`, …, in order */
+                         /** Rust's own: `const`, `async`, `unsafe`, `extern "C"`, `default`, …, in order, and `mut` of a `static` */
                          val qualifiers: ISZ[String],
                          /** the Verus mode as written, or empty: `spec`, `spec(checked)`, `proof`, `axiom`, or `exec` for a
                            * function (the first two and `proof` and `exec` for a constant), `ghost`, `tracked`, or `exec` for
@@ -150,8 +154,13 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          val publish: String,
                          /** a `broadcast` function */
                          val isBroadcast: B,
+                         val generics: ISZ[RustGeneric],
                          val params: ISZ[RustParam],
                          val retOpt: Option[RustReturn],
+                         /** the type of a constant, or what a type alias stands for, as written; or empty */
+                         val typeText: String,
+                         /** from its visibility or first qualifier up to its body, without attributes */
+                         val headSpan: Span,
                          val bodySpanOpt: Option[Span],
                          /** the item's own contract */
                          val clauses: ISZ[Clause],
@@ -159,17 +168,23 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                            * atomic spec */
                          val innerClauses: ISZ[Clause],
                          val fields: ISZ[RustField],
+                         /** of a struct */
+                         val shapeOpt: Option[RustShape.Type],
                          /** of an enum */
                          val variants: ISZ[RustVariant],
                          /** what a `broadcast use` or `broadcast group` lists, or the target of an `assume_specification` */
                          val paths: ISZ[RustPathRef],
                          val layoutOpt: Option[RustLayout],
+                         /** Of an impl; the texts of types and paths here, in `path`, and in `paths` have spaces and
+                           * comments normalized (`RustStream.nameText`). */
                          val selfType: String,
                          val traitOpt: Option[String],
+                         /** `impl !Tr for S` */
+                         val isNegativeImpl: B,
                          val children: ISZ[RustItem],
                          val inVerus: B,
-                         /** its extent or nesting depends on damage, such as an unclosed delimiter
-                           * (§4, recovery envelope); never present it as exact */
+                         /** its extent, nesting, or header depends on damage, such as an unclosed delimiter or a misspelled
+                           * word before its keyword (§4, recovery envelope); never present it as exact */
                          val uncertain: B,
                          /** functions: scopes and bindings of the parameters, clauses, and body, and the parsed body when
                            * there is one; constants: the parsed initializer; other items only when an attribute gives
@@ -262,6 +277,8 @@ object RustIndex {
 @datatype class RustIndex(val source: SourceText,
                           /** the token stream that syntax nodes' token indices refer to */
                           val tokens: RustTokens,
+                          /** the inner attributes of the file, `#![…]` */
+                          val attrs: ISZ[RustAttr],
                           val items: ISZ[RustItem],
                           val markers: ISZ[Marker],
                           val placeholders: ISZ[Placeholder],
@@ -311,11 +328,33 @@ object RustIndex {
     return r.toIS
   }
 
-  /** Every clause entry of function `fnPath` carrying GUMBO id `id`, with its keyword: of the function's contract,
-    * then of those inside it, each in source order. */
-  @pure def gumboClauses(fnPath: String, id: String): ISZ[(String, ClauseEntry)] = {
+  /** the items that can have a contract: functions, constants, and `assume_specification`s */
+  @memoize def contractOwners: ISZ[RustItem] = {
+    return for (i <- allItems if i.kind == RustItemKind.Fn || i.kind == RustItemKind.Const || i.kind == RustItemKind.Static || i.kind == RustItemKind.AssumeSpecification) yield i
+  }
+
+  @memoize def contractOwnersByPath: ChainIndex = {
+    return ChainIndex.create(for (i <- contractOwners) yield i.pathString.hash)
+  }
+
+  /** every item at path `p` that can have a contract, in source order */
+  @pure def ownersByPath(p: String): ISZ[RustItem] = {
+    val r = Buffer.create[RustItem]()
+    var i = contractOwnersByPath.first(p.hash)
+    while (i >= 0) {
+      if (contractOwners(i).pathString == p) {
+        r.append(contractOwners(i))
+      }
+      i = contractOwnersByPath.nexts(i)
+    }
+    return r.toIS
+  }
+
+  /** Every clause entry of the function, constant, or `assume_specification` `path` carrying GUMBO id `id`, with its
+    * keyword: of the item's contract, then of those inside it, each in source order. */
+  @pure def gumboClauses(path: String, id: String): ISZ[(String, ClauseEntry)] = {
     val r = Buffer.create[(String, ClauseEntry)]()
-    for (f <- fnsByPath(fnPath); c <- f.clauses ++ f.innerClauses; e <- c.entries) {
+    for (f <- ownersByPath(path); c <- f.clauses ++ f.innerClauses; e <- c.entries) {
       e.gumboOpt match {
         case Some(g) if g.id == id => r.append((c.keyword, e))
         case _ =>
