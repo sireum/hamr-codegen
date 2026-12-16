@@ -54,6 +54,8 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
   "Trigger"
   /** `atomically |u| { … }` after the arguments of a call */
   "Atomically"
+  /** `proof_fn[options]` of a proof closure, its first child */
+  "ProofFn"
   "Assign"
   "Cast"
   "Range"
@@ -108,6 +110,12 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
   "Matches"
   /** the names bound by a call's `atomically |u| -> (r: T)` */
   "Atomically"
+  /** the permission names of a function's `atomically (au) { … }` */
+  "AtomicSpec"
+  /** the outputs of a function's `with … -> …`, which its `ensures` see */
+  "With"
+  /** the name or pattern of a return value, between a function or closure and its `ensures` */
+  "Return"
 }
 
 @enum object BindingKind {
@@ -118,9 +126,13 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
   "Quantifier"
   /** a name in the pattern of `e matches P ==> …` */
   "Matches"
-  /** the update function `u` of `atomically |u|` */
+  /** a name in a call's `atomically |u| -> (p: T)`, or the update of a function's `atomically (u)` */
   "AtomicUpdate"
-  /** a name in a return pattern */
+  /** a permission name of a function's atomic spec */
+  "AtomicPerm"
+  /** an erased input or output of a function's `with` */
+  "With"
+  /** a name in the return pattern of a function or closure */
   "Return"
   "IfLet"
   "WhileLet"
@@ -145,8 +157,9 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
 /** What a clause belongs to (§5.3). It decides how the clause list ends and whether a block is an
   * entry or the body that follows. */
 @enum object ClauseContext {
-  /** a function's or `assume_specification`'s, in the macro form */
+  /** a function's, in the macro form */
   "Signature"
+  "AssumeSpecification"
   /** a `const`'s or `static`'s, in the macro form */
   "Constant"
   /** a `#[verus_spec(…)]` attribute's */
@@ -159,18 +172,28 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
   "Assert"
   /** a call's `atomically loop` */
   "Atomically"
+  /** the block of a function's `atomically (au) { … }` */
+  "AtomicSpec"
 }
 
-/** one entry of a clause: its token range, without the comma, its scope, and its tree when it is parsed
-  * (not for clauses with their own grammar, until Phase 2 parses them) */
-@datatype class EntryHead(val first: Z, val end: Z, val scope: Z, val nodeOpt: Option[SyntaxNode[RustNodeKind.Type]])
+/** One entry of a clause: its token range without the comma, where its expression starts after its
+  * attributes, those attributes (not `#[trigger]`, which marks a part of the expression), its scope, and
+  * its tree (the pattern, for an input or output of `with`). */
+@datatype class EntryHead(val first: Z, val exprFirst: Z, val end: Z, val attrs: ISZ[(Z, Z)], val scope: Z, val nodeOpt: Option[SyntaxNode[RustNodeKind.Type]])
+
+/** a part after the entries of a clause: `when e`, `via e`, or `-> p: T`; `keyword` is its first token */
+@datatype class PartHead(val keyword: Z, val entry: EntryHead)
 
 /** A clause as token indices: what it belongs to (`owner` is the first token of the item keyword, loop,
-  * or closure), its keyword, and its entries. */
-@datatype class ClauseHead(val context: ClauseContext.Type, val owner: Z, val keyword: Z, val entries: ISZ[EntryHead]) {
+  * or closure), its keyword, the triggers that apply to all of an `ensures`, its entries, and the parts
+  * after them. The prover of `by(p)`, the set of `opens_invariants`, and the name in `atomically (u)`
+  * are entries. */
+@datatype class ClauseHead(val context: ClauseContext.Type, val owner: Z, val keyword: Z, val triggers: ISZ[SyntaxNode[RustNodeKind.Type]],
+                           val entries: ISZ[EntryHead], val parts: ISZ[PartHead]) {
 
   /** it belongs to the item itself, not to a loop or closure in it */
-  @strictpure def isItemClause: B = context == ClauseContext.Signature || context == ClauseContext.Constant || context == ClauseContext.Attribute
+  @strictpure def isItemClause: B = context == ClauseContext.Signature || context == ClauseContext.Constant || context == ClauseContext.Attribute ||
+    context == ClauseContext.AssumeSpecification
 }
 
 /** What one item contains below its header: scopes and bindings (of its parameters, clauses, and body),
@@ -187,6 +210,9 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
                            /** diagnostics (span, message); the caller reports them, so a stored
                              * reporter is never deep-copied into this record */
                            val diagnostics: ISZ[(Span, String)])
+
+/** what follows a `->`: the index after it, the pattern of a named return value, and its mode */
+@datatype class ReturnPart(val end: Z, val patternOpt: Option[SyntaxNode[RustNodeKind.Type]], val tracked: B)
 
 object RustBodyParser {
 
@@ -438,14 +464,11 @@ object RustBodyParser {
         var j = n.firstToken
         var sawRef = F
         var mutable = F
-        var m = mode
         while (j < n.endToken && isPrefixWord(j) && (tok(j + 1).isIdentLike)) {
           if (isId(j, "ref")) {
             sawRef = T
           } else if (isId(j, "mut")) {
             mutable = !sawRef
-          } else if (isId(j, "ghost") || isId(j, "tracked")) {
-            m = tok(j).text
           }
           j = j + 1
         }
@@ -454,7 +477,7 @@ object RustBodyParser {
           val c0 = conversions.String.toCis(t.text)
           val upper = c0.size > 0 && 'A' <= c0(0) && c0(0) <= 'Z'
           bindings.append(Binding(name = t.text, nameSpan = t.span, patternSpan = pat.span, scope = currentScope,
-            kind = k, mutable = mutable, mode = m, maybeConstant = upper && n.children.isEmpty))
+            kind = k, mutable = mutable, mode = mode, maybeConstant = upper && n.children.isEmpty))
         }
       }
       // children in reverse, so they are visited (and bound) in source order
@@ -466,9 +489,10 @@ object RustBodyParser {
     }
   }
 
-  /** a prefix word of an identifier pattern: `ref`, `mut`, and Verus `ghost`/`tracked` */
+  /** a prefix word of an identifier pattern. (Verus's `ghost` and `tracked` belong to a `let`, a function
+    * parameter, or a closure parameter, not to a pattern in it.) */
   @pure def isPrefixWord(j: Z): B = {
-    return isId(j, "ref") || isId(j, "mut") || (verus && (isId(j, "ghost") || isId(j, "tracked")))
+    return isId(j, "ref") || isId(j, "mut")
   }
 
   /** A function parameter `[a, b)`: attributes, an optional Verus `tracked`, then a `self`
@@ -479,7 +503,7 @@ object RustBodyParser {
       k = skipTree(k + 1, b)
     }
     var mode: String = ""
-    if (verus && (isId(k, "tracked") || isId(k, "ghost")) && k + 1 < b && !isP(k + 1, ":")) {
+    if (verus && isId(k, "tracked") && k + 1 < b && !isP(k + 1, ":")) {
       mode = tok(k).text
       k = k + 1
     }
@@ -735,12 +759,15 @@ object RustBodyParser {
     * the index after them. Where something else precedes a clause keyword (a misspelled or missing
     * first one), that is diagnosed and the clauses continue there, so one bad word does not drop the
     * rest of the contract. An attribute holds nothing but clauses. */
-  def contract(k0: Z, limit: Z, context: ClauseContext.Type, owner: Z): Z = {
+  def contract(k0: Z, limit: Z, context: ClauseContext.Type, owner: Z, ensuresScope: Z): Z = {
     val macroForm = context != ClauseContext.Attribute
     var k = k0
+    var scope = ensuresScope
     var more = T
     while (more) {
-      k = clauseHeads(k0 = k, limit = limit, context = context, owner = owner, outer = currentScope)
+      val (afterClauses, scope2) = clauseHeads(k0 = k, limit = limit, context = context, owner = owner, ensuresScope = scope)
+      k = afterClauses
+      scope = scope2
       var j = k
       while (j < limit && !stream.isSpecKeyword(j) &&
         !(macroForm && (isP(j, "{") || isP(j, ";") || isP(j, "=") || isId(j, "let") || stream.beginsItem(j, verus)))) {
@@ -777,6 +804,10 @@ object RustBodyParser {
     val close: Z = if (m >= 0 && m + 1 == attrClose) m else attrClose
     var k = open + 1
     // named return `r =>`, or typed `r: T =>`
+    var ensuresScope = currentScope
+    if (tok(k).isIdentLike && (isP(k + 1, "=>") || isP(k + 1, ":"))) {
+      ensuresScope = bindReturn(pattern(k, k + 1, F)._1, "")
+    }
     if (tok(k).isIdentLike && isP(k + 1, "=>")) {
       k = k + 2
     } else if (tok(k).isIdentLike && isP(k + 1, ":")) {
@@ -789,7 +820,7 @@ object RustBodyParser {
         k = if (k < close && isP(k, "=>")) k + 1 else k
       }
     }
-    contract(k0 = k, limit = close, context = ClauseContext.Attribute, owner = owner)
+    contract(k0 = k, limit = close, context = ClauseContext.Attribute, owner = owner, ensuresScope = ensuresScope)
     verus = verus0
   }
 
@@ -860,102 +891,407 @@ object RustBodyParser {
     return stream.expectsOperand(j) || !operand
   }
 
+  /** The place of clause `w` in the fixed order of a contract in `context` (syn `SignatureSpec`,
+    * `ExprWhile`, …), or -1 when it has no such clause. */
+  @pure def clauseRank(context: ClauseContext.Type, w: String): Z = {
+    val order: ISZ[String] = context match {
+      case ClauseContext.Closure => ISZ("requires", "ensures")
+      case ClauseContext.While => ISZ("invariant_except_break", "invariant", "invariant_ensures", "ensures", "decreases")
+      case ClauseContext.Loop => ISZ("invariant_except_break", "invariant", "invariant_ensures", "ensures", "decreases")
+      case ClauseContext.For => ISZ("invariant_except_break", "invariant", "ensures", "decreases")
+      case ClauseContext.Assert => ISZ("requires")
+      case ClauseContext.Atomically => ISZ("invariant_except_break", "invariant", "ensures")
+      case ClauseContext.AtomicSpec => ISZ("requires", "ensures", "outer_mask", "inner_mask")
+      case ClauseContext.Constant => ISZ("ensures")
+      case ClauseContext.AssumeSpecification => ISZ("requires", "ensures", "default_ensures", "returns", "opens_invariants", "no_unwind")
+      case _ => ISZ("by", "with", "atomically", "requires", "recommends", "ensures", "default_ensures", "returns", "decreases", "opens_invariants", "no_unwind")
+    }
+    for (i <- 0 until order.size) {
+      if (order(i) == w) {
+        return i
+      }
+    }
+    return -1
+  }
+
   /** The clauses starting at `k0`, up to `limit`, and the index after them (§5.3); they are added to
-    * `clauses`, each entry with a scope of its own. Its parent is the current scope, except that the
-    * `ensures` of a `for` loop do not see the pattern: theirs is `outer`, the scope around the loop.
-    * Entries of the list-shaped clauses are expressions (struct literals excluded, as in Verus); clauses with their
-    * own grammar (`RustItemParser.listClauses`) are scanned until Phase 2. In the macro form the body
-    * follows: a block is an entry only in item context and when a comma follows it. The start of an item
-    * ends the clauses in either form: its predecessor lost its body. A GUMBO id comment starts an
-    * entry, so a comma missing before one is diagnosed and both entries are kept. An entry that does
-    * not parse ends at the next separator after what was parsed of it, so no token is parsed twice. */
-  def clauseHeads(k0: Z, limit: Z, context: ClauseContext.Type, owner: Z, outer: Z): Z = {
-    val macroForm = context != ClauseContext.Attribute
-    val itemContext = context == ClauseContext.Signature || context == ClauseContext.Constant
+    * `clauses`, also when they are out of order or not allowed in `context`, which is diagnosed. The
+    * clauses of a function, constant, or `assume_specification` are in item context, where a block that a
+    * comma follows is an entry; elsewhere in the macro form a block is the body. The start of an item
+    * ends the clauses: its predecessor lost its body.
+    *
+    * Each entry has a scope of its own. Its parent is the current scope, and for `ensures` it is
+    * `ensuresScope`: that of the return value's name, or for a `for` loop the scope around it, since they do
+    * not see its pattern. The second result is the scope that a later `ensures` sees, which an atomic spec
+    * and the outputs of `with` extend. */
+  def clauseHeads(k0: Z, limit: Z, context: ClauseContext.Type, owner: Z, ensuresScope: Z): (Z, Z) = {
     var k = k0
+    var scope = ensuresScope
+    var last: Z = -1
+    var lastWord: String = ""
     while (k < limit && stream.isSpecKeyword(k)) {
-      val kw = k
       val w = tok(k).text
-      k = k + 1
-      if (w == "by" || w == "atomically") {
-        // prover `by(…)`; atomic spec `atomically (…) { … }`
-        while (k < limit && isOpener(k)) {
-          k = skipTree(k, limit)
-        }
-        unparsed(kw, k, s"clause $w")
-        if (w == "atomically" && k < limit && isP(k, ",")) {
-          k = k + 1
-        }
+      val rank = clauseRank(context, w)
+      if (rank < 0) {
+        error(k, s"A contract here has no '$w'")
+      } else if (rank == last) {
+        error(k, s"Repeated '$w'")
+      } else if (rank < last) {
+        error(k, s"'$w' must come before '$lastWord'")
       } else {
-        val isList = ops.ISZOps(RustItemParser.listClauses).contains(w)
-        val entries = Buffer.create[EntryHead]()
-        // the place of this clause, before those of closures inside its entries
-        val ix = clauses.len
-        clauses.append(ClauseHead(context = context, owner = owner, keyword = kw, entries = ISZ()))
-        val parent: Z = if (context == ClauseContext.For && w == "ensures") outer else currentScope
-        // the next entry that has a label, looked up once
-        var bound = k
-        var more = T
-        while (more && k < limit && !stream.isSpecKeyword(k) && !(macroForm && isP(k, ";")) && !isBodyStart(k, limit, macroForm, itemContext) &&
-          !itemInClause(k)) {
-          if (isP(k, ",") || isP(k, ";") || straysInClause(k)) {
-            error(k, s"Expected a clause entry, found '${tok(k).text}'")
-            regions.append(Region(RegionKind.Recovered, spanOf(k, k + 1), "clause entry"))
-            k = k + 1
-          } else {
-            val start = k
-            if (bound <= start) {
-              bound = nextLabel(start, limit)
-            }
-            val nd = diagnostics.len
-            val scopeId = scopeBase + scopes.size
-            pushScopeIn(ScopeKind.Clause, start, start + 1, parent)
-            var nodeOpt: Option[SyntaxNode[RustNodeKind.Type]] = None()
-            if (isList) {
-              val (n, e) = expr(k, bound, 0, T)
-              nodeOpt = Some(n)
-              val ok = e >= bound || isP(e, ",") || isP(e, ";") || straysInClause(e) || stream.isSpecKeyword(e) || (macroForm && isP(e, "{")) || itemInClause(e)
-              if (diagnostics.len == nd && ok) {
-                k = e
-              } else {
-                if (diagnostics.len == nd) {
-                  error(e, s"Unexpected '${tok(e).text}' in a clause entry")
-                }
-                val from: Z = if (e > start) e else start
-                k = scanEntry(start, from, bound, macroForm, itemContext)
-                if (k > from) {
-                  regions.append(Region(RegionKind.Recovered, spanOf(from, k), "clause entry"))
-                }
-              }
-            } else {
-              k = scanEntry(start, start, bound, macroForm, itemContext)
-              unparsed(start, k, s"clause $w")
-            }
-            popScope(k)
-            if (k > start) {
-              entries.append(EntryHead(first = start, end = k, scope = scopeId, nodeOpt = nodeOpt))
-            }
-            if (k < limit && isP(k, ",")) {
-              k = k + 1
-            } else if (k > start && k == bound && k < limit) {
-              // (after a `,` inside an unclosed group, which is diagnosed as such)
-              if (diagnostics.len == nd && !isP(k - 1, ",")) {
-                error(k, s"Expected ',' before the next clause entry, found '${tok(k).text}'")
-              }
-              regions.append(Region(RegionKind.Recovered, spanOf(k - 1, k), "missing comma"))
-            } else if (k < limit && (straysInClause(k) || (!macroForm && isP(k, ";")))) {
-              error(k, s"Expected ',' after a clause entry, found '${tok(k).text}'")
-              regions.append(Region(RegionKind.Recovered, spanOf(k, k + 1), "clause entry"))
-              k = if (isP(k + 1, ",") && k + 1 < limit) k + 2 else k + 1
-            } else {
-              more = F
-            }
-          }
+        last = rank
+        lastWord = w
+      }
+      if (w == "by") {
+        k = proverClause(k, limit, context, owner)
+      } else if (w == "atomically") {
+        val (afterSpec, scope2) = atomicSpec(kw = k, limit = limit, context = context, owner = owner, ensuresScope = scope)
+        k = afterSpec
+        scope = scope2
+      } else if (w == "with") {
+        val (afterWith, scope2) = withClause(kw = k, limit = limit, context = context, owner = owner, ensuresScope = scope)
+        k = afterWith
+        scope = scope2
+      } else {
+        k = listClause(kw = k, limit = limit, context = context, owner = owner, ensuresScope = scope)
+      }
+    }
+    return (k, scope)
+  }
+
+  /** A clause whose keyword is at `kw` and whose entries are expressions, with the parts after them
+    * (`recommends e via f`, `decreases e when c via f`, `no_unwind when c`); the index after it. The set of
+    * `opens_invariants`, `outer_mask`, and `inner_mask` (`any`, `none`, `[a, b]`, `any / [a]`, or an
+    * expression) is one entry. A GUMBO id comment starts an entry, so a comma missing before one is
+    * diagnosed and both entries are kept. */
+  def listClause(kw: Z, limit: Z, context: ClauseContext.Type, owner: Z, ensuresScope: Z): Z = {
+    val macroForm = context != ClauseContext.Attribute
+    val itemContext = isItemContext(context)
+    val w = tok(kw).text
+    val most: Z = if (w == "no_unwind") 0 else if (w == "opens_invariants" || w == "outer_mask" || w == "inner_mask") 1 else -1
+    val isSignature = context == ClauseContext.Signature || context == ClauseContext.Attribute || context == ClauseContext.AssumeSpecification
+    val entries = Buffer.create[EntryHead]()
+    // the place of this clause, before those of closures inside its entries
+    val ix = clauses.len
+    val empty = ClauseHead(context = context, owner = owner, keyword = kw, triggers = ISZ(), entries = ISZ(), parts = ISZ())
+    clauses.append(empty)
+    val parent: Z = if (w == "ensures" || w == "default_ensures") ensuresScope else currentScope
+    var triggers = ISZ[SyntaxNode[RustNodeKind.Type]]()
+    var k = kw + 1
+    if (w == "ensures" && isP(k, "#") && isP(k + 1, "!")) {
+      // triggers in front of the first entry apply to all of a function's `ensures` (syn `remove_top_level_attrs`)
+      val (ts, afterTriggers) = groupTriggers(k, limit)
+      triggers = ts
+      if (ts.nonEmpty && !isSignature) {
+        error(k, "Only the 'ensures' of a function have triggers for all of them")
+      }
+      k = afterTriggers
+    }
+    // the next entry that has a label, looked up once
+    var bound = k
+    var more = T
+    while (more && k < limit && !stream.isSpecKeyword(k) && !startsPart(k, w, isSignature) && !(macroForm && isP(k, ";")) &&
+      !isBodyStart(k, limit, macroForm, itemContext) && !itemInClause(k)) {
+      if (isP(k, ",") || isP(k, ";") || straysInClause(k)) {
+        error(k, s"Expected a clause entry, found '${tok(k).text}'")
+        regions.append(Region(RegionKind.Recovered, spanOf(k, k + 1), "clause entry"))
+        k = k + 1
+      } else {
+        val start = k
+        if (bound <= start) {
+          bound = nextLabel(start, limit)
         }
-        clauses.data(ix) = ClauseHead(context = context, owner = owner, keyword = kw, entries = entries.toIS)
+        val nd = diagnostics.len
+        if (entries.size == most) {
+          error(k, if (most == 0) s"'$w' has no entries, found '${tok(k).text}'" else s"'$w' takes one set, found '${tok(k).text}'")
+        }
+        val entry = clauseEntry(start = start, bound = bound, context = context, parent = parent, partOf = if (isSignature) w else "")
+        k = entry.end
+        if (k > start) {
+          entries.append(entry)
+        }
+        if (k < limit && isP(k, ",")) {
+          k = k + 1
+        } else if (k > start && k == bound && k < limit) {
+          // (after a `,` inside an unclosed group, which is diagnosed as such)
+          if (diagnostics.len == nd && !isP(k - 1, ",")) {
+            error(k, s"Expected ',' before the next clause entry, found '${tok(k).text}'")
+          }
+          regions.append(Region(RegionKind.Recovered, spanOf(k - 1, k), "missing comma"))
+        } else if (k < limit && (straysInClause(k) || (!macroForm && isP(k, ";")))) {
+          error(k, s"Expected ',' after a clause entry, found '${tok(k).text}'")
+          regions.append(Region(RegionKind.Recovered, spanOf(k, k + 1), "clause entry"))
+          k = if (isP(k + 1, ",") && k + 1 < limit) k + 2 else k + 1
+        } else {
+          more = F
+        }
+      }
+    }
+    if (most == 1 && entries.size == 0) {
+      error(k, s"Expected a set of invariants after '$w', found '${tok(k).text}'")
+    }
+    var parts = ISZ[PartHead]()
+    while (k < limit && startsPart(k, w, isSignature)) {
+      val pk = k
+      if (parts.nonEmpty && !(isId(pk, "via") && isId(parts(parts.size - 1).keyword, "when"))) {
+        error(pk, s"'${tok(pk).text}' is repeated or after 'via'")
+      }
+      val entry = clauseEntry(start = pk + 1, bound = limit, context = context, parent = currentScope, partOf = w)
+      if (entry.end <= pk + 1) {
+        error(pk + 1, s"Expected an expression after '${tok(pk).text}', found '${tok(pk + 1).text}'")
+      }
+      parts = parts :+ PartHead(keyword = pk, entry = entry)
+      k = entry.end
+    }
+    clauses.data(ix) = empty(triggers = triggers, entries = entries.toIS, parts = parts)
+    return k
+  }
+
+  @pure def isItemContext(context: ClauseContext.Type): B = {
+    return context == ClauseContext.Signature || context == ClauseContext.Constant || context == ClauseContext.AssumeSpecification
+  }
+
+  /** `when` or `via` at `k` continues clause `w` of a function (`isSignature`) */
+  @pure def startsPart(k: Z, w: String, isSignature: B): B = {
+    return isSignature && ((isId(k, "when") && (w == "decreases" || w == "no_unwind")) || (isId(k, "via") && (w == "decreases" || w == "recommends")))
+  }
+
+  /** The entry of a clause at `start`: attributes, then an expression (struct literals excluded, as in
+    * Verus) that ends before `bound`. One that does not parse ends at the next separator after what was
+    * parsed of it, so no token is parsed twice. `partOf` is the clause whose `when` and `via` end it. */
+  def clauseEntry(start: Z, bound: Z, context: ClauseContext.Type, parent: Z, partOf: String): EntryHead = {
+    val macroForm = context != ClauseContext.Attribute
+    val attrs = Buffer.create[(Z, Z)]()
+    var first = start
+    var n = stream.attrEnd(first, bound)
+    while (n > first && !isId(first + 2, "trigger")) {
+      attrs.append((first, n))
+      first = n
+      n = stream.attrEnd(first, bound)
+    }
+    val scopeId = scopeBase + scopes.size
+    pushScopeIn(ScopeKind.Clause, first, first + 1, parent)
+    val nd = diagnostics.len
+    val (node0, e) = expr(first, bound, 0, T)
+    var k = e
+    val ok = e >= bound || isP(e, ",") || isP(e, ";") || straysInClause(e) || stream.isSpecKeyword(e) || startsPart(e, partOf, T) || (macroForm && isP(e, "{")) || itemInClause(e)
+    if (diagnostics.len > nd || !ok) {
+      if (diagnostics.len == nd) {
+        error(e, s"Unexpected '${tok(e).text}' in a clause entry")
+      }
+      val from: Z = if (e > first) e else first
+      k = scanEntry(start = first, from = from, limit = bound, macroForm = macroForm, itemContext = isItemContext(context), partOf = partOf)
+      if (k > from) {
+        regions.append(Region(RegionKind.Recovered, spanOf(from, k), "clause entry"))
+      }
+    }
+    popScope(k)
+    return EntryHead(first = start, exprFirst = first, end = k, attrs = attrs.toIS, scope = scopeId, nodeOpt = Some(node0))
+  }
+
+  /** the leading inner trigger attributes at `k` (see `innerTriggers`); others are left to the entry */
+  def groupTriggers(k0: Z, end: Z): (ISZ[SyntaxNode[RustNodeKind.Type]], Z) = {
+    var k = k0
+    var n = stream.attrEnd(k, end)
+    while (n > k && isP(k + 1, "!") && (isId(k + 3, "trigger") || isId(k + 3, "auto") || isId(k + 3, "all_triggers"))) {
+      k = n
+      n = stream.attrEnd(k, end)
+    }
+    return innerTriggers(k0, k)
+  }
+
+  /** an entry that is only the name at `i`, in the current scope */
+  def nameEntry(i: Z): EntryHead = {
+    return EntryHead(first = i, exprFirst = i, end = i + 1, attrs = ISZ(), scope = currentScope, nodeOpt = Some(node(RustNodeKind.PathExpr, i, i + 1, ISZ())))
+  }
+
+  /** the prover `by(p)` of a function at `kw`; the index after it */
+  def proverClause(kw: Z, limit: Z, context: ClauseContext.Type, owner: Z): Z = {
+    var entries = ISZ[EntryHead]()
+    var k = kw + 1
+    if (k < limit && isP(k, "(")) {
+      if (tok(k + 1).isIdentLike && isP(k + 2, ")")) {
+        entries = ISZ(nameEntry(k + 1))
+      } else {
+        error(k + 1, s"Expected the name of a prover, found '${tok(k + 1).text}'")
+      }
+      k = skipTree(k, limit)
+    } else {
+      error(k, s"Expected '(' and a prover after 'by', found '${tok(k).text}'")
+    }
+    clauses.append(ClauseHead(context = context, owner = owner, keyword = kw, triggers = ISZ(), entries = entries, parts = ISZ()))
+    return k
+  }
+
+  /** Make scope `s`, inside the current one, visible in what `ensuresScope` sees: the result is the scope
+    * for `ensures` with the names of both. */
+  def extendEnsures(ensuresScope: Z, s: Z): Z = {
+    if (ensuresScope == currentScope) {
+      return s
+    }
+    // the outermost scope between the current one and the `ensures`
+    var o = ensuresScope
+    while (scopes.data(o - scopeBase).parent != currentScope) {
+      o = scopes.data(o - scopeBase).parent
+    }
+    val sc = scopes.data(o - scopeBase)
+    scopes.data(o - scopeBase) = sc(parent = s)
+    return ensuresScope
+  }
+
+  /** The erased inputs and outputs of a function, `with p: T, … -> q: U, …` at `kw` (syn `WithSpecOnFn`):
+    * the inputs are like parameters, and the outputs are visible in `ensures`. The index after it, and the
+    * scope for `ensures`. */
+  def withClause(kw: Z, limit: Z, context: ClauseContext.Type, owner: Z, ensuresScope: Z): (Z, Z) = {
+    val entries = Buffer.create[EntryHead]()
+    val ix = clauses.len
+    val empty = ClauseHead(context = context, owner = owner, keyword = kw, triggers = ISZ(), entries = ISZ(), parts = ISZ())
+    clauses.append(empty)
+    var k = withArgs(kw + 1, limit, context, entries)
+    var scope = ensuresScope
+    val parts = Buffer.create[PartHead]()
+    if (k < limit && isP(k, "->")) {
+      val arrow = k
+      pushScope(ScopeKind.With, arrow, arrow + 1)
+      val outputs = currentScope
+      val outs = Buffer.create[EntryHead]()
+      k = withArgs(arrow + 1, limit, context, outs)
+      popScope(k)
+      for (i <- 0 until outs.size) {
+        parts.append(PartHead(keyword = arrow, entry = outs.data(i)))
+      }
+      scope = extendEnsures(ensuresScope, outputs)
+    }
+    clauses.data(ix) = empty(entries = entries.toIS, parts = parts.toIS)
+    return (k, scope)
+  }
+
+  /** the arguments `tracked? p: T, …` at `k0` of a `with`, bound in the current scope; the index after them */
+  def withArgs(k0: Z, limit: Z, context: ClauseContext.Type, r: Buffer[EntryHead]): Z = {
+    var k = k0
+    var more = T
+    while (more && k < limit && !isP(k, "->") && !stream.isSpecKeyword(k) && !isP(k, "{") && !isP(k, ";") && !itemInClause(k)) {
+      val start = k
+      val nd = diagnostics.len
+      val first = stream.attrsEnd(k, limit)
+      val isTracked = isId(first, "tracked") && !isP(first + 1, ":")
+      val (pat, afterPat) = pattern(if (isTracked) first + 1 else first, limit, F)
+      bindNode(pat, BindingKind.With, if (isTracked) "tracked" else "")
+      k = afterPat
+      if (k < limit && isP(k, ":")) {
+        k = requiredTypeEnd(k + 1, limit)
+      } else if (diagnostics.len == nd) {
+        error(k, s"Expected ':' and a type after an argument of 'with', found '${tok(k).text}'")
+      }
+      val from = k
+      while (k < limit && !isP(k, ",") && !isP(k, "->") && !isP(k, "{") && !isP(k, ";") && !stream.isSpecKeyword(k) && !itemInClause(k)) {
+        k = skipTree(k, limit)
+      }
+      if (k > from) {
+        if (diagnostics.len == nd) {
+          error(from, s"Expected ',' after an argument of 'with', found '${tok(from).text}'")
+        }
+        regions.append(Region(RegionKind.Recovered, spanOf(from, k), "with"))
+      }
+      r.append(EntryHead(first = start, exprFirst = first, end = k, attrs = ISZ(), scope = currentScope, nodeOpt = Some(pat)))
+      if (k < limit && isP(k, ",")) {
+        k = k + 1
+      } else {
+        more = F
       }
     }
     return k
+  }
+
+  /** The atomic spec of a function at `kw` (syn `AtomicSpec`):
+    * `atomically (au) { type P, (a: T) -> (b: U), requires …, ensures …, outer_mask s, inner_mask s }`. `au` is
+    * visible in the function, the first permissions in the block, and all of them in its `ensures` and the
+    * function's. The index after it, and the scope for the function's `ensures`. */
+  def atomicSpec(kw: Z, limit: Z, context: ClauseContext.Type, owner: Z, ensuresScope: Z): (Z, Z) = {
+    var entries = ISZ[EntryHead]()
+    var k = kw + 1
+    if (k < limit && isP(k, "(")) {
+      val t = tok(k + 1)
+      if (t.isIdentLike && isP(k + 2, ")")) {
+        entries = ISZ(nameEntry(k + 1))
+        bindings.append(Binding(name = t.text, nameSpan = t.span, patternSpan = t.span, scope = currentScope, kind = BindingKind.AtomicUpdate,
+          mutable = F, mode = "", maybeConstant = F))
+      } else {
+        error(k + 1, s"Expected a name for the atomic update, found '${t.text}'")
+      }
+      k = skipTree(k, limit)
+    } else {
+      error(k, s"Expected '(' and a name after 'atomically', found '${tok(k).text}'")
+    }
+    clauses.append(ClauseHead(context = context, owner = owner, keyword = kw, triggers = ISZ(), entries = entries, parts = ISZ()))
+    if (k >= limit || !isP(k, "{")) {
+      error(k, s"Expected the block of an atomic spec, found '${tok(k).text}'")
+      return (k, ensuresScope)
+    }
+    val close = closeOf(k, limit)
+    val after = skipTree(k, limit)
+    pushScope(ScopeKind.AtomicSpec, k, after)
+    var j = k + 1
+    if (j < close && isId(j, "type")) {
+      // the name of the generated predicate type
+      if (!stream.nameable(j + 1)) {
+        error(j + 1, s"Expected a name after 'type', found '${tok(j + 1).text}'")
+      }
+      j = j + 2
+      if (j < close && isP(j, ",")) {
+        j = j + 1
+      } else {
+        error(j, s"Expected ',' after the predicate type, found '${tok(j).text}'")
+      }
+    }
+    val hasPerms = j < close && isP(j, "(")
+    if (hasPerms) {
+      perms(j, close)
+      j = skipTree(j, close)
+    }
+    var all = currentScope
+    if (j < close && isP(j, "->")) {
+      if (!hasPerms) {
+        error(j, "Expected permissions before '->'")
+      }
+      if (isP(j + 1, "(")) {
+        pushScope(ScopeKind.AtomicSpec, j + 1, j + 2)
+        all = currentScope
+        perms(j + 1, close)
+        j = skipTree(j + 1, close)
+        popScope(j)
+      } else {
+        error(j + 1, s"Expected '(' and permissions after '->', found '${tok(j + 1).text}'")
+        j = j + 1
+      }
+    }
+    j = if (j < close && isP(j, ",")) j + 1 else j
+    val (afterClauses, _) = clauseHeads(k0 = j, limit = close, context = ClauseContext.AtomicSpec, owner = kw, ensuresScope = all)
+    if (afterClauses < close) {
+      error(afterClauses, s"Unexpected '${tok(afterClauses).text}' in an atomic spec")
+      regions.append(Region(RegionKind.Recovered, spanOf(afterClauses, close), "atomic spec"))
+    }
+    popScope(after)
+    val scope = extendEnsures(ensuresScope, all)
+    return (if (after < limit && isP(after, ",")) after + 1 else after, scope)
+  }
+
+  /** bind the permissions `(a: T, …)` at `open` */
+  def perms(open: Z, end: Z): Unit = {
+    val close = closeOf(open, end)
+    for (r <- stream.splitTop(open + 1, close, ",")) {
+      val t = tok(r._1)
+      if (r._2 > r._1 && stream.nameable(r._1) && isP(r._1 + 1, ":")) {
+        bindings.append(Binding(name = t.text, nameSpan = t.span, patternSpan = t.span, scope = currentScope, kind = BindingKind.AtomicPerm,
+          mutable = F, mode = "", maybeConstant = F))
+        val e = requiredTypeEnd(r._1 + 2, r._2)
+        if (e < r._2) {
+          error(e, s"Expected ',' after a permission, found '${tok(e).text}'")
+        }
+      } else {
+        error(r._1, s"Expected 'name: Type', found '${t.text}'")
+      }
+    }
   }
 
   /** the item's body starts at `k`, after clauses in the macro form: a block that no comma follows */
@@ -970,9 +1306,9 @@ object RustBodyParser {
 
   /** The end of a clause entry that is not (or does not parse as) an expression: a token scan to the
     * next top-level `,`, `;`, stray closer, clause keyword, item, or (macro form) the body's `{` at or after `from`,
-    * which is as far as the entry did parse. A `{` after an operator or a control keyword continues the
+    * which is as far as the entry did parse; also at the `when` or `via` of clause `partOf`. A `{` after an operator or a control keyword continues the
     * entry. */
-  @pure def scanEntry(start: Z, from: Z, limit: Z, macroForm: B, itemContext: B): Z = {
+  @pure def scanEntry(start: Z, from: Z, limit: Z, macroForm: B, itemContext: B, partOf: String): Z = {
     var k = start
     var pendingCtl: Z = 0
     while (k < limit) {
@@ -980,7 +1316,7 @@ object RustBodyParser {
       if (k >= from && (isP(k, ",") || isP(k, ";") || straysInClause(k) || itemInClause(k))) {
         return k
       }
-      if (k >= from && k > start && stream.isSpecKeyword(k) && t.text != "by" && t.text != "with") {
+      if (k >= from && k > start && ((stream.isSpecKeyword(k) && t.text != "by" && t.text != "with") || startsPart(k, partOf, T))) {
         return k
       }
       if (macroForm && isP(k, "{")) {
@@ -1181,13 +1517,16 @@ object RustBodyParser {
     }
     val params = openSignature(h = h, paramsOpen = paramsOpen, paramsClose = paramsClose, first = if (paramsOpen >= 0) paramsOpen else h.name, full = full)
     var ret: (Z, Z) = (k, k)
+    var ensuresScope = currentScope
     if (k < end && isP(k, "->")) {
-      ret = (k + 1, returnTypeEnd(k + 1, end, T))
-      k = ret._2
+      val r = returnPart(k + 1, end, T)
+      ret = (k + 1, r.end)
+      ensuresScope = returnScope(r)
+      k = r.end
     }
     k = whereEnd(k, end)
     if (verus) {
-      k = contract(k0 = k, limit = end, context = ClauseContext.Signature, owner = h.keyword)
+      k = contract(k0 = k, limit = end, context = ClauseContext.Signature, owner = h.keyword, ensuresScope = ensuresScope)
     }
     k = expect(k, end, ISZ("{", ";"), "function")
     val hasBody = k < end && isP(k, "{")
@@ -1287,7 +1626,7 @@ object RustBodyParser {
     }
     val nc = clauses.len
     if (verus) {
-      k = contract(k0 = k, limit = end, context = ClauseContext.Constant, owner = h.keyword)
+      k = contract(k0 = k, limit = end, context = ClauseContext.Constant, owner = h.keyword, ensuresScope = currentScope)
     }
     if (clauses.len > nc) {
       k = expect(k, end, ISZ("{", ";"), "constant")
@@ -1422,7 +1761,7 @@ object RustBodyParser {
   /** index past the attributes, visibility, modes, and pattern prefixes at `k` */
   @pure def memberPrefixEnd(k: Z, b: Z): Z = {
     var j = stream.visEnd(stream.attrsEnd(k, b), b)
-    while (j < b && (isP(j, "&") || (isPrefixWord(j) && !isP(j + 1, ":")))) {
+    while (j < b && (isP(j, "&") || ((isPrefixWord(j) || (verus && (isId(j, "tracked") || isId(j, "ghost")))) && !isP(j + 1, ":")))) {
       j = j + 1
     }
     return j
@@ -1499,12 +1838,15 @@ object RustBodyParser {
         k = skipTree(k, end)
       }
       params = openSignature(h = h, paramsOpen = paramsOpen, paramsClose = paramsClose, first = if (paramsOpen >= 0) paramsOpen else h.keyword, full = full)
+      var ensuresScope = currentScope
       if (k < end && isP(k, "->")) {
-        ret = (k + 1, returnTypeEnd(k + 1, end, T))
-        k = ret._2
+        val r = returnPart(k + 1, end, T)
+        ret = (k + 1, r.end)
+        ensuresScope = returnScope(r)
+        k = r.end
       }
       k = whereEnd(k, end)
-      k = contract(k0 = k, limit = end, context = ClauseContext.Signature, owner = h.keyword)
+      k = contract(k0 = k, limit = end, context = ClauseContext.AssumeSpecification, owner = h.keyword, ensuresScope = ensuresScope)
       k = expect(k, end, ISZ(";"), "assume_specification")
       popScope(pastSemi(k, end))
     }
@@ -2212,7 +2554,7 @@ object RustBodyParser {
       return (node(RustNodeKind.While, i, after, ISZ(cond, body)), after)
     }
     if (w == "loop") {
-      val (body, after) = blockOrError(specsEnd(i = i + 1, end = end, context = ClauseContext.Loop, owner = i, outer = currentScope), end)
+      val (body, after) = blockOrError(specsEnd(i = i + 1, end = end, context = ClauseContext.Loop, owner = i, ensuresScope = currentScope), end)
       return (node(RustNodeKind.Loop, i, after, ISZ(body)), after)
     }
     if (w == "for") {
@@ -2234,7 +2576,7 @@ object RustBodyParser {
         error(k, "Expected 'in' in for loop")
       }
       bindNode(pat, BindingKind.For, "")
-      k = specsEnd(i = k, end = end, context = ClauseContext.For, owner = i, outer = outer)
+      k = specsEnd(i = k, end = end, context = ClauseContext.For, owner = i, ensuresScope = outer)
       val (body, after) = blockOrError(k, end)
       popScope(after)
       return (node(RustNodeKind.For, i, after, kids :+ body), after)
@@ -2315,7 +2657,7 @@ object RustBodyParser {
         if (!prover) {
           error(k, "An assertion needs a prover to have 'requires'")
         }
-        k = specsEnd(i = k, end = end, context = ClauseContext.Assert, owner = i, outer = currentScope)
+        k = specsEnd(i = k, end = end, context = ClauseContext.Assert, owner = i, ensuresScope = currentScope)
       }
       if (k < end && isP(k, "{")) {
         val (b, afterB) = block(k, end)
@@ -2431,7 +2773,7 @@ object RustBodyParser {
       if (isP(k + 1, "(")) {
         val close = closeOf(k + 1, end)
         val (pat, afterPat) = pattern(k + 2, close, F)
-        bindNode(pat, BindingKind.Return, "")
+        bindNode(pat, BindingKind.AtomicUpdate, "")
         val e: Z = if (afterPat < close && isP(afterPat, ":")) requiredTypeEnd(afterPat + 1, close) else afterPat
         if (e < close && pat.kind != RustNodeKind.Error) {
           error(e, s"Expected ')' after the return pattern, found '${tok(e).text}'")
@@ -2445,7 +2787,7 @@ object RustBodyParser {
     if (k < end && stream.isSpecKeyword(k) && !loops) {
       error(k, "Only 'atomically loop' has clauses")
     }
-    k = specsEnd(i = k, end = end, context = ClauseContext.Atomically, owner = i, outer = currentScope)
+    k = specsEnd(i = k, end = end, context = ClauseContext.Atomically, owner = i, ensuresScope = currentScope)
     val (b, after) = blockOrError(k, end)
     popScope(after)
     return (node(RustNodeKind.Atomically, i, after, ISZ(b)), after)
@@ -2526,12 +2868,12 @@ object RustBodyParser {
 
   /** The end of the contract at `i` of the loop or closure that starts at `owner` (`invariant …`,
     * `ensures …`, …), whose entries are in expression context: a block after a comma is the body (§5.3).
-    * `outer` is the scope around a loop (see `clauseHeads`). */
-  def specsEnd(i: Z, end: Z, context: ClauseContext.Type, owner: Z, outer: Z): Z = {
+    * `ensuresScope` is the parent of the scopes of `ensures` (see `clauseHeads`). */
+  def specsEnd(i: Z, end: Z, context: ClauseContext.Type, owner: Z, ensuresScope: Z): Z = {
     if (!verus || !stream.isSpecKeyword(i)) {
       return i
     }
-    return clauseHeads(k0 = i, limit = end, context = context, owner = owner, outer = outer)
+    return clauseHeads(k0 = i, limit = end, context = context, owner = owner, ensuresScope = ensuresScope)._1
   }
 
   /** an `if`/`while` condition: a `let` chain or an expression, without struct literals; only a loop
@@ -2540,7 +2882,7 @@ object RustBodyParser {
     val (c, after) = expr(i, end, 0, T)
     // bind the patterns of `let` conditions in this chain
     bindLets(c, bk)
-    return (c, if (bk == BindingKind.WhileLet) specsEnd(i = after, end = end, context = ClauseContext.While, owner = i - 1, outer = currentScope) else after)
+    return (c, if (bk == BindingKind.WhileLet) specsEnd(i = after, end = end, context = ClauseContext.While, owner = i - 1, ensuresScope = currentScope) else after)
   }
 
   /** bind the patterns of the `let`s in a condition chain (`&&`-joined), walked iteratively: a long
@@ -2670,15 +3012,38 @@ object RustBodyParser {
       popScope(afterB)
       return (node(RustNodeKind.Closure, start, afterB, triggers :+ b), afterB)
     }
+    // Verus `proof_fn[options]`
+    var proof = start
+    while (proof < bar && !(verus && isId(proof, "proof_fn"))) {
+      proof = proof + 1
+    }
+    val isProof = proof < bar
+    var kids = ISZ[SyntaxNode[RustNodeKind.Type]]()
+    var reqEns = F
+    if (isProof) {
+      kids = ISZ(node(RustNodeKind.ProofFn, proof, bar, ISZ()))
+      if (isP(proof + 1, "[")) {
+        reqEns = proofOptions(proof + 1, bar)
+      }
+    }
     // a return type or a contract requires a block body, which ends the closure
     val needsBlock = isP(k, "->") || (verus && stream.isSpecKeyword(k))
+    var ensuresScope = currentScope
     if (isP(k, "->")) {
-      k = returnTypeEnd(k + 1, end, F)
+      val r = returnPart(k + 1, end, F)
+      if (r.tracked && !isProof) {
+        error(k + 1, "Only a proof_fn closure can return 'tracked'")
+      }
+      ensuresScope = returnScope(r)
+      k = r.end
     }
-    k = specsEnd(i = k, end = end, context = ClauseContext.Closure, owner = start, outer = currentScope)
+    if (reqEns && k < end && stream.isSpecKeyword(k)) {
+      error(k, "A proof_fn closure has either the option ReqEns or a contract")
+    }
+    k = specsEnd(i = k, end = end, context = ClauseContext.Closure, owner = start, ensuresScope = ensuresScope)
     val (body, after): (SyntaxNode[RustNodeKind.Type], Z) = if (needsBlock) blockOrError(stream.attrsEnd(k, end), end) else expr(k, end, 0, noStruct)
     popScope(after)
-    return (node(RustNodeKind.Closure, start, after, ISZ(body)), after)
+    return (node(RustNodeKind.Closure, start, after, kids :+ body), after)
   }
 
   /** whether `k`, the result of `closureParams` for the list at `bar`, follows its closing `|` */
@@ -2696,9 +3061,11 @@ object RustBodyParser {
     }
     // a missing `|` ends the parameters at whatever cannot be one
     while (k < end && !isP(k, "|") && !endsClosureParams(k)) {
-      val ps = stream.attrsEnd(k, end)
+      // Verus `tracked` comes before the attributes (syn `closure_arg`); `assert forall` does not take it
+      val isTracked = verus && !isId(start, "assert") && isId(k, "tracked") && !isP(k + 1, ":") && !isP(k + 1, ",") && !isP(k + 1, "|")
+      val ps = stream.attrsEnd(if (isTracked) k + 1 else k, end)
       val (pat, afterPat) = pattern(ps, end, F)
-      bindNode(pat, bk, "")
+      bindNode(pat, bk, if (isTracked) "tracked" else "")
       var m = afterPat
       if (isP(m, ":")) {
         m = requiredTypeEnd(m + 1, end)
@@ -3103,8 +3470,9 @@ object RustBodyParser {
 
   /** Check the types in the closed group at `open`: a tuple or parenthesized type, the arguments of
     * `Fn(…)`, or (`named`) the parameters of a function pointer or function value, which may have names
-    * and, for `proof_fn` (`modes`), a `tracked` mode. */
-  def typeList(open: Z, end: Z, named: B, modes: B): Unit = {
+    * and, for `proof_fn` (`modes`), a `tracked` mode; a function pointer may end with `...`
+    * (`variadic`). */
+  def typeList(open: Z, end: Z, named: B, modes: B, variadic: B): Unit = {
     val close = stream.matchIdx(open)
     if (close < 0 || close >= end) {
       return
@@ -3120,7 +3488,7 @@ object RustBodyParser {
           k = k + 2
         }
       }
-      k = if (named && isP(k, "...")) k + 1 else requiredTypeEnd(k, r._2)
+      k = if (variadic && isP(k, "...")) k + 1 else requiredTypeEnd(k, r._2)
       if (k < r._2) {
         if (diagnostics.len == nd) {
           error(k, s"Expected ',' after a type, found '${tok(k).text}'")
@@ -3192,7 +3560,7 @@ object RustBodyParser {
     val t = tok(k)
     if (isP(k, "(") || isP(k, "[")) {
       if (isP(k, "(")) {
-        typeList(k, end, F, F)
+        typeList(open = k, end = end, named = F, modes = F, variadic = F)
       } else {
         arrayType(k, end)
       }
@@ -3208,6 +3576,9 @@ object RustBodyParser {
     } else if (isId(k, "for") && isP(k + 1, "<")) {
       // higher-ranked `for<'a> fn(&'a u8)` / `for<'a> Fn(&'a u8)`
       val b = genericArgs(k + 1, end)
+      if (verus && (isId(b, "spec_fn") || isId(b, "FnSpec") || isId(b, "proof_fn"))) {
+        error(k, s"A ${tok(b).text} type has no 'for' lifetimes")
+      }
       val e = typeEnd(b, end, plus)
       return if (e <= b) noType(i, e) else e
     } else if (isId(k, "unsafe") || isId(k, "extern") || isId(k, "fn")) {
@@ -3225,10 +3596,10 @@ object RustBodyParser {
       if (!(isId(f, "fn") && isP(f + 1, "("))) {
         return noType(i, k)
       }
-      typeList(f + 1, end, T, F)
+      typeList(open = f + 1, end = end, named = T, modes = F, variadic = T)
       k = skipTree(f + 1, end)
       if (isP(k, "->")) {
-        k = returnTypeEnd(k + 1, end, F)
+        k = typeReturnEnd(k + 1, end, F)
       }
       return k
     } else if (isP(k, "?") || stream.namesHere(k, verus) || isP(k, "::") || isAngleOpen(k)) {
@@ -3299,9 +3670,10 @@ object RustBodyParser {
     return k
   }
 
-  /** A return type starting at `i`, just after `->`: an optional Verus `tracked` mode, then a type, or
-    * in Verus a named one `(r: T)` (syn `ReturnType`); a missing type is diagnosed. */
-  def returnTypeEnd(i: Z, end: Z, allowPlus: B): Z = {
+  /** The return part of a function or closure, just after its `->` at `i`: an optional Verus `tracked` mode,
+    * then a type, or in Verus a named one `(tracked? p: T)` (syn `ReturnType`). A missing type is
+    * diagnosed. */
+  def returnPart(i: Z, end: Z, allowPlus: B): ReturnPart = {
     val t: Z = if (verus && isId(i, "tracked")) i + 1 else i
     val close: Z = if (verus && t < end && isP(t, "(")) stream.matchIdx(t) else -1
     if (close >= 0 && close < end) {
@@ -3309,7 +3681,8 @@ object RustBodyParser {
       val colon = stream.findPunct(t + 1, close, ":")
       if (colon < close) {
         val nd = diagnostics.len
-        val (pat, afterPat) = pattern(if (isId(t + 1, "tracked") && t + 2 < colon) t + 2 else t + 1, colon, F)
+        val inner = isId(t + 1, "tracked") && t + 2 < colon
+        val (pat, afterPat) = pattern(if (inner) t + 2 else t + 1, colon, F)
         if (afterPat < colon && pat.kind != RustNodeKind.Error) {
           error(afterPat, s"Expected ':' after the name of the return value, found '${tok(afterPat).text}'")
         }
@@ -3320,14 +3693,45 @@ object RustBodyParser {
           }
           regions.append(Region(RegionKind.Recovered, spanOf(e, close), "return type"))
         }
-        return close + 1
+        return ReturnPart(end = close + 1, patternOpt = Some(pat), tracked = inner || t > i)
       }
     }
     val k = typeEnd(t, end, allowPlus)
     if (k <= t) {
       error(t, s"Expected a return type, found '${tok(t).text}'")
     }
-    return k
+    return ReturnPart(end = k, patternOpt = None(), tracked = t > i)
+  }
+
+  /** The return type of a function pointer, `Fn(…)`, `spec_fn`, or (`modes`) `proof_fn` type, just after its
+    * `->` at `i`: it has no name, and only that of a `proof_fn` can be `tracked`. */
+  def typeReturnEnd(i: Z, end: Z, modes: B): Z = {
+    val r = returnPart(i, end, F)
+    if (r.patternOpt.nonEmpty) {
+      error(i, "A return value has no name in a function type")
+    }
+    if (r.tracked && !modes) {
+      error(i, "Only a proof_fn type can return 'tracked'")
+    }
+    return r.end
+  }
+
+  /** The scope that an `ensures` after the return part `r` sees: one with the names of its pattern, inside
+    * the current scope, or the current scope when it has none. */
+  def returnScope(r: ReturnPart): Z = {
+    r.patternOpt match {
+      case Some(pat) => return bindReturn(pat, if (r.tracked) "tracked" else "")
+      case _ => return currentScope
+    }
+  }
+
+  /** bind the return pattern `pat` in a scope of its own inside the current scope; that scope */
+  def bindReturn(pat: SyntaxNode[RustNodeKind.Type], mode: String): Z = {
+    pushScope(ScopeKind.Return, pat.firstToken, pat.endToken)
+    val id = currentScope
+    bindNode(pat, BindingKind.Return, mode)
+    popScope(pat.endToken)
+    return id
   }
 
   /** the rest of a Verus specification-function type after `spec_fn` or `FnSpec`: parameters, which may
@@ -3337,9 +3741,9 @@ object RustBodyParser {
       error(i, s"Expected '(' in spec_fn type, found '${tok(i).text}'")
       return i
     }
-    typeList(i, end, T, F)
+    typeList(open = i, end = end, named = T, modes = F, variadic = F)
     val k = skipTree(i, end)
-    return if (k < end && isP(k, "->")) returnTypeEnd(k + 1, end, F) else k
+    return if (k < end && isP(k, "->")) typeReturnEnd(k + 1, end, F) else k
   }
 
   /** the rest of a Verus proof-function type after `proof_fn`: optional generic arguments, optional
@@ -3348,9 +3752,20 @@ object RustBodyParser {
     var k = i
     var typeArgs: Z = 0
     if (isAngleOpen(k)) {
+      // `<'a>`, `<T>`, or `<'a, T>`
       val close = genericArgs(k, end) - 1
-      for (r <- stream.splitTop(k + 1, close, ",") if tok(r._1).kind != RustTokenKind.Lifetime) {
-        typeArgs = typeArgs + 1
+      val args = stream.splitTop(k + 1, close, ",")
+      for (j <- 0 until args.size) {
+        if (tok(args(j)._1).kind == RustTokenKind.Lifetime) {
+          if (j > 0) {
+            error(args(j)._1, "A proof_fn type takes a lifetime only as its first generic argument")
+          }
+        } else {
+          typeArgs = typeArgs + 1
+          if (typeArgs == 2) {
+            error(args(j)._1, "A proof_fn type takes one type argument")
+          }
+        }
       }
       k = close + 1
     }
@@ -3359,18 +3774,51 @@ object RustBodyParser {
         // (`builtin_macros` rejects it: the type argument stands for the options)
         error(k, "A proof_fn type has either a type argument or options")
       }
+      proofOptions(k, end)
       k = skipTree(k, end)
     }
     if (!isP(k, "(")) {
       error(k, s"Expected '(' in proof_fn type, found '${tok(k).text}'")
       return k
     }
-    typeList(k, end, T, T)
+    typeList(open = k, end = end, named = T, modes = T, variadic = F)
     k = skipTree(k, end)
     if (isP(k, "->")) {
-      k = returnTypeEnd(k + 1, end, F)
+      k = typeReturnEnd(k + 1, end, T)
     }
     return k
+  }
+
+  /** Check the options `[Once, Copy, ReqEns<T>, …]` at `open` of a `proof_fn` (`builtin_macros`
+    * `ProofFnOptions`); whether `ReqEns` is among them. */
+  def proofOptions(open: Z, end: Z): B = {
+    val close = closeOf(open, end)
+    var usage = F
+    var reqEns = F
+    val seen = Buffer.create[String]()
+    for (r <- stream.splitTop(open + 1, close, ",")) {
+      val w = tok(r._1).text
+      if (r._2 <= r._1) {
+        error(r._1, s"Expected an option of proof_fn, found '$w'")
+      } else if (w == "ReqEns" && isAngleOpen(r._1 + 1)) {
+        val e = genericArgs(r._1 + 1, r._2)
+        if (e < r._2 || stream.splitTop(r._1 + 2, e - 1, ",").size != 1 || tok(r._1 + 2).kind == RustTokenKind.Lifetime) {
+          error(r._1, "The proof_fn option ReqEns takes one type")
+        }
+        if (reqEns) {
+          error(r._1, "Repeated proof_fn option 'ReqEns'")
+        }
+        reqEns = T
+      } else if (r._2 > r._1 + 1 || !(w == "Once" || w == "Mut" || w == "Copy" || w == "Send" || w == "Sync")) {
+        error(r._1, s"Unexpected proof_fn option '${stream.textOf(r._1, r._2)}'")
+      } else if (ops.ISZOps(seen.toIS).contains(w) || (usage && (w == "Once" || w == "Mut"))) {
+        error(r._1, s"Repeated proof_fn option '$w'")
+      } else {
+        seen.append(w)
+        usage = usage || w == "Once" || w == "Mut"
+      }
+    }
+    return reqEns
   }
 
   /** a type path `<T as Tr>::A`, `a::B<T>`, `Fn(A) -> B`, or a macro type `m!(…)` */
@@ -3399,10 +3847,10 @@ object RustBodyParser {
       } else if (isAngleOpen(k)) {
         k = genericArgs(k, end)
       } else if (isP(k, "(")) {
-        typeList(k, end, F, F)
+        typeList(open = k, end = end, named = F, modes = F, variadic = F)
         k = skipTree(k, end)
         if (isP(k, "->")) {
-          k = returnTypeEnd(k + 1, end, F)
+          k = typeReturnEnd(k + 1, end, F)
         }
       }
       if (isP(k, "::") && tok(k + 1).isIdentLike) {

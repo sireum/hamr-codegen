@@ -52,21 +52,28 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                         val description: ISZ[String],
                         val synthetic: B)
 
-/** One comma-separated entry of a clause; `span` excludes the trailing comma, `scope` holds the names
-  * bound in it, and `nodeOpt` is its tree when it is parsed. */
+/** One comma-separated entry of a clause; `span` excludes its attributes (`#![verifier::proof_note(…)]`) and
+  * the trailing comma, `scope` holds the names bound in it, and `nodeOpt` is its tree. */
 @datatype class ClauseEntry(val span: Span,
+                            val attrs: ISZ[RustAttr],
                             val scope: Z,
                             val nodeOpt: Option[SyntaxNode[RustNodeKind.Type]],
                             val gumboOpt: Option[GumboId],
                             val markerOpt: Option[String])
 
-/** A clause; `context` says what it belongs to and `ownerSpan` is the first word of that. */
+/** A part after the entries of a clause: `when e`, `via e`, or an output `-> p: T` of `with`. */
+@datatype class ClausePart(val keyword: String, val keywordSpan: Span, val entry: ClauseEntry)
+
+/** A clause: its entries, the parts after them, and the triggers that apply to all of an `ensures`. The prover
+  * of `by(p)`, the set of `opens_invariants`, and the name in `atomically (u)` are entries. `context` says what it belongs to and `ownerSpan` is the first word of that. */
 @datatype class Clause(val keyword: String,
                        val form: SpecForm.Type,
                        val context: ClauseContext.Type,
                        val ownerSpan: Span,
                        val keywordSpan: Span,
-                       val entries: ISZ[ClauseEntry])
+                       val triggers: ISZ[SyntaxNode[RustNodeKind.Type]],
+                       val entries: ISZ[ClauseEntry],
+                       val parts: ISZ[ClausePart])
 
 @datatype class RustAttr(val path: String,
                          val span: Span,
@@ -100,7 +107,8 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          val bodySpanOpt: Option[Span],
                          /** the item's own contract */
                          val clauses: ISZ[Clause],
-                         /** the contracts of the loops and closures in its body and clauses */
+                         /** the contracts of the loops, closures, and assertions in its body and clauses, and those in its
+                           * atomic spec */
                          val innerClauses: ISZ[Clause],
                          val fields: ISZ[RustField],
                          val selfType: String,
@@ -257,12 +265,25 @@ object RustIndex {
     return r
   }
 
-  /** local bindings of the function(s) at path `p`, in source order, shadowed ones included */
+  /** Local bindings of the function(s) at path `p`, in source order, shadowed ones included: every one
+    * but the parameters and the names of return values, which only `ensures` see (`returnNames`). */
   @pure def locals(p: String): ISZ[Binding] = {
     var r = ISZ[Binding]()
     for (f <- fnsByPath(p)) {
       f.body match {
-        case Some(b) => r = r ++ (for (x <- b.bindings if x.kind != BindingKind.Param) yield x)
+        case Some(b) => r = r ++ (for (x <- b.bindings if x.kind != BindingKind.Param && x.kind != BindingKind.Return) yield x)
+        case _ =>
+      }
+    }
+    return r
+  }
+
+  /** the names of return values of the function(s) at path `p` and of the closures in them, in source order */
+  @pure def returnNames(p: String): ISZ[Binding] = {
+    var r = ISZ[Binding]()
+    for (f <- fnsByPath(p)) {
+      f.body match {
+        case Some(b) => r = r ++ (for (x <- b.bindings if x.kind == BindingKind.Return) yield x)
         case _ =>
       }
     }
@@ -368,7 +389,7 @@ object RustIndex {
       if (c.keywordSpan.contains(offset)) {
         keywordOpt = Some(c)
       }
-      for (e <- c.entries if e.span.contains(offset)) {
+      for (e <- c.entries ++ (for (p <- c.parts) yield p.entry) if e.span.contains(offset)) {
         entryOpt match {
           case Some((_, cur)) if cur.span.length < e.span.length =>
           case _ => entryOpt = Some((c, e))

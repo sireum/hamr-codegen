@@ -94,6 +94,19 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   apart from nightly patterns and the start of nodes with attributes, and every `matches` and quantifier variable
   has the scope it computes. The comparison does not cover `atomically` yet.
   One older test of ours had bullets in parentheses, which Verus rejects; it was corrected.
+- **Step 4 done (2026-12-16).** Function-value types and closures with Verus's restrictions, and return names, for
+  functions, closures, and the attribute form, in a scope that only `ensures` sees (from step 6; `returnNames` in
+  the index, and not among `locals`). Two rules depend on whether code is ghost, which this parser does not track,
+  and are left to Verus: a ghost closure has no contract, and a `proof_fn` closure is only allowed in proof code.
+- **Step 5 done (2026-12-16).** Every clause of inventory §4.B–§4.E is parsed: `via` and `when` parts, provers,
+  `opens_invariants`, `with`, and atomic specs, for functions, constants, `assume_specification`, loops, closures,
+  assertions, and call-site `atomically`. `clauseRank` has each owner's clauses in order; one that is missing
+  there, repeated, or misplaced is diagnosed and still recorded. Entries keep their attributes, and `ensures` the
+  triggers for all of it. The resolver models all of this now, atomic specs included: on the 16,400 files of
+  the four lists it covers, none of its variables is missing from ours, and the trees and scopes agree up to the
+  conventions above and the attribute form, which it does not read. Of 23,540 one-token edits of Verus code, 622
+  that Verus's parser rejects are accepted without a diagnostic (1,218 before). The other way round, we report a
+  stray `requires` inside a clause, which Verus's parser reads as a variable.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.

@@ -23,11 +23,6 @@ object RustItemParser {
 
   val kind: String = "RustItemParser"
 
-  /** clauses whose entries are plain expressions (the rest have their own grammar, §5.5, e.g.
-    * `recommends … via f`) */
-  val listClauses: ISZ[String] = ISZ("requires", "ensures", "default_ensures", "returns",
-    "invariant", "invariant_except_break", "invariant_ensures")
-
   val syntheticIds: ISZ[String] = ISZ("AADL_Requirement", "Monitor_Requirement")
 
   @pure def isOpener(t: RustToken): B = {
@@ -506,6 +501,11 @@ object MarkerIndex {
     }
   }
 
+  def entryOf(e: EntryHead, gumboOpt: Option[GumboId]): ClauseEntry = {
+    val sp = spanOf(e.exprFirst, e.end)
+    return ClauseEntry(span = sp, attrs = for (a <- e.attrs) yield attrAt(a), scope = e.scope, nodeOpt = e.nodeOpt, gumboOpt = gumboOpt, markerOpt = markerAt(sp.offset))
+  }
+
   /** The clauses `heads` with their GUMBO ids and markers (§5.4). A synthetic id labels the entries
     * after it until the next id or marker line. */
   def clausesOf(heads: ISZ[ClauseHead]): ISZ[Clause] = {
@@ -534,8 +534,7 @@ object MarkerIndex {
             warnLabel(l, "has no clause entry of its own")
           }
         }
-        val sp = spanOf(e.first, e.end)
-        entries.append(ClauseEntry(span = sp, scope = e.scope, nodeOpt = e.nodeOpt, gumboOpt = g, markerOpt = markerAt(sp.offset)))
+        entries.append(entryOf(e, g))
       }
       // an id comment after the last entry labels nothing
       var after: Z = if (h.entries.isEmpty) h.keyword + 1 else h.entries(h.entries.size - 1).end
@@ -545,7 +544,8 @@ object MarkerIndex {
       for (l <- labelsIn(tok(after).triviaStart, tok(after).triviaEnd)) {
         warnLabel(l, "has no clause entry after it")
       }
-      r.append(Clause(keyword = tok(h.keyword).text, form = if (h.context == ClauseContext.Attribute) SpecForm.Attribute else SpecForm.Macro,
+      val parts: ISZ[ClausePart] = for (q <- h.parts) yield ClausePart(keyword = tok(q.keyword).text, keywordSpan = tok(q.keyword).span, entry = entryOf(q.entry, None()))
+      r.append(Clause(keyword = tok(h.keyword).text, triggers = h.triggers, parts = parts, form = if (h.context == ClauseContext.Attribute) SpecForm.Attribute else SpecForm.Macro,
         context = h.context, ownerSpan = tok(h.owner).span, keywordSpan = tok(h.keyword).span, entries = entries.toIS))
     }
     return r.toIS
@@ -717,19 +717,24 @@ object MarkerIndex {
     return items.toIS
   }
 
+  /** the attribute in the token range `a` */
+  def attrAt(a: (Z, Z)): RustAttr = {
+    val inner = isP(a._1 + 1, "!")
+    val open: Z = if (inner) a._1 + 2 else a._1 + 1
+    val close = stream.closeOf(open, a._2)
+    var pathEnd = open + 1
+    while (pathEnd < close && !isP(pathEnd, "(") && !isP(pathEnd, "[") && !isP(pathEnd, "=") && !isP(pathEnd, "{")) {
+      pathEnd = pathEnd + 1
+    }
+    return RustAttr(path = textOf(open + 1, pathEnd), span = spanOf(a._1, a._2), isInner = inner)
+  }
+
   /** The item with header `h`, starting at token `start`, its members and nested items included.
     * `br` is what `itemAt` found in it: scopes, bindings, clauses, and its body or initializer. */
   def itemOf(h: ItemHead, br: BodyResult, start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, depth: Z): RustItem = {
     val attrs = Buffer.create[RustAttr]()
     for (a <- h.attrs) {
-      val inner = isP(a._1 + 1, "!")
-      val open: Z = if (inner) a._1 + 2 else a._1 + 1
-      val close = stream.closeOf(open, a._2)
-      var pathEnd = open + 1
-      while (pathEnd < close && !isP(pathEnd, "(") && !isP(pathEnd, "[") && !isP(pathEnd, "=") && !isP(pathEnd, "{")) {
-        pathEnd = pathEnd + 1
-      }
-      attrs.append(RustAttr(path = textOf(open + 1, pathEnd), span = spanOf(a._1, a._2), isInner = inner))
+      attrs.append(attrAt(a))
     }
     val quals: ISZ[String] = for (q <- h.quals) yield (if (isId(q._1, "extern") && q._2 > q._1 + 1) st"extern ${textOf(q._1 + 1, q._2)}".render else textOf(q._1, q._2))
     val named = h.name >= 0 && h.kind != RustItemKind.MacroCall

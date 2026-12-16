@@ -629,6 +629,8 @@ object RustStream {
       case "with" => return T
       case "by" => return T
       case "atomically" => return T
+      case "outer_mask" => return T
+      case "inner_mask" => return T
       case _ => return F
     }
   }
