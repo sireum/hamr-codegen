@@ -1048,6 +1048,11 @@ object GumboXGenUtil {
     }
 
     override def pre_langastExpIdent(o: AST.Exp.Ident): ir.MTransformer.PreResult[AST.Exp] = {
+      o.attr.resOpt match {
+        // a quantifier's binder or a function's parameter, even one named like a state variable
+        case Some(_: AST.ResolvedInfo.LocalVar) => return ir.MTransformer.PreResult(F, MNone[AST.Exp]())
+        case _ =>
+      }
       findStateVar(o.id.value, stateVars) match {
         case Some((index, stateVar)) =>
           val typ = aadlTypes.typeMap.get(stateVar.classifier).get // only state vars can be wrapped in In
