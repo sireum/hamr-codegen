@@ -64,13 +64,39 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   `ensures`, a return name only in `ensures`, and the clauses of an attribute lie outside the function's
   span. Each clause entry gets its own scope, whose parent is the scope it can see and which holds the
   names only it sees (kind `Clause`). `symbolAt` uses the scope of the clause that contains the offset.
-- **A declaration is one thing, visible in several places.** A `for` pattern or a return name has one
-  binding, with one identity and span, and a list of the scopes that see it, so a lookup from two clauses
-  finds the same declaration.
+- **A declaration is one thing, visible in several places.** It has one binding, in one scope, and each
+  clause entry that sees it has that scope among its parents. The parent need not be the scope around the
+  entry in the text: the `ensures` of a `for` hang from the scope outside the loop, and a return name gets
+  a scope of its own between the function and its `ensures`.
 - **Attribute clauses use the same parser and context** as macro clauses; `attrClausesAt`, which starts a
   parser of its own, goes away.
 - **Binding kinds** for quantifiers, returns, `with`, the iterator name, `matches`, and atomic specs.
   `forall|x|` is a `ClosureParam` today.
+
+## Progress
+
+- **Step 1 done (2026-12-15).** `RustBodyParser.itemAt` parses an item once, in one function scope:
+  parameters, the clauses of its attributes, those of its signature, and its body. `ClauseHead` carries the
+  context, the owner, and for each entry its scope and tree; the index has them as `clauses` (the item's) and
+  `innerClauses` (of loops and closures). The independent resolver now computes clause scopes, quantifier
+  variables, and contract bindings from `verus_syn` too. On the 6,958 corpus files every scope and binding
+  in contracts agrees, except `matches` bindings (step 6). In Verus's own files the other differences are
+  entries that begin with an attribute, where `verus_syn` starts the entry after it (step 3).
+- **Step 2 done (2026-12-15).** Own-grammar clauses, attributes on expressions, and Verus macros are `Opaque`
+  regions with a kind. `RustParserSpikeTest` prints their numbers for the Verus corpus, and requires that each
+  clause entry is parsed or recorded and that the number of files with errors does not grow.
+- **Step 3 done (2026-12-15).** `assert` in all its forms, `assert forall`, `assume`, `reveal`, `hide`, `final`,
+  `is`, `has`, `matches` with what continues it, `=~~=` and `!~~=`, bullet lists, triggers, and call-site
+  `atomically`, with their scopes and bindings (the binders of step 6 for these constructs are done too). In the
+  Verus corpus, files with errors went from 70 to 1, which has a `global` (step 7); what is
+  recognized but not parsed yet is printed by kind. Of Verus's 5,169 test snippets, 54 are left of 441, 48 of
+  them `global`. On the files both parsers accept, the trees, over 4.2 million nodes, agree with `verus_syn`
+  apart from nightly patterns and the start of nodes with attributes, and every `matches` and quantifier variable
+  has the scope it computes. The comparison does not cover `atomically` yet.
+  One older test of ours had bullets in parentheses, which Verus rejects; it was corrected.
+- **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
+  was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
+  It is split now, and a test keeps every parser method below 7,500 bytes.
 
 ## Steps
 

@@ -508,13 +508,13 @@ object MarkerIndex {
 
   /** The clauses `heads` with their GUMBO ids and markers (§5.4). A synthetic id labels the entries
     * after it until the next id or marker line. */
-  def clausesOf(heads: ISZ[ClauseHead], form: SpecForm.Type): ISZ[Clause] = {
+  def clausesOf(heads: ISZ[ClauseHead]): ISZ[Clause] = {
     val r = Buffer.create[Clause]()
     for (h <- heads) {
       val entries = Buffer.create[ClauseEntry]()
       var active: Option[GumboId] = None()
       for (e <- h.entries) {
-        val (gOpt, sawMarker) = gumboComment(e._1, e._2)
+        val (gOpt, sawMarker) = gumboComment(e.first, e.end)
         if (sawMarker) {
           active = None()
         }
@@ -525,7 +525,7 @@ object MarkerIndex {
           case _ => active
         }
         // an entry has one id: any other comment in front of or inside it labels nothing
-        for (l <- labelsIn(tok(e._1).triviaStart, tok(e._2 - 1).triviaEnd)) {
+        for (l <- labelsIn(tok(e.first).triviaStart, tok(e.end - 1).triviaEnd)) {
           val isOwn: B = gOpt match {
             case Some(own) => own.idSpan == l.idSpan
             case _ => F
@@ -534,18 +534,19 @@ object MarkerIndex {
             warnLabel(l, "has no clause entry of its own")
           }
         }
-        val sp = spanOf(e._1, e._2)
-        entries.append(ClauseEntry(span = sp, gumboOpt = g, markerOpt = markerAt(sp.offset)))
+        val sp = spanOf(e.first, e.end)
+        entries.append(ClauseEntry(span = sp, scope = e.scope, nodeOpt = e.nodeOpt, gumboOpt = g, markerOpt = markerAt(sp.offset)))
       }
       // an id comment after the last entry labels nothing
-      var after: Z = if (h.entries.isEmpty) h.keyword + 1 else h.entries(h.entries.size - 1)._2
+      var after: Z = if (h.entries.isEmpty) h.keyword + 1 else h.entries(h.entries.size - 1).end
       if (isP(after, ",")) {
         after = after + 1
       }
       for (l <- labelsIn(tok(after).triviaStart, tok(after).triviaEnd)) {
         warnLabel(l, "has no clause entry after it")
       }
-      r.append(Clause(keyword = tok(h.keyword).text, form = form, keywordSpan = tok(h.keyword).span, entries = entries.toIS))
+      r.append(Clause(keyword = tok(h.keyword).text, form = if (h.context == ClauseContext.Attribute) SpecForm.Attribute else SpecForm.Macro,
+        context = h.context, ownerSpan = tok(h.owner).span, keywordSpan = tok(h.keyword).span, entries = entries.toIS))
     }
     return r.toIS
   }
@@ -694,7 +695,8 @@ object MarkerIndex {
         // only (inner) attributes are left
         i = end
       } else {
-        val (h, br) = RustBodyParser.itemHeadAt(stream = stream, i = i, end = end, verus = verus, scopeBase = scopeCount, depth0 = depth, limits = limits)
+        val (h, br) = RustBodyParser.itemAt(stream = stream, i = i, end = end, verus = verus, scopeBase = scopeCount, depth0 = depth, limits = limits)
+        scopeCount = scopeCount + br.scopes.size
         reportAll(br.diagnostics)
         addRegions(br.regions)
         if (h.verusBlock) {
@@ -706,7 +708,7 @@ object MarkerIndex {
         } else {
           // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
           // never presented as exact
-          val item = itemOf(h = h, init = br, start = i, end = end, modPath = modPath, verus = verus, uncertain = uncertain, depth = depth)
+          val item = itemOf(h = h, br = br, start = i, end = end, modPath = modPath, verus = verus, uncertain = uncertain, depth = depth)
           items.append(if (!item.uncertain && itemUncertain(i, h.end)) item(uncertain = T) else item)
         }
         i = h.end
@@ -716,36 +718,20 @@ object MarkerIndex {
   }
 
   /** The item with header `h`, starting at token `start`, its members and nested items included.
-    * `init` is what `itemHeadAt` found in the initializer of a constant. */
-  def itemOf(h: ItemHead, init: BodyResult, start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, depth: Z): RustItem = {
+    * `br` is what `itemAt` found in it: scopes, bindings, clauses, and its body or initializer. */
+  def itemOf(h: ItemHead, br: BodyResult, start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, depth: Z): RustItem = {
     val attrs = Buffer.create[RustAttr]()
-    val clauses = Buffer.create[Clause]()
     for (a <- h.attrs) {
       val inner = isP(a._1 + 1, "!")
-      val br: Z = if (inner) a._1 + 2 else a._1 + 1
-      val close = stream.closeOf(br, a._2)
-      var pathEnd = br + 1
+      val open: Z = if (inner) a._1 + 2 else a._1 + 1
+      val close = stream.closeOf(open, a._2)
+      var pathEnd = open + 1
       while (pathEnd < close && !isP(pathEnd, "(") && !isP(pathEnd, "[") && !isP(pathEnd, "=") && !isP(pathEnd, "{")) {
         pathEnd = pathEnd + 1
       }
-      val path = textOf(br + 1, pathEnd)
-      attrs.append(RustAttr(path = path, span = spanOf(a._1, a._2), isInner = inner))
-      if (path == "verus_spec" && pathEnd < close && isP(pathEnd, "(")) {
-        val (cs, diags, regs) = RustBodyParser.attrClausesAt(stream = stream, open = pathEnd, attrClose = close, depth0 = depth, limits = limits)
-        reportAll(diags)
-        addRegions(regs)
-        for (c <- clausesOf(cs, SpecForm.Attribute)) {
-          clauses.append(c)
-        }
-      }
+      attrs.append(RustAttr(path = textOf(open + 1, pathEnd), span = spanOf(a._1, a._2), isInner = inner))
     }
-    for (c <- clausesOf(h.clauses, SpecForm.Macro)) {
-      clauses.append(c)
-    }
-    var quals = ISZ[String]()
-    for (q <- h.quals) {
-      quals = quals :+ (if (isId(q._1, "extern") && q._2 > q._1 + 1) st"extern ${textOf(q._1 + 1, q._2)}".render else textOf(q._1, q._2))
-    }
+    val quals: ISZ[String] = for (q <- h.quals) yield (if (isId(q._1, "extern") && q._2 > q._1 + 1) st"extern ${textOf(q._1 + 1, q._2)}".render else textOf(q._1, q._2))
     val named = h.name >= 0 && h.kind != RustItemKind.MacroCall
     val name: String = if (named) tok(h.name).text else if (h.kind == RustItemKind.MacroCall) textOf(h.keyword, h.name + 1) else ""
     val path: ISZ[String] = if (name == "") modPath else modPath :+ name
@@ -754,26 +740,13 @@ object MarkerIndex {
     val unc = uncertain || (hasBody && stream.matchIdx(h.bodyOpen) < 0)
     val close: Z = if (h.bodyOpen >= 0) stream.closeOf(h.bodyOpen, h.end) else h.end
     val bodySpanOpt: Option[Span] = if (hasBody) Some(spanOf(h.bodyOpen, stream.skipTree(h.bodyOpen, h.end))) else None()
-    val params = Buffer.create[RustParam]()
-    val paramRanges = Buffer.create[(Z, Z)]()
-    if (h.paramsOpen >= 0) {
-      val (ranges, diags, regs) = RustBodyParser.membersAt(stream = stream, open = h.paramsOpen, close = h.paramsClose, verus = verus, depth0 = depth, limits = limits)
-      reportAll(diags)
-      addRegions(regs)
-      for (r <- ranges) {
-        if (r._2 > r._1) {
-          params.append(param(r._1, r._2, verus))
-          paramRanges.append(r)
-        } else {
-          error(r._1, s"Expected a parameter, found '${tok(r._1).text}'")
-        }
-      }
-    }
+    // a constant without an initializer, or an item of another kind, has a body only for its clauses
+    val hasResult = h.kind == RustItemKind.Fn || br.nodeOpt.nonEmpty || br.scopes.nonEmpty
     val base = RustItem(kind = h.kind, name = name, path = path, span = spanOf(start, h.end), nameSpanOpt = nameSpanOpt,
       vis = if (h.vis._2 > h.vis._1) textOf(h.vis._1, h.vis._2) else "", attrs = attrs.toIS, qualifiers = quals,
-      params = params.toIS, retText = if (h.ret._2 > h.ret._1) textOf(h.ret._1, h.ret._2) else "", bodySpanOpt = bodySpanOpt,
-      clauses = clauses.toIS, fields = ISZ(), selfType = "", traitOpt = None(), children = ISZ(), inVerus = verus,
-      uncertain = unc, body = None())
+      params = for (r <- h.params) yield param(r._1, r._2, verus), retText = if (h.ret._2 > h.ret._1) textOf(h.ret._1, h.ret._2) else "", bodySpanOpt = bodySpanOpt,
+      clauses = clausesOf(for (c <- br.clauses if c.isItemClause) yield c), innerClauses = clausesOf(for (c <- br.clauses if !c.isItemClause) yield c), fields = ISZ(), selfType = "", traitOpt = None(), children = ISZ(), inVerus = verus,
+      uncertain = unc, body = if (hasResult) Some(br) else None())
     if (h.bodyOpen >= 0 && (h.kind == RustItemKind.Struct || h.kind == RustItemKind.Union || h.kind == RustItemKind.Enum)) {
       val (diags, regs) = RustBodyParser.memberTypesAt(stream = stream, open = h.bodyOpen, end = h.end, isEnum = h.kind == RustItemKind.Enum,
         verus = verus, depth0 = depth, limits = limits)
@@ -783,9 +756,9 @@ object MarkerIndex {
     h.kind match {
       case RustItemKind.Fn =>
         collectDocIds(start, h.keyword, path)
-        return fnItem(h = h, base = base, params = paramRanges.toIS, bodyClose = close, verus = verus, depth = depth)
-      case RustItemKind.Const => return constItem(h, init, base, verus)
-      case RustItemKind.Static => return constItem(h, init, base, verus)
+        return base(children = nestedItems(br, base, verus))
+      case RustItemKind.Const => return base(children = nestedItems(br, base, verus))
+      case RustItemKind.Static => return base(children = nestedItems(br, base, verus))
       case RustItemKind.Struct => return base(fields = fieldsOf(h, close))
       case RustItemKind.Union => return base(fields = fieldsOf(h, close))
       case RustItemKind.Impl =>
@@ -820,7 +793,7 @@ object MarkerIndex {
     val fields = Buffer.create[RustField]()
     if (h.bodyOpen >= 0 && isP(h.bodyOpen, "{")) {
       // (`memberTypesAt` reports what is wrong in the list)
-      val (ranges, _, _) = RustBodyParser.membersAt(stream = stream, open = h.bodyOpen, close = close, verus = h.kind != RustItemKind.Error, depth0 = 0, limits = limits)
+      val ranges = RustBodyParser.membersAt(stream = stream, open = h.bodyOpen, close = close, verus = h.kind != RustItemKind.Error, depth0 = 0, limits = limits)
       for (r <- ranges if r._2 > r._1) {
         field(r._1, r._2) match {
           case Some(f) => fields.append(f)
@@ -831,28 +804,9 @@ object MarkerIndex {
     return fields.toIS
   }
 
-  /** A function's parameters (also of a bodyless one), body, and the items nested in it, which are
-    * parsed at the depth where the body parser met them (§5.2, §5.5). */
-  def fnItem(h: ItemHead, base: RustItem, params: ISZ[(Z, Z)], bodyClose: Z, verus: B, depth: Z): RustItem = {
-    val br = RustBodyParser.parseFn(stream = stream, sigOpen = if (h.paramsOpen >= 0) h.paramsOpen else h.name, params = params,
-      bodyOpen = h.bodyOpen, bodyClose = bodyClose, sigEnd = h.end, verus = verus, scopeBase = scopeCount,
-      depth0 = depth, limits = limits)
-    scopeCount = scopeCount + br.scopes.size
-    reportAll(br.diagnostics)
-    addRegions(br.regions)
-    return base(body = Some(br), children = nestedItems(br, base, verus))
-  }
-
-  /** a constant with the scopes, bindings, and items of its initializer, which often holds whole
-    * impls (`const _: () = { … };`) */
-  def constItem(h: ItemHead, init: BodyResult, base: RustItem, verus: B): RustItem = {
-    if (h.init._2 <= h.init._1) {
-      return base
-    }
-    scopeCount = scopeCount + init.scopes.size
-    return base(body = Some(init), children = nestedItems(init, base, verus))
-  }
-
+  /** The items nested in a function, in a constant's initializer (which often holds whole impls,
+    * `const _: () = { … };`), or in a clause, parsed at the depth where the body parser met them (§5.2,
+    * §5.5). */
   def nestedItems(br: BodyResult, base: RustItem, verus: B): ISZ[RustItem] = {
     val nested = Buffer.create[RustItem]()
     for (r <- br.itemRanges) {

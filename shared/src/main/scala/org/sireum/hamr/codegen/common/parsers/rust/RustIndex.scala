@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.rust
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span}
+import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span, SyntaxNode}
 
 /* Model of the Rust/Verus source index (RobustParsers-requirements.md §5.5): items, signatures,
  * fields, clauses, GUMBO ids, markers, GUMBOX doc ids, and (Phase 1) parameters, bodies, scopes,
@@ -52,13 +52,19 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                         val description: ISZ[String],
                         val synthetic: B)
 
-/** One comma-separated entry of a clause; `span` excludes the trailing comma. */
+/** One comma-separated entry of a clause; `span` excludes the trailing comma, `scope` holds the names
+  * bound in it, and `nodeOpt` is its tree when it is parsed. */
 @datatype class ClauseEntry(val span: Span,
+                            val scope: Z,
+                            val nodeOpt: Option[SyntaxNode[RustNodeKind.Type]],
                             val gumboOpt: Option[GumboId],
                             val markerOpt: Option[String])
 
+/** A clause; `context` says what it belongs to and `ownerSpan` is the first word of that. */
 @datatype class Clause(val keyword: String,
                        val form: SpecForm.Type,
+                       val context: ClauseContext.Type,
+                       val ownerSpan: Span,
                        val keywordSpan: Span,
                        val entries: ISZ[ClauseEntry])
 
@@ -92,7 +98,10 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          val params: ISZ[RustParam],
                          val retText: String,
                          val bodySpanOpt: Option[Span],
+                         /** the item's own contract */
                          val clauses: ISZ[Clause],
+                         /** the contracts of the loops and closures in its body and clauses */
+                         val innerClauses: ISZ[Clause],
                          val fields: ISZ[RustField],
                          val selfType: String,
                          val traitOpt: Option[String],
@@ -101,8 +110,9 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          /** its extent or nesting depends on damage, such as an unclosed delimiter
                            * (§4, recovery envelope); never present it as exact */
                          val uncertain: B,
-                         /** functions: parameter bindings and scopes, and the parsed body when there is one; constants:
-                           * the parsed initializer */
+                         /** functions: scopes and bindings of the parameters, clauses, and body, and the parsed body when
+                           * there is one; constants: the parsed initializer; other items only when an attribute gives
+                           * them clauses */
                          val body: Option[BodyResult]) {
 
   @strictpure def pathString: String = st"${(path, "::")}".render
@@ -351,20 +361,27 @@ object RustIndex {
         }
       case _ =>
     }
-    var ci: Z = 0
-    while (ci < item.clauses.size) {
-      val c = item.clauses(ci)
-      var ei: Z = 0
-      while (ei < c.entries.size) {
-        if (c.entries(ei).span.contains(offset)) {
-          return base(kind = RustArtifactKind.ClauseEntry, clauseOpt = Some(c), entryOpt = Some(c.entries(ei)))
-        }
-        ei = ei + 1
-      }
+    // the innermost entry: one of a closure's contract lies inside another
+    var entryOpt: Option[(Clause, ClauseEntry)] = None()
+    var keywordOpt: Option[Clause] = None()
+    for (c <- item.clauses ++ item.innerClauses) {
       if (c.keywordSpan.contains(offset)) {
-        return base(kind = RustArtifactKind.Clause, clauseOpt = Some(c))
+        keywordOpt = Some(c)
       }
-      ci = ci + 1
+      for (e <- c.entries if e.span.contains(offset)) {
+        entryOpt match {
+          case Some((_, cur)) if cur.span.length < e.span.length =>
+          case _ => entryOpt = Some((c, e))
+        }
+      }
+    }
+    keywordOpt match {
+      case Some(c) => return base(kind = RustArtifactKind.Clause, clauseOpt = Some(c))
+      case _ =>
+    }
+    entryOpt match {
+      case Some((c, e)) => return base(kind = RustArtifactKind.ClauseEntry, clauseOpt = Some(c), entryOpt = Some(e))
+      case _ =>
     }
     var pi: Z = 0
     while (pi < item.params.size) {

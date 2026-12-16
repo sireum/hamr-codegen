@@ -539,6 +539,40 @@ object RustStream {
       isQualifierWord(w, verus) || isQualifiedItemWord(w)
   }
 
+  /** macros of the attribute form that hold Verus proof code in plain Rust (inventory §4.H) */
+  @pure def isProofMacro(name: String): B = {
+    return name == "proof" || name == "proof_decl" || name == "proof_with"
+  }
+
+  /** macros whose contents are Verus syntax (inventory §4.J), except state machines and contrib ones */
+  @pure def isVerusContainer(name: String): B = {
+    name match {
+      case "calc" => return T
+      case "seq" => return T
+      case "set" => return T
+      case "map" => return T
+      case "imap" => return T
+      case "iset" => return T
+      case "assert_by_contradiction" => return T
+      case "assert_seqs_equal" => return T
+      case "assert_sets_equal" => return T
+      case "assert_maps_equal" => return T
+      case "assert_multisets_equal" => return T
+      case "assert_imaps_equal" => return T
+      case "assert_isets_equal" => return T
+      case "open_atomic_invariant" => return T
+      case "open_atomic_invariant_in_proof" => return T
+      case "open_local_invariant" => return T
+      case "open_local_invariant_in_proof" => return T
+      case "open_atomic_update" => return T
+      case "try_open_atomic_update" => return T
+      case "peek_atomic_update" => return T
+      case "atomic_with_ghost" => return T
+      case "struct_with_invariants" => return T
+      case _ => return F
+    }
+  }
+
   /** item keywords that can follow a qualifier */
   @pure def isQualifiedItemWord(w: String): B = {
     w match {
@@ -639,9 +673,6 @@ object RustStream {
   }
 }
 
-/** One clause of an item header: its keyword's index and the token range of each entry. */
-@datatype class ClauseHead(val keyword: Z, val entries: ISZ[(Z, Z)])
-
 /** The structure of an item's header and its extent, as token indices (-1 or an empty range where
   * a part is absent). Computed by `RustBodyParser.itemHead` for items at every level. */
 @datatype class ItemHead(val kind: RustItemKind.Type,
@@ -656,9 +687,10 @@ object RustStream {
                          val paramsOpen: Z,
                          /** its `)`, or where the parameters stop when it is missing */
                          val paramsClose: Z,
+                         /** the whole parameters, as ranges inside them */
+                         val params: ISZ[(Z, Z)],
                          /** the return type after `->`, its Verus mode included */
                          val ret: (Z, Z),
-                         val clauses: ISZ[ClauseHead],
                          /** an impl's trait and self type */
                          val implTrait: (Z, Z),
                          val implSelf: (Z, Z),
