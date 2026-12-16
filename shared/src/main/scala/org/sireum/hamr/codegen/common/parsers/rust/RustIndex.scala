@@ -28,6 +28,8 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
   "BroadcastGroup"
   "BroadcastUse"
   "AssumeSpecification"
+  /** Verus `global size_of T == n;` or `global layout T is size == n, align == m;` */
+  "GlobalLayout"
   "Error"
 }
 
@@ -89,15 +91,48 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                           val span: Span,
                           val nameSpanOpt: Option[Span])
 
+/** A field of a struct, a union, or an enum variant. One without a name has its position as `name` (`0`, `1`, …)
+  * and the start of its type as `nameSpan`. `mode` is `ghost`, `tracked`, `exec`, or empty. */
 @datatype class RustField(val name: String,
                           val vis: String,
                           val mode: String,
+                          val typeText: String,
                           val span: Span,
                           val nameSpan: Span)
 
+@enum object RustShape {
+  "Unit"
+  "Tuple"
+  "Struct"
+}
+
+/** a variant of an enum, with the span of its discriminant when it has one */
+@datatype class RustVariant(val name: String,
+                            val shape: RustShape.Type,
+                            val fields: ISZ[RustField],
+                            val discriminantOpt: Option[Span],
+                            val span: Span,
+                            val nameSpan: Span)
+
+/** The return part of a function or `assume_specification`, after the `->`: `T`, `tracked T`, `(r: T)`, or
+  * `(tracked (a, b): T)`. `text` is all of it, and `patternText` is empty without a name. */
+@datatype class RustReturn(val text: String,
+                           val patternText: String,
+                           val typeText: String,
+                           val tracked: B,
+                           val span: Span,
+                           /** the name, when it is one and no pattern */
+                           val nameSpanOpt: Option[Span])
+
+/** a path that an item refers to */
+@datatype class RustPathRef(val text: String, val span: Span)
+
+/** Verus `global size_of T == size;` or (`isLayout`) `global layout T is size == size, align == align;` */
+@datatype class RustLayout(val isLayout: B, val typeText: String, val size: String, val alignOpt: Option[String])
+
 /** An item. Fields that do not apply to its kind are empty. `path` is the enclosing module path
   * (`verus!` blocks are transparent) plus, for impl members, `<SelfType>` or `<Trait for SelfType>`,
-  * plus the item's name. */
+  * plus the item's name; an `assume_specification` has its target path as name, which is not declared there. */
 @datatype class RustItem(val kind: RustItemKind.Type,
                          val name: String,
                          val path: ISZ[String],
@@ -105,9 +140,18 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          val nameSpanOpt: Option[Span],
                          val vis: String,
                          val attrs: ISZ[RustAttr],
+                         /** Rust's own: `const`, `async`, `unsafe`, `extern "C"`, `default`, …, in order */
                          val qualifiers: ISZ[String],
+                         /** the Verus mode as written, or empty: `spec`, `spec(checked)`, `proof`, `axiom`, or `exec` for a
+                           * function (the first two and `proof` and `exec` for a constant), `ghost`, `tracked`, or `exec` for
+                           * a type */
+                         val mode: String,
+                         /** `open`, `open(crate)`, `open(in a::b)`, `closed`, `uninterp`, or empty */
+                         val publish: String,
+                         /** a `broadcast` function */
+                         val isBroadcast: B,
                          val params: ISZ[RustParam],
-                         val retText: String,
+                         val retOpt: Option[RustReturn],
                          val bodySpanOpt: Option[Span],
                          /** the item's own contract */
                          val clauses: ISZ[Clause],
@@ -115,6 +159,11 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                            * atomic spec */
                          val innerClauses: ISZ[Clause],
                          val fields: ISZ[RustField],
+                         /** of an enum */
+                         val variants: ISZ[RustVariant],
+                         /** what a `broadcast use` or `broadcast group` lists, or the target of an `assume_specification` */
+                         val paths: ISZ[RustPathRef],
+                         val layoutOpt: Option[RustLayout],
                          val selfType: String,
                          val traitOpt: Option[String],
                          val children: ISZ[RustItem],
@@ -128,6 +177,12 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
                          val body: Option[BodyResult]) {
 
   @strictpure def pathString: String = st"${(path, "::")}".render
+
+  /** the return part as written, or empty */
+  @strictpure def retText: String = retOpt match {
+    case Some(r) => r.text
+    case _ => ""
+  }
 }
 
 /** A GUMBOX / contracts.rs doc-comment id (§5.4). `section` is the doc comment's title class
@@ -141,6 +196,7 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
 @enum object RustArtifactKind {
   "Item"
   "Field"
+  "Variant"
   "Param"
   "Clause"
   "ClauseEntry"
@@ -152,6 +208,7 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
 @datatype class RustArtifact(val kind: RustArtifactKind.Type,
                              val item: RustItem,
                              val fieldOpt: Option[RustField],
+                             val variantOpt: Option[RustVariant],
                              val paramOpt: Option[RustParam],
                              val clauseOpt: Option[Clause],
                              val entryOpt: Option[ClauseEntry],
@@ -434,7 +491,7 @@ object RustIndex {
   }
 
   @pure def artifactIn(item: RustItem, offset: Z, scopeOpt: Option[Scope]): RustArtifact = {
-    val base = RustArtifact(kind = RustArtifactKind.Item, item = item, fieldOpt = None(), paramOpt = None(),
+    val base = RustArtifact(kind = RustArtifactKind.Item, item = item, fieldOpt = None(), variantOpt = None(), paramOpt = None(),
       clauseOpt = None(), entryOpt = None(), bindingOpt = None(), scopeOpt = scopeOpt)
     item.body match {
       case Some(b) =>
@@ -482,6 +539,12 @@ object RustIndex {
         return base(kind = RustArtifactKind.Field, fieldOpt = Some(item.fields(fi)))
       }
       fi = fi + 1
+    }
+    for (v <- item.variants if v.span.contains(offset)) {
+      for (x <- v.fields if x.span.contains(offset)) {
+        return base(kind = RustArtifactKind.Field, fieldOpt = Some(x), variantOpt = Some(v))
+      }
+      return base(kind = RustArtifactKind.Variant, variantOpt = Some(v))
     }
     return base
   }

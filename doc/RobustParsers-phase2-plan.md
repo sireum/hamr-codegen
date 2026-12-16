@@ -153,6 +153,27 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   - The resolver also says which declaration a name means, so shadowing is compared, not only what is visible.
   - Left to Verus, because it depends on whether code is ghost: a ghost closure with a contract, and `proof_fn`
     closures outside of proofs.
+- **Attribute form against Verus (2026-12-16).** The same comparison on `#[verus_spec(…)]`: of 8,323 one-token edits,
+  we accept 12 that Verus rejects, most of them outside of the contracts, and reject 78 that it accepts, for the
+  reasons above.
+- **Step 7 done (2026-12-16).** Items have their parts as fields: the mode, the publish slot, and `broadcast`
+  apart from Rust's qualifiers; the return's pattern, type, and mode; the fields of tuple types and enum variants, with
+  modes and types; the paths of `broadcast use` and `broadcast group`; the target path of `assume_specification`, which
+  is also its name; and `global` declarations. `verus_impl!` and `verus_trait_impl!` are transparent.
+  `RustItemParser.checkItem` has the rules for what an item may be: the order of its qualifiers, which of them fit, what
+  a trait, an impl, an extern block, or a block holds, and when a body or value is missing or forbidden.
+  - Of 264 small programs about items, 134 had a different verdict in Verus before this step; 11 have one now, and
+    those need types or visibility (`open` without `pub`, the signature of the function an `assume_specification`
+    names). The other 253 are in the unit test.
+  - Item data agree with `verus_syn` on the 16,264 files that both accept: qualifiers, modes, returns, fields, variants,
+    and paths.
+  - Of the one-token edits of contracts above, we now accept 17 of 13,987 that Verus rejects; 7 of them are about
+    `proof_fn` closures outside of proofs, which is left to it.
+  - Verus's own library and examples have no errors. Of 62,578 real files, we report an error in 577 that syn accepts;
+    the compiler or Verus rejects the code of some of them too, and all the others are in rustc's own sources and use
+    nightly syntax (`try` blocks and `macro` items), which is out of scope. (Judging each file with the compiler found two
+    wrong rules on the way: for `const trait`, and for functions whose body an attribute macro adds.)
+  - No construct of Phase 2 is left in the corpus without being parsed, except the macros of steps 8 and 9.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.

@@ -257,8 +257,17 @@ object ContractView {
                              * reporter is never deep-copied into this record */
                            val diagnostics: ISZ[(Span, String)])
 
-/** what follows a `->`: the index after it, the pattern of a named return value, and its mode */
-@datatype class ReturnPart(val end: Z, val patternOpt: Option[SyntaxNode[RustNodeKind.Type]], val tracked: B)
+/** what follows a `->`: the index after it, the pattern of a named return value, its mode, and its type */
+@datatype class ReturnPart(val end: Z, val patternOpt: Option[SyntaxNode[RustNodeKind.Type]], val tracked: B, val typ: (Z, Z)) {
+
+  @pure def head(first: Z): ReturnHead = {
+    val pattern: (Z, Z) = patternOpt match {
+      case Some(p) => (p.firstToken, p.endToken)
+      case _ => (first, first)
+    }
+    return ReturnHead(all = (first, end), pattern = pattern, typ = typ, tracked = tracked)
+  }
+}
 
 object RustBodyParser {
 
@@ -283,16 +292,22 @@ object RustBodyParser {
       itemRanges = p.itemRanges.toIS, regions = p.regions.toIS, diagnostics = p.diagnostics.toIS))
   }
 
-  /** Split a member list (see `members`); for the item parser. `memberTypesAt` reports what is wrong. */
-  def membersAt(stream: RustStream, open: Z, close: Z, verus: B, depth0: Z, limits: ParserLimits): ISZ[(Z, Z)] = {
-    return create(stream = stream, verus = verus, scopeBase = 0, depth0 = depth0, limits = limits).members(open, close)
-  }
-
-  /** Diagnostics and regions for the member list at `open` (see `memberTypes`); for the item parser. */
-  def memberTypesAt(stream: RustStream, open: Z, end: Z, isEnum: B, verus: B, depth0: Z, limits: ParserLimits): (ISZ[(Span, String)], ISZ[Region]) = {
+  /** The fields or (`isEnum`) variants in the member list at `open`, and diagnostics and regions for it (see
+    * `memberHeads`); for the item parser. */
+  def memberHeadsAt(stream: RustStream, open: Z, end: Z, isEnum: B, verus: B, depth0: Z,
+                    limits: ParserLimits): (ISZ[FieldHead], ISZ[VariantHead], ISZ[(Span, String)], ISZ[Region]) = {
     val p = create(stream = stream, verus = verus, scopeBase = 0, depth0 = depth0, limits = limits)
-    p.memberTypes(open, end, isEnum)
-    return (p.diagnostics.toIS, p.regions.toIS)
+    var fields = ISZ[FieldHead]()
+    var variants = ISZ[VariantHead]()
+    if (isEnum) {
+      variants = p.variantHeads(open, end)
+    } else {
+      fields = p.fieldHeads(open, end)
+    }
+    for (k <- p.openLets.toIS) {
+      p.misplacedLet(k)
+    }
+    return (fields, variants, p.diagnostics.toIS, p.regions.toIS)
   }
 
 }
@@ -824,41 +839,28 @@ object RustBodyParser {
     return if (isAngleOpen(k)) genericArgs(k, end) else k
   }
 
-  /** index past a use path `a::{b, c::*} as d` (comma-separated ones when `list`) */
-  def usePathEnd(k0: Z, end: Z, list: B): Z = {
+  /** index past a use path `a::{b, c::*} as d` */
+  def usePathEnd(k0: Z, end: Z): Z = {
     var k = k0
-    var more = T
-    while (more) {
-      if (isP(k, "::")) {
-        k = k + 1
-      }
-      while (k < end && stream.namesHere(k, verus) && isP(k + 1, "::")) {
-        k = k + 2
-      }
-      if (k < end && (stream.namesHere(k, verus) || isP(k, "*") || isP(k, "{"))) {
-        if (isP(k, "{")) {
-          useGroup(k, end)
-        }
-        k = skipTree(k, end)
-      } else {
-        return k
-      }
-      if (isId(k, "as") && stream.nameable(k + 1)) {
-        k = k + 2
-      }
-      if (list && k < end && isP(k, ",")) {
-        k = k + 1
-        more = k < end && !isP(k, ";")
-      } else {
-        more = F
-      }
+    if (isP(k, "::")) {
+      k = k + 1
     }
-    return k
+    while (k < end && stream.namesHere(k, verus) && isP(k + 1, "::")) {
+      k = k + 2
+    }
+    if (k >= end || !(stream.namesHere(k, verus) || isP(k, "*") || isP(k, "{"))) {
+      return k
+    }
+    if (isP(k, "{")) {
+      useGroup(k, end)
+    }
+    k = skipTree(k, end)
+    return if (isId(k, "as") && stream.nameable(k + 1)) k + 2 else k
   }
 
   /** `usePathEnd` of a path that must be there; only its absence before the `;` is diagnosed here */
-  def requiredUsePath(k: Z, end: Z, list: B): Z = {
-    val e = usePathEnd(k, end, list)
+  def requiredUsePath(k: Z, end: Z): Z = {
+    val e = usePathEnd(k, end)
     if ((e <= k || isP(e - 1, "::")) && isP(e, ";")) {
       error(e, "Expected a path, found ';'")
     }
@@ -872,7 +874,7 @@ object RustBodyParser {
       return
     }
     for (r <- stream.splitTop(open + 1, close, ",")) {
-      val e = usePathEnd(r._1, r._2, F)
+      val e = usePathEnd(r._1, r._2)
       val missing = e <= r._1 || isP(e - 1, "::")
       if (missing || e < r._2) {
         val expected: String = if (missing) "a path" else "','"
@@ -947,7 +949,7 @@ object RustBodyParser {
   /** the attribute in the tokens `[a, b)` has a path, and after it nothing, a group, or a value */
   def checkAttr(a: Z, b: Z): Unit = {
     val m: Z = if (isP(a + 1, "!")) a + 3 else a + 2
-    if (isId(m, "unsafe") || isP(m, "::") || isP(m, "$") || isId(m, "crate") || isId(m, "self") || isId(m, "super")) {
+    if (isId(m, "unsafe") || (verus && isP(a + 1, "!") && isId(m, "trigger")) || isP(m, "::") || isP(m, "$") || isId(m, "crate") || isId(m, "self") || isId(m, "super")) {
       return
     }
     if (!stream.nameable(m)) {
@@ -1780,7 +1782,7 @@ object RustBodyParser {
     }
     val none: (Z, Z) = (k, k)
     val h = ItemHead(kind = RustItemKind.Error, verusBlock = F, attrs = attrs.toIS, vis = vis, quals = quals.toIS, keyword = k,
-      name = -1, paramsOpen = -1, paramsClose = -1, params = ISZ(), ret = none, implTrait = none, implSelf = none, bodyOpen = -1, init = none,
+      name = -1, paramsOpen = -1, paramsClose = -1, params = ISZ(), retOpt = None(), parts = ISZ(), implTrait = none, implSelf = none, bodyOpen = -1, init = none,
       end = if (k > i) k else i + 1)
     if (k >= end) {
       return h
@@ -1807,7 +1809,7 @@ object RustBodyParser {
         val b = expect(e, end, ISZ("{", ";"), "module")
         return named(bodyOpen = if (b < end && isP(b, "{")) b else -1, end = pastBlockOrSemi(b, end))
       } else if (w == "use") {
-        val e = expect(requiredUsePath(k + 1, end, F), end, ISZ(";"), "use declaration")
+        val e = expect(requiredUsePath(k + 1, end), end, ISZ(";"), "use declaration")
         return h(kind = RustItemKind.Use, end = pastSemi(e, end))
       } else if (w == "extern" && isId(k + 1, "crate")) {
         if (isP(k + 2, ";")) {
@@ -1816,23 +1818,42 @@ object RustBodyParser {
         val a: Z = if (stream.nameable(k + 2)) k + 3 else k + 2
         val b: Z = if (isId(a, "as") && stream.nameable(a + 1)) a + 2 else a
         return h(kind = RustItemKind.ExternCrate, end = pastSemi(expect(b, end, ISZ(";"), "extern crate"), end))
-      } else if (w == "broadcast" && isId(k + 1, "use")) {
-        val e = expect(requiredUsePath(k + 2, end, T), end, ISZ(";"), "broadcast use")
-        return h(kind = RustItemKind.BroadcastUse, end = pastSemi(e, end))
-      } else if (w == "broadcast" && isId(k + 1, "group")) {
+      } else if (verus && w == "broadcast" && isId(k + 1, "use")) {
+        var paths = ISZ[(Z, Z)]()
+        var e = k + 2
+        if (isP(e, "{")) {
+          paths = pathList(e)
+          e = skipTree(e, end)
+        } else {
+          // (a list without braces is an older form that Verus still accepts)
+          val ps = Buffer.create[(Z, Z)]()
+          var more = T
+          while (more) {
+            val a = e
+            e = requiredPathEnd(a, end)
+            if (e > a) {
+              ps.append((a, e))
+            }
+            more = e > a && e < end && isP(e, ",") && !isP(e + 1, ";")
+            e = if (e < end && isP(e, ",")) e + 1 else e
+          }
+          paths = ps.toIS
+        }
+        return h(kind = RustItemKind.BroadcastUse, parts = paths, end = pastSemi(expect(e, end, ISZ(";"), "broadcast use"), end))
+      } else if (verus && w == "broadcast" && isId(k + 1, "group")) {
         val (named, e) = nameAfter(h(kind = RustItemKind.BroadcastGroup, keyword = k + 1), end)
         if (named.name < 0) {
           return named
         }
         val open = expect(e, end, ISZ("{"), "broadcast group")
-        val after = pastBlockOrSemi(open, end)
-        unparsed(open, after, "broadcast group")
-        return named(end = after)
+        return named(parts = if (open < end && isP(open, "{")) pathList(open) else ISZ(), end = pastBlockOrSemi(open, end))
+      } else if (verus && w == "global") {
+        return globalHead(h, end)
       } else if (w == "const" || w == "static") {
         return constHead(h, end)
       } else if (w == "type") {
         return typeAliasHead(h, end)
-      } else if (w == "assume_specification") {
+      } else if (verus && w == "assume_specification") {
         return assumeSpecHead(h, end, full)
       } else if (w == "verus" && isP(k + 1, "!") && isP(k + 2, "{")) {
         return h(verusBlock = T, bodyOpen = k + 2, end = skipTree(k + 2, end))
@@ -1846,8 +1867,8 @@ object RustBodyParser {
     }
     // macro invocation `path!(…)` / `path! { … }`
     val bang = stream.macroBang(k)
-    if (bang >= 0 && isId(bang - 1, "verus") && isP(bang + 1, "{")) {
-      // `vstd::prelude::verus! { … }`
+    if (bang >= 0 && isP(bang + 1, "{") && (isId(bang - 1, "verus") || isId(bang - 1, "verus_impl") || isId(bang - 1, "verus_trait_impl"))) {
+      // `vstd::prelude::verus! { … }`, or the members of an impl in `verus_impl! { … }`
       return h(verusBlock = T, bodyOpen = bang + 1, end = skipTree(bang + 1, end))
     }
     if (bang >= 0 && isOpener(bang + 1)) {
@@ -1861,6 +1882,104 @@ object RustBodyParser {
     }
     regions.append(Region(RegionKind.Recovered, spanOf(i, r), "item recovery"))
     return h(end = r)
+  }
+
+  /** the end of the required expression path at `k`; a missing one is diagnosed, and then it is `k` */
+  def requiredPathEnd(k: Z, end: Z): Z = {
+    val e: Z = if (k < end && !stream.beginsItem(k, verus)) exprPath(k, end) else k
+    if (e <= k || isP(e - 1, "::")) {
+      error(e, s"Expected a path, found '${shown(e)}'")
+    }
+    return e
+  }
+
+  /** the paths in the braces at `open`, which may have attributes */
+  def pathList(open: Z): ISZ[(Z, Z)] = {
+    val close = stream.matchIdx(open)
+    val r = Buffer.create[(Z, Z)]()
+    if (close < 0) {
+      // (diagnosed once for the file)
+      return ISZ()
+    }
+    for (g <- stream.splitTop(open + 1, close, ",")) {
+      val a = stream.attrsEnd(g._1, g._2)
+      checkAttrs(g._1, a)
+      val e = requiredPathEnd(a, g._2)
+      if (e > a) {
+        r.append((a, e))
+      }
+      if (e > a && e < g._2) {
+        error(e, s"Expected ',' after a path, found '${shown(e)}'")
+      }
+      if (e < g._2) {
+        regions.append(Region(RegionKind.Recovered, spanOf(e, g._2), "path list"))
+      }
+    }
+    return r.toIS
+  }
+
+  /** Verus `global size_of T == n;` or `global layout T is size == n, align == m;` (syn `Global`) */
+  def globalHead(h: ItemHead, end: Z): ItemHead = {
+    val isLayout = isId(h.keyword + 1, "layout")
+    if (!isLayout && !isId(h.keyword + 1, "size_of")) {
+      error(h.keyword + 1, s"Expected 'size_of' or 'layout' after 'global', found '${shown(h.keyword + 1)}'")
+      return h(end = pastSemi(resync(h.keyword + 1, end, ISZ(";"), "global"), end))
+    }
+    val a = h.keyword + 2
+    var k = requiredTypeEnd(a, end)
+    val parts = Buffer.create[(Z, Z)]()
+    parts.append((a, k))
+    if (k > a) {
+      // (Verus makes a name of the type)
+      var ok = T
+      for (j <- a until k) {
+        for (c <- conversions.String.toCis(tok(j).text) if !(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '<' || c == '>')) {
+          ok = F
+        }
+      }
+      if (!ok) {
+        error(a, "The type of a 'global' has only letters, digits, '<', and '>'")
+      }
+    }
+    if (isLayout) {
+      k = expectWord(k, end, "is")
+      k = expectWord(k, end, "size")
+    }
+    k = globalNumber(k, end, parts)
+    if (isLayout && k < end && isP(k, ",")) {
+      k = expectWord(k + 1, end, "align")
+      k = globalNumber(k, end, parts)
+    }
+    return h(kind = RustItemKind.GlobalLayout, parts = parts.toIS, end = pastSemi(expect(k, end, ISZ(";"), "global"), end))
+  }
+
+  /** index past the word `w` at `k`; a missing one is diagnosed */
+  def expectWord(k: Z, end: Z, w: String): Z = {
+    if (k < end && isId(k, w)) {
+      return k + 1
+    }
+    error(k, s"Expected '$w', found '${shown(k)}'")
+    return k
+  }
+
+  /** index past `== n` at `k`, where the number is added to `parts` */
+  def globalNumber(k: Z, end: Z, parts: Buffer[(Z, Z)]): Z = {
+    if (k + 1 < end && isP(k, "==") && tok(k + 1).kind == RustTokenKind.Int) {
+      parts.append((k + 1, k + 2))
+      val cs = conversions.String.toCis(stream.toks.source.text(tok(k + 1).span))
+      val isHex = cs.size > 1 && cs(1) == 'x'
+      var suffixed = F
+      for (j <- (if (cs.size > 1 && cs(0) == '0' && (cs(1) == 'x' || cs(1) == 'o' || cs(1) == 'b')) 2 else 0) until cs.size) {
+        val c = cs(j)
+        suffixed = suffixed || (('a' <= c && c <= 'z' && !(isHex && c <= 'f')) || ('A' <= c && c <= 'Z' && !(isHex && c <= 'F')))
+      }
+      if (suffixed) {
+        error(k + 1, "The number has no type here")
+      }
+      return k + 2
+    }
+    error(k, s"Expected '==' and a number, found '${shown(k)}'")
+    return k
   }
 
   /** `h` with the name after its keyword, and the index after it. Without a name, that is diagnosed,
@@ -1925,11 +2044,12 @@ object RustBodyParser {
       error(k, s"Expected '(' after function name '${tok(h.name).text}', found '${shown(k)}'")
     }
     val params = openSignature(h = h, paramsOpen = paramsOpen, paramsClose = paramsClose, first = if (paramsOpen >= 0) paramsOpen else h.name, full = full)
-    var ret: (Z, Z) = (k, k)
+    val retFirst = k + 1
+    var retOpt: Option[ReturnHead] = None()
     var view = contractView
     if (k < end && isP(k, "->")) {
-      val r = returnPart(k + 1, end, T)
-      ret = (k + 1, r.end)
+      val r = returnPart(retFirst, end, T)
+      retOpt = Some(r.head(retFirst))
       view = returnView(view, r)
       k = r.end
     }
@@ -1940,7 +2060,7 @@ object RustBodyParser {
       k = afterSpecs
       bodySees = after.sees
       if (after.ret >= 0) {
-        checkReturnNames(ret._1, F, after.ret)
+        checkReturnNames(retFirst, F, after.ret)
       }
     }
     k = expect(k, end, ISZ("{", ";"), "function")
@@ -1956,7 +2076,7 @@ object RustBodyParser {
       }
     }
     popScope(itemEnd)
-    return h(paramsOpen = paramsOpen, paramsClose = paramsClose, params = params, ret = ret, bodyOpen = if (hasBody) k else -1, end = itemEnd)
+    return h(paramsOpen = paramsOpen, paramsClose = paramsClose, params = params, retOpt = retOpt, bodyOpen = if (hasBody) k else -1, end = itemEnd)
   }
 
   def adtHead(h0: ItemHead, end: Z): ItemHead = {
@@ -2203,50 +2323,90 @@ object RustBodyParser {
     return j + 1 < b && stream.nameable(j) && isP(j + 1, ":")
   }
 
-  /** Check the types in a struct's, union's, or enum's member list whose opener is at `open`, so
-    * damage there is diagnosed like damage in a signature (§4). */
-  def memberTypes(open: Z, end: Z, isEnum: B): Unit = {
+  /** The fields of a struct, a union, or a variant, whose list opens with the `{` or `(` at `open`. Damage there
+    * is diagnosed like damage in a signature (§4). */
+  def fieldHeads(open: Z, end: Z): ISZ[FieldHead] = {
     val close = memberClose(open, end)
-    val ranges: ISZ[(Z, Z)] = if (!isEnum && isP(open, "{")) members(open, close) else stream.splitTop(open + 1, close, ",")
-    for (r <- ranges if r._2 <= r._1) {
-      error(r._1, s"Expected a member declaration, found '${shown(r._1)}'")
-    }
-    for (r <- ranges if r._2 > r._1) {
-      var k = stream.visEnd(stream.attrsEnd(r._1, r._2), r._2)
-      if (isEnum) {
-        if (stream.nameable(k)) {
-          k = k + 1
-        } else {
-          error(k, s"Expected a variant name, found '${shown(k)}'")
-        }
-        if (k < r._2 && (isP(k, "(") || isP(k, "{"))) {
-          memberTypes(k, r._2, F)
-          k = skipTree(k, r._2)
-        }
+    val named = isP(open, "{")
+    val r = Buffer.create[FieldHead]()
+    for (m <- (if (named) members(open, close) else stream.splitTop(open + 1, close, ","))) {
+      if (m._2 <= m._1) {
+        error(m._1, s"Expected a member declaration, found '${shown(m._1)}'")
       } else {
-        if ((isId(k, "ghost") || isId(k, "tracked") || isId(k, "exec")) && k + 1 < r._2 && !isP(k + 1, ":") && !isP(k + 1, "::") && !isAngleOpen(k + 1)) {
+        val visStart = stream.attrsEnd(m._1, m._2)
+        checkAttrs(m._1, visStart)
+        var k = stream.visEnd(visStart, m._2)
+        val vis = (visStart, k)
+        var mode: Z = -1
+        // (in Verus these words are no names; a type can be a path that starts with one)
+        if (verus && (isId(k, "ghost") || isId(k, "tracked") || isId(k, "exec")) && !isP(k + 1, "::")) {
+          mode = k
           k = k + 1
         }
-        if (isP(open, "{")) {
+        var name: Z = -1
+        if (named) {
           if (stream.nameable(k) && isP(k + 1, ":")) {
+            name = k
             k = k + 2
           } else {
             error(k, s"Expected a field name and ':', found '${shown(k)}'")
             k = k + 1
           }
         }
-        val (_, e) = typ(k, r._2, T)
-        k = e
-      }
-      if (isEnum && k < r._2 && isP(k, "=")) {
-        // a discriminant
-        k = constExprEnd(k + 1, r._2)
-      }
-      if (k < r._2) {
-        error(k, s"Unexpected '${shown(k)}' in a member declaration")
-        regions.append(Region(RegionKind.Recovered, spanOf(k, r._2), "member declaration"))
+        val (_, e) = typ(k, m._2, T)
+        memberRest(e, m._2)
+        if (!named || name >= 0) {
+          r.append(FieldHead(all = m, vis = vis, mode = mode, name = name, typ = (k, e)))
+        }
       }
     }
+    return r.toIS
+  }
+
+  /** what is left of a member at `k` is diagnosed */
+  def memberRest(k: Z, end: Z): Unit = {
+    if (k < end) {
+      error(k, s"Unexpected '${shown(k)}' in a member declaration")
+      regions.append(Region(RegionKind.Recovered, spanOf(k, end), "member declaration"))
+    }
+  }
+
+  /** the variants of the enum whose list opens at `open` */
+  def variantHeads(open: Z, end: Z): ISZ[VariantHead] = {
+    val close = memberClose(open, end)
+    val r = Buffer.create[VariantHead]()
+    for (m <- stream.splitTop(open + 1, close, ",")) {
+      if (m._2 <= m._1) {
+        error(m._1, s"Expected a member declaration, found '${shown(m._1)}'")
+      } else {
+        val visStart = stream.attrsEnd(m._1, m._2)
+        checkAttrs(m._1, visStart)
+        val name = stream.visEnd(visStart, m._2)
+        var k = name
+        if (stream.nameable(k)) {
+          k = k + 1
+        } else {
+          error(k, s"Expected a variant name, found '${shown(k)}'")
+        }
+        var group: Z = -1
+        var fields = ISZ[FieldHead]()
+        if (k < m._2 && (isP(k, "(") || isP(k, "{"))) {
+          group = k
+          fields = fieldHeads(k, m._2)
+          k = skipTree(k, m._2)
+        }
+        var value = (k, k)
+        if (k < m._2 && isP(k, "=")) {
+          value = (k + 1, constExprEnd(k + 1, m._2))
+          k = value._2
+        }
+        memberRest(k, m._2)
+        if (stream.nameable(name)) {
+          r.append(VariantHead(all = m, name = name, open = group, fields = fields, value = value))
+        }
+      }
+    }
+    return r.toIS
   }
 
   /** Verus `assume_specification<G>[ path ](params) -> T where … requires … ensures …;` */
@@ -2255,10 +2415,19 @@ object RustBodyParser {
     k = expect(k, end, ISZ("["), "assume_specification")
     var paramsOpen: Z = -1
     var paramsClose: Z = -1
-    var ret: (Z, Z) = (k, k)
+    var retOpt: Option[ReturnHead] = None()
+    var target = ISZ[(Z, Z)]()
     var params = ISZ[(Z, Z)]()
     if (k < end && isP(k, "[")) {
-      unparsed(k, skipTree(k, end), "path of assume_specification")
+      val close = closeOf(k, end)
+      val e = requiredPathEnd(k + 1, close)
+      if (e > k + 1) {
+        target = ISZ((k + 1, e))
+        if (e < close) {
+          error(e, s"Expected ']' after the path of assume_specification, found '${shown(e)}'")
+          regions.append(Region(RegionKind.Recovered, spanOf(e, close), "path of assume_specification"))
+        }
+      }
       k = skipTree(k, end)
       if (k < end && isP(k, "(")) {
         paramsOpen = k
@@ -2277,19 +2446,23 @@ object RustBodyParser {
       var view = contractView
       if (k < end && isP(k, "->")) {
         val r = returnPart(k + 1, end, T)
-        ret = (k + 1, r.end)
+        retOpt = Some(r.head(k + 1))
         view = returnView(view, r)
         k = r.end
+      }
+      val retFirst: Z = retOpt match {
+        case Some(x) => x.all._1
+        case _ => k
       }
       k = whereEnd(k, end)
       k = contract(k0 = k, limit = end, context = ClauseContext.AssumeSpecification, inAttr = F, owner = h.keyword, view0 = view)._1
       if (view.ret >= 0) {
-        checkReturnNames(ret._1, F, view.ret)
+        checkReturnNames(retFirst, F, view.ret)
       }
       k = expect(k, end, ISZ(";"), "assume_specification")
       popScope(pastSemi(k, end))
     }
-    return h(kind = RustItemKind.AssumeSpecification, paramsOpen = paramsOpen, paramsClose = paramsClose, params = params, ret = ret, end = pastSemi(k, end))
+    return h(kind = RustItemKind.AssumeSpecification, paramsOpen = paramsOpen, paramsClose = paramsClose, params = params, retOpt = retOpt, parts = target, end = pastSemi(k, end))
   }
 
   /** a statement starting with an expression that ends at its block (Rust's earlier boundary rule,
@@ -4236,14 +4409,14 @@ object RustBodyParser {
           }
           regions.append(Region(RegionKind.Recovered, spanOf(e, close), "return type"))
         }
-        return ReturnPart(end = close + 1, patternOpt = Some(pat), tracked = inner || t > i)
+        return ReturnPart(end = close + 1, patternOpt = Some(pat), tracked = inner || t > i, typ = (colon + 1, e))
       }
     }
     val k = typeEnd(t, end, allowPlus)
     if (k <= t) {
       error(t, s"Expected a return type, found '${shown(t)}'")
     }
-    return ReturnPart(end = k, patternOpt = None(), tracked = t > i)
+    return ReturnPart(end = k, patternOpt = None(), tracked = t > i, typ = (t, k))
   }
 
   /** The return type of a function pointer, `Fn(…)`, `spec_fn`, or (`modes`) `proof_fn` type, just after its

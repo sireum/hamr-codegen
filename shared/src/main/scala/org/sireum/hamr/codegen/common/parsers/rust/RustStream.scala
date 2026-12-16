@@ -245,7 +245,8 @@ import org.sireum.hamr.codegen.common.parsers.{Span, TriviaKind}
       case "macro_rules" => return isP(kw + 1, "!")
       case "verus" => return isP(kw + 1, "!") && isP(kw + 2, "{") && !isP(kw - 1, "::")
       case "broadcast" => return verus && (isId(kw + 1, "group") || isId(kw + 1, "use"))
-      case "assume_specification" => return isP(kw + 1, "[") || isP(kw + 1, "<")
+      case "global" => return verus && (isId(kw + 1, "size_of") || isId(kw + 1, "layout"))
+      case "assume_specification" => return verus && (isP(kw + 1, "[") || isP(kw + 1, "<"))
       case _ => return F
     }
   }
@@ -570,7 +571,7 @@ object RustStream {
 
   /** words that start an item or its qualifiers */
   @pure def isItemWord(w: String, verus: B): B = {
-    return w == "pub" || w == "use" || w == "mod" || w == "macro_rules" || w == "verus" || w == "assume_specification" ||
+    return w == "pub" || w == "use" || w == "mod" || w == "macro_rules" || w == "verus" || (verus && (w == "assume_specification" || w == "global")) ||
       isQualifierWord(w, verus) || isQualifiedItemWord(w)
   }
 
@@ -719,6 +720,16 @@ object RustStream {
   }
 }
 
+/** what follows the `->` of a function, as token ranges: all of it, the pattern of a named return value (empty
+  * without one), and its type */
+@datatype class ReturnHead(val all: (Z, Z), val pattern: (Z, Z), val typ: (Z, Z), val tracked: B)
+
+/** a field of a struct, union, or enum variant, as token indices; `mode` and `name` are -1 where there is none */
+@datatype class FieldHead(val all: (Z, Z), val vis: (Z, Z), val mode: Z, val name: Z, val typ: (Z, Z))
+
+/** a variant of an enum, as token indices: its name, the opener of its fields or -1, and its discriminant */
+@datatype class VariantHead(val all: (Z, Z), val name: Z, val open: Z, val fields: ISZ[FieldHead], val value: (Z, Z))
+
 /** The structure of an item's header and its extent, as token indices (-1 or an empty range where
   * a part is absent). Computed by `RustBodyParser.itemHead` for items at every level. */
 @datatype class ItemHead(val kind: RustItemKind.Type,
@@ -735,11 +746,13 @@ object RustStream {
                          val paramsClose: Z,
                          /** the whole parameters, as ranges inside them */
                          val params: ISZ[(Z, Z)],
-                         /** the return type after `->`, its Verus mode included */
-                         val ret: (Z, Z),
+                         val retOpt: Option[ReturnHead],
                          /** an impl's trait and self type */
                          val implTrait: (Z, Z),
                          val implSelf: (Z, Z),
+                         /** The paths of a `broadcast use` or `broadcast group`, or the target path of an
+                           * `assume_specification`; or the type, size, and optional alignment of a `global`. */
+                         val parts: ISZ[(Z, Z)],
                          /** the `{` of a body or member list, or a tuple struct's `(` */
                          val bodyOpen: Z,
                          /** a `const` or `static` initializer or block */
