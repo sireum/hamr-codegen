@@ -1,0 +1,1022 @@
+// #Sireum
+package org.sireum.hamr.codegen.common.gumboc
+
+import org.sireum._
+import org.sireum.hamr.codegen.common.CommonUtil.{IdPath, Store}
+import org.sireum.hamr.codegen.common.gumboc.GumboCEmit._
+import org.sireum.hamr.codegen.common.gumboc.GumboCNorm._
+import org.sireum.hamr.codegen.common.gumboc.GumboCTyping.CTy
+import org.sireum.hamr.codegen.common.symbols._
+import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArraySizeKind, ArrayType, RecordType}
+import org.sireum.hamr.ir
+import org.sireum.lang.{ast => AST}
+import org.sireum.message.Reporter
+
+/** The C GUMBOX predicates (milestone 1, step 2c; ~/devel/archive/ros2-unit-testing/m1/step2/PLAN.md,
+  * "2c design"). arsit's GumboX predicate set (`arsit/gcl/GumboXGen.scala`) -- its names, the
+  * conditions under which each exists, its parameters (arsit's sets, sorted by arsit's symbol kind and
+  * name) and the order in which aggregates evaluate their constituents -- over the C core of 2b:
+  * - per model, the portable types and the datatype invariants (`hamr_gx_D_Inv_<T>`);
+  * - per thread, `<P>_gumbox.{h,c}` (`<P>` = `gx_` + the mangled thread path): its clauses, their
+  *   aggregates and guards, and its pre/post-state containers with container-taking wrappers.
+  * Every predicate returns a `hamr_gx_result` (verdict, first false clause, first error with its
+  * clause and site, first NaN observation). A public predicate validates its inputs, then calls its
+  * unvalidated `_u` form; aggregates call `_u` forms, so inputs are validated once. */
+object GumboCGen {
+
+  val toolName: String = GumboCTypes.toolName
+
+  /** arsit's parameter kinds, in its sort order (`GumboXGenUtil.SymbolKind`) */
+  @enum object Kind {
+    "Integration"
+    "StateVarPre"
+    "StateVar"
+    "InEvent"
+    "InEventData"
+    "InData"
+    "OutEvent"
+    "OutEventData"
+    "OutData"
+  }
+
+  /** A predicate's parameter: arsit's kind and name, its C name, whether a presence flag
+    * `<cName>_present` precedes its value, and its value's type (none for a pure event). */
+  @datatype class Param(val kind: Kind.Type,
+                        val arsitName: String,
+                        val cName: String,
+                        val presence: B,
+                        val valueType: Option[AadlType]) {
+
+    @strictpure def ty: CTy = valueType match {
+      case Some(t) => aadlCTy(t)
+      case _ => CTy.Empty()
+    }
+
+    /** the C names it declares */
+    @strictpure def names: ISZ[String] =
+      (if (presence) ISZ[String](s"${cName}_present") else ISZ[String]()) ++
+        (if (valueType.nonEmpty) ISZ[String](cName) else ISZ[String]())
+
+    @strictpure def decls: ISZ[ST] =
+      (if (presence) ISZ[ST](st"bool ${cName}_present") else ISZ[ST]()) ++
+        (if (valueType.isEmpty) ISZ[ST]()
+        else if (byPtr(ty)) ISZ[ST](st"const ${GumboCTypes.cName(valueType.get)} *$cName")
+        else ISZ[ST](st"${GumboCTypes.cName(valueType.get)} $cName"))
+
+    /** its arguments, read from a container `c` (a pointer) */
+    @strictpure def fromContainer(c: String): ISZ[ST] =
+      (if (presence) ISZ[ST](st"$c->${cName}_present") else ISZ[ST]()) ++
+        (if (valueType.nonEmpty) ISZ[ST](if (byPtr(ty)) st"&$c->$cName" else st"$c->$cName") else ISZ[ST]())
+
+    /** a container's fields for it */
+    @strictpure def fields: ISZ[ST] =
+      (if (presence) ISZ[ST](st"bool ${cName}_present;") else ISZ[ST]()) ++
+        (if (valueType.isEmpty) ISZ[ST]() else ISZ[ST](st"${GumboCTypes.cName(valueType.get)} $cName;"))
+
+    /** whether its value is valid (an absent event's payload always is), if any check is needed */
+    @strictpure def validity: Option[ST] = valueType match {
+      case Some(t) =>
+        GumboCTypes.validExp(t, if (byPtr(ty)) s"(*$cName)" else cName) match {
+          case Some(v) => if (presence) Some(st"(!${cName}_present || $v)") else Some(v)
+          case _ => None()
+        }
+      case _ => None()
+    }
+  }
+
+  @strictpure def argsOf(ps: ISZ[Param]): ISZ[ST] = for (p <- ps; n <- p.names) yield st"$n"
+
+  @strictpure def declsOf(ps: ISZ[Param]): ST =
+    if (ps.isEmpty) st"void" else st"${(for (p <- ps; d <- p.decls) yield d, ", ")}"
+
+  /** arsit's `sortParam`: by kind, then by arsit's name */
+  @pure def sortParams(ps: ISZ[Param]): ISZ[Param] = {
+    var r = ISZ[Param]()
+    for (k <- Kind.elements) {
+      r = r ++ ops.ISZOps(ops.ISZOps(ps).filter((p: Param) => p.kind == k)).sortWith((a: Param, b: Param) => a.arsitName <= b.arsitName)
+    }
+    return r
+  }
+
+  /** the parameters of a and b, each once */
+  @pure def union(a: ISZ[Param], b: ISZ[Param]): ISZ[Param] = {
+    var r = a
+    for (p <- b if !ops.ISZOps(r).contains(p)) {
+      r = r :+ p
+    }
+    return r
+  }
+
+  /** a call of a predicate's or invariant's `_u` form */
+  @datatype class Call(val fn: String, val args: ISZ[ST])
+
+  /** a commented group of an aggregate's calls, in evaluation order */
+  @datatype class Segment(val comment: String, val calls: ISZ[Call])
+
+  /** A clause: its descriptor (`<name>_clause`), and the C function of its body. */
+  @datatype class Leaf(val owner: String, val kind: String, val id: String, val body: CFun)
+
+  /** A predicate `name` (its C name) over sorted `params`: a clause (`leaf`), or an aggregate that
+    * holds when `guard` (a presence flag) is false and otherwise combines its segments' calls. */
+  @datatype class Pred(val name: String,
+                       val doc: String,
+                       val params: ISZ[Param],
+                       val leaf: Option[Leaf],
+                       val guard: Option[String],
+                       val segments: ISZ[Segment]) {
+    @strictpure def call: Call = Call(s"${name}_u", argsOf(params))
+  }
+
+  /** A thread's files: `<prefix>_gumbox.h` and `.c`. */
+  @datatype class ThreadFiles(val path: IdPath, val prefix: String, val header: ST, val source: ST)
+
+  /** The model's C GUMBOX: the portable types, the datatype invariants (if any type has one), and
+    * the files of each thread that generated without error. */
+  @datatype class Files(val types: ST,
+                        val stringCapacity: Z,
+                        val invariantsHeader: Option[ST],
+                        val invariantsSource: Option[ST],
+                        val threads: ISZ[ThreadFiles])
+
+  val invariantsName: String = "hamr_gumbox_invariants"
+
+  @pure def dInvName(t: AadlType): String = {
+    return s"hamr_gx_D_Inv_${GumboCTypes.mangle(t.classifier)}"
+  }
+
+  @pure def dInvGuardName(t: AadlType): String = {
+    return s"hamr_gx_D_Inv_Guard_${GumboCTypes.mangle(t.classifier)}"
+  }
+
+  /** arsit's `GumboGen.convertToMethodName`: an id's characters other than letters and 1..9 become
+    * `_`, and a leading digit gets a `_` before it */
+  @pure def methodName(s: String): String = {
+    var cis = ISZ[C]()
+    for (c <- conversions.String.toCis(s)) {
+      cis = cis :+ (if ((c >= '1' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) c else '_')
+    }
+    if (cis.nonEmpty && cis(0) >= '1' && cis(0) <= '9') {
+      cis = '_' +: cis
+    }
+    return conversions.String.fromCis(cis)
+  }
+
+  @pure def cString(s: String): String = {
+    return ops.StringOps(ops.StringOps(s).replaceAllLiterally("\\", "\\\\")).replaceAllLiterally("\"", "\\\"")
+  }
+
+  def generate(symbolTable: SymbolTable, aadlTypes: AadlTypes, store: Store, maxStringSize: Z, reporter: Reporter): Files = {
+    return GumboCGenerator(symbolTable, aadlTypes, store, maxStringSize, reporter).generate()
+  }
+}
+
+import GumboCGen._
+
+/** One generation run over a model (`GumboCGen.generate`). */
+@record class GumboCGenerator(val symbolTable: SymbolTable,
+                              val aadlTypes: AadlTypes,
+                              val store: Store,
+                              val maxStringSize: Z,
+                              val reporter: Reporter) {
+
+  // the model types the emitted expressions name, and whether they name hamr_String (every emitter's)
+  var exprTypes: ISZ[AadlType] = ISZ()
+  var usesString: B = F
+
+  // the types with a D_Inv (arsit's set), and those whose D_Inv generated
+  var invTypes: ISZ[AadlType] = ISZ()
+  var invOk: ISZ[String] = ISZ()
+
+  def generate(): Files = {
+    val portable = GumboCTypes.generate(aadlTypes = aadlTypes, symbolTable = symbolTable, maxStringSize = maxStringSize,
+      extraTypes = ISZ(), exprTypes = ISZ(), exprString = F, reporter = reporter)
+    val defined: ISZ[String] = for (t <- portable.types) yield t.name
+    invTypes = for (t <- portable.types if ops.ISZOps(arsitInvariantTypes()).contains(t.name)) yield t
+    val inv: Option[(ST, ST)] = if (invTypes.isEmpty) None() else Some(invariants(portable.stringCapacity))
+    var threads = ISZ[ThreadFiles]()
+    for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
+      thread(t, portable.stringCapacity, defined) match {
+        case Some(f) => threads = threads :+ f
+        case _ =>
+      }
+    }
+    // the header defines what the expressions name too (a String or enum literal); its diagnostics
+    // were reported by the first call
+    val header = GumboCTypes.generate(aadlTypes = aadlTypes, symbolTable = symbolTable, maxStringSize = maxStringSize,
+      extraTypes = ISZ(), exprTypes = exprTypes, exprString = usesString, reporter = Reporter.create)
+    return Files(
+      types = header.header,
+      stringCapacity = header.stringCapacity,
+      invariantsHeader = inv.map((p: (ST, ST)) => p._1),
+      invariantsSource = inv.map((p: (ST, ST)) => p._2),
+      threads = threads)
+  }
+
+  /** arsit's types with a D_Inv (`GumboXPlugin.handleArsitInitializePlugin`): fixed arrays, types with
+    * a GUMBO annex, and every record or array holding one of those, at any depth */
+  def arsitInvariantTypes(): ISZ[String] = {
+    var set = ISZ[String]()
+    for (e <- aadlTypes.typeMap.entries) {
+      e._2 match {
+        case a: ArrayType if a.kind == ArraySizeKind.Fixed => set = set :+ e._1
+        case _ =>
+          if (datatypeAnnex(e._2).nonEmpty) {
+            set = set :+ e._1
+          }
+      }
+    }
+    var changed = T
+    while (changed) {
+      changed = F
+      for (e <- aadlTypes.typeMap.entries if !ops.ISZOps(set).contains(e._1)) {
+        val inner: ISZ[AadlType] = e._2 match {
+          case r: RecordType => r.fields.values
+          case a: ArrayType => ISZ(a.baseType)
+          case _ => ISZ()
+        }
+        if (ops.ISZOps(inner).exists((f: AadlType) => ops.ISZOps(set).contains(f.name))) {
+          set = set :+ e._1
+          changed = T
+        }
+      }
+    }
+    return set
+  }
+
+  /** a datatype's GUMBO annex (keyed by its qualified name as one segment) */
+  def datatypeAnnex(t: AadlType): Option[GclAnnexClauseInfo] = {
+    symbolTable.annexClauseInfos.get(ISZ(t.name)) match {
+      case Some(infos) =>
+        for (i <- infos) {
+          i match {
+            case g: GclAnnexClauseInfo => return Some(g)
+            case _ =>
+          }
+        }
+        return None()
+      case _ => return None()
+    }
+  }
+
+  @pure def isInv(t: AadlType): B = {
+    return ops.ISZOps(invTypes).exists((x: AadlType) => x.name == t.name)
+  }
+
+  /** The functions of a predicate: its `_u` form and its public, validating form (with prototypes),
+    * and, for a clause, its descriptor. `isStatic`: the `_u` form is local to its file. */
+  def emitPred(p: Pred, isStatic: B): (ST, ST, ST, ST) = {
+    val decls = declsOf(p.params)
+    val uSig = st"${if (isStatic) "static " else ""}hamr_gx_result ${p.name}_u($decls)"
+    val uBody: ST = p.leaf match {
+      case Some(l) =>
+        st"""hamr_gx_ctx cx;
+            |bool v = false;
+            |hamr_gx_init(&cx);
+            |bool ok = ${p.name}_e(&cx, ${(argsOf(p.params) :+ st"&v", ", ")});
+            |return hamr_gx_clause_result(&cx, ok, v, &${p.name}_clause);"""
+      case _ =>
+        val used: ISZ[String] = (for (s <- p.segments; c <- s.calls; a <- c.args) yield a.render) ++ p.guard.toIS
+        val unused: ISZ[ST] = for (q <- p.params; n <- q.names if !ops.ISZOps(used).contains(n)) yield st"(void) $n;"
+        val guard: Option[ST] = p.guard match {
+          case Some(g) =>
+            Some(
+              st"""if (!$g) {
+                  |  return r;
+                  |}""")
+          case _ => None()
+        }
+        val segs: ISZ[ST] = for (s <- p.segments) yield
+          st"""${if (s.comment == "") st"" else st"/* ${s.comment} */"}
+              |${(for (c <- s.calls) yield
+            st"""if (!hamr_gx_and(&r, ${c.fn}(${(c.args, ", ")}))) {
+                |  return r;
+                |}""", "\n")}"""
+        st"""hamr_gx_result r = hamr_gx_holds();
+            |${(unused, "\n")}
+            |$guard
+            |${(segs, "\n")}
+            |return r;"""
+    }
+    val checks: ISZ[ST] =
+      for (i <- p.params.indices; v <- p.params(i).validity.toIS) yield
+        st"""if (!$v) {
+            |  return hamr_gx_invalid(${i + 1}u);
+            |}"""
+    val pubSig = st"hamr_gx_result ${p.name}($decls)"
+    return (
+      st"$uSig;",
+      st"""$uSig {
+          |  $uBody
+          |}""",
+      st"""/* ${p.doc} */
+          |$pubSig;""",
+      st"""$pubSig {
+          |  ${(checks, "\n")}
+          |  return ${p.name}_u(${(argsOf(p.params), ", ")});
+          |}""")
+  }
+
+  /** an invariant part's argument: its lvalue, or its address if it is passed by pointer */
+  @strictpure def part(et: AadlType, lv: ST): ST = if (byPtr(aadlCTy(et))) st"&$lv" else lv
+
+  /** a container struct of sorted params' fields */
+  @pure def container(name: String, ps: ISZ[Param], what: String): ST = {
+    val fields: ISZ[ST] = for (p <- sortParams(ps); f <- p.fields) yield f
+    return (
+      st"""/* $what */
+          |typedef struct $name {
+          |  ${if (fields.isEmpty) st"uint8_t none_; /* (no fields: C forbids an empty struct) */" else st"${(fields, "\n")}"}
+          |} $name;""")
+  }
+
+  @pure def clauseDecl(p: Pred): Option[ST] = {
+    return p.leaf.map((l: Leaf) => st"extern const hamr_gx_clause ${p.name}_clause;")
+  }
+
+  @pure def clauseDef(p: Pred): Option[ST] = {
+    return p.leaf.map((l: Leaf) =>
+      st"""const hamr_gx_clause ${p.name}_clause = {"${cString(l.owner)}", "${l.kind}", "${cString(l.id)}"};""")
+  }
+
+  /** The datatype invariants: `hamr_gx_D_Inv_<T>` per type of arsit's set, recursive (PLAN.md, 2c0):
+    * the type's own clauses in declaration order, then each field of a type with one, then each
+    * element in index order (a fixed array's size, arsit's first check, always holds in C). A type
+    * whose clauses do not generate, or that holds one that does not, gets none: an error says why. */
+  def invariants(capacity: Z): (ST, ST) = {
+    val r = Reporter.create
+    val nz = GumboCNormalizer(r)
+    val em = GumboCEmitter(aadlTypes, capacity, nz, r)
+    var leaves = ISZ[Pred]()
+    var dinvs = ISZ[(AadlType, ISZ[Pred])]()
+    for (t <- invTypes) {
+      var own = ISZ[Pred]()
+      var ok = T
+      datatypeAnnex(t) match {
+        case Some(g) =>
+          val path = ops.StringOps(ops.StringOps(t.name).replaceAllLiterally("::", "^")).split((c: C) => c == '^')
+          val ctx = GumboCNorm.invariantCtx(path, g, aadlTypes, store)
+          val vty = aadlCTy(t)
+          val value = Param(Kind.StateVar, "value", "value", F, Some(t))
+          val env = Env(inPort = "", outPort = "", present = "", preState = "", postState = "",
+            value = if (byPtr(vty)) "(*value)" else "value", aggByPtr = F, payloadPresent = F)
+          for (i <- g.annex.invariants) {
+            val name = s"hamr_gx_${GumboCTypes.mangle(t.classifier)}_${methodName(i.id)}_Invariant"
+            nz.normalize(i.exp, ctx) match {
+              case Some(n) =>
+                em.function(s"${name}_e", value.decls, n, env, T, None()) match {
+                  case Some(f) =>
+                    own = own :+ Pred(name, s"invariant ${i.id} of ${t.name}", ISZ(value), Some(Leaf(t.name, "invariant", i.id, f)), None(), ISZ())
+                  case _ => ok = F
+                }
+              case _ => ok = F
+            }
+          }
+        case _ =>
+      }
+      if (ok) {
+        dinvs = dinvs :+ ((t, own))
+        leaves = leaves ++ own
+      }
+    }
+    val fs0 = em.functions(symbolTable, store)
+    // a type fails with a clause calling a failed function, and with a field or element type that failed
+    var failed: ISZ[String] = for (d <- dinvs if ops.ISZOps(d._2).exists((p: Pred) => em.callsFailed(p.leaf.get.body.callees, fs0))) yield d._1.name
+    for (t <- invTypes if !ops.ISZOps(dinvs).exists((d: (AadlType, ISZ[Pred])) => d._1.name == t.name)) {
+      failed = failed :+ t.name
+    }
+    var changed = T
+    while (changed) {
+      changed = F
+      for (d <- dinvs if !ops.ISZOps(failed).contains(d._1.name)) {
+        val inner: ISZ[AadlType] = d._1 match {
+          case rt: RecordType => rt.fields.values
+          case a: ArrayType => ISZ(a.baseType)
+          case _ => ISZ()
+        }
+        for (f <- inner if ops.ISZOps(failed).contains(f.name) && !ops.ISZOps(failed).contains(d._1.name)) {
+          reporter.error(None(), GumboCGen.toolName, s"${d._1.name} has no datatype invariant in C: the invariant of ${f.name}, which it holds, could not be generated")
+          failed = failed :+ d._1.name
+          changed = T
+        }
+      }
+    }
+    reporter.reports(r.messages)
+    val good: ISZ[(AadlType, ISZ[Pred])] = for (d <- dinvs if !ops.ISZOps(failed).contains(d._1.name)) yield d
+    invOk = for (d <- good) yield d._1.name
+    val goodLeaves: ISZ[Pred] = for (d <- good; p <- d._2) yield p
+    val fs = fs0.reachable(for (p <- goodLeaves; c <- p.leaf.get.body.callees) yield c)
+    exprTypes = exprTypes ++ (for (x <- em.exprTypes if !ops.ISZOps(exprTypes).contains(x)) yield x)
+    usesString = usesString || em.usesString
+
+    var protos = ISZ[ST]()
+    var defs = ISZ[ST]()
+    var pubProtos = ISZ[ST]()
+    var pubDefs = ISZ[ST]()
+    for (p <- goodLeaves) {
+      val (up, ud, pp, pd) = emitPred(p, T)
+      protos = protos :+ up
+      defs = defs :+ ud
+      pubProtos = pubProtos :+ pp
+      pubDefs = pubDefs :+ pd
+    }
+    for (d <- good) {
+      val t = d._1
+      val vty = aadlCTy(t)
+      val ptr = byPtr(vty)
+      val vdecl: ST = if (ptr) st"const ${GumboCTypes.cName(t)} *value" else st"${GumboCTypes.cName(t)} value"
+      val n = dInvName(t)
+      val gn = dInvGuardName(t)
+      var calls = ISZ[ST]()
+      for (p <- d._2) {
+        calls = calls :+
+          st"""if (!hamr_gx_and(&r, ${p.name}_u(value))) {
+              |  return r;
+              |}"""
+      }
+      t match {
+        case rt: RecordType =>
+          for (f <- rt.fields.entries if isInv(f._2)) {
+            calls = calls :+
+              st"""if (!hamr_gx_and(&r, ${dInvName(f._2)}_u(${part(f._2, st"value->${GumboCTypes.fieldName(f._1)}")}))) {
+                  |  return r;
+                  |}"""
+          }
+        case a: ArrayType if isInv(a.baseType) =>
+          calls = calls :+
+            st"""for (uint32_t i = 0; i < ${a.dimensions(0)}u; i++) {
+                |  if (!hamr_gx_and(&r, ${dInvName(a.baseType)}_u(${part(a.baseType, st"value->elems[i]")}))) {
+                |    return r;
+                |  }
+                |}"""
+        case _ =>
+      }
+      val validity: Option[ST] = GumboCTypes.validExp(t, if (ptr) "(*value)" else "value")
+      val check: Option[ST] = validity.map((v: ST) =>
+        st"""if (!$v) {
+            |  return hamr_gx_invalid(1u);
+            |}""")
+      val guardCheck: Option[ST] = validity.map((v: ST) =>
+        st"""if (present && !$v) {
+            |  return hamr_gx_invalid(2u);
+            |}""")
+      pubProtos = pubProtos :+
+        st"""/* D-Inv: the datatype invariant of ${t.name} */
+            |hamr_gx_result ${n}_u($vdecl);
+            |hamr_gx_result $n($vdecl);
+            |/* D-Inv-Guard: the invariant of an optional ${t.name} (holds when absent) */
+            |hamr_gx_result ${gn}_u(bool present, $vdecl);
+            |hamr_gx_result $gn(bool present, $vdecl);"""
+      pubDefs = pubDefs :+
+        st"""hamr_gx_result ${n}_u($vdecl) {
+            |  hamr_gx_result r = hamr_gx_holds();
+            |  ${if (calls.isEmpty) st"(void) value;" else st"${(calls, "\n")}"}
+            |  return r;
+            |}
+            |
+            |hamr_gx_result $n($vdecl) {
+            |  $check
+            |  return ${n}_u(value);
+            |}
+            |
+            |hamr_gx_result ${gn}_u(bool present, $vdecl) {
+            |  if (!present) {
+            |    return hamr_gx_holds();
+            |  }
+            |  return ${n}_u(value);
+            |}
+            |
+            |hamr_gx_result $gn(bool present, $vdecl) {
+            |  $guardCheck
+            |  return ${gn}_u(present, value);
+            |}"""
+    }
+    val header =
+      st"""/* The datatype invariants of the model's C GUMBOX. Do not edit: generated by HAMR codegen. */
+          |#ifndef HAMR_GUMBOX_INVARIANTS_H
+          |#define HAMR_GUMBOX_INVARIANTS_H
+          |
+          |#include "hamr_gumbox_types.h"
+          |
+          |#ifdef __cplusplus
+          |extern "C" {
+          |#endif
+          |
+          |${(for (p <- goodLeaves; c <- clauseDecl(p).toIS) yield c, "\n")}
+          |
+          |${(pubProtos, "\n\n")}
+          |
+          |#ifdef __cplusplus
+          |}
+          |#endif
+          |
+          |#endif /* HAMR_GUMBOX_INVARIANTS_H */
+          |"""
+    val source = file(st"""#include "$invariantsName.h"""", goodLeaves, fs, em, protos, defs, pubDefs, ISZ())
+    return (header, source)
+  }
+
+  /** A file's source: its clauses' descriptors, NaN helpers, GUMBO functions and clause bodies, then
+    * the `_u` forms, the public forms and `extra` (container wrappers). */
+  def file(includes: ST, leaves: ISZ[Pred], fs: Functions, em: GumboCEmitter, protos: ISZ[ST], defs: ISZ[ST],
+           pubDefs: ISZ[ST], extra: ISZ[ST]): ST = {
+    val nanRoots: ISZ[AadlType] = (for (p <- leaves; t <- p.leaf.get.body.nanTypes) yield t) ++ (for (ts <- fs.nanTypes; t <- ts) yield t)
+    return (
+      st"""/* Do not edit: generated by HAMR codegen (the C GUMBOX). */
+          |$includes
+          |
+          |${(for (p <- leaves; c <- clauseDef(p).toIS) yield c, "\n")}
+          |
+          |${(em.nanHelpers(nanRoots), "\n\n")}
+          |
+          |${(fs.protos, "\n")}
+          |
+          |${(for (p <- leaves) yield p.leaf.get.body.defn, "\n\n")}
+          |
+          |${(fs.defs, "\n\n")}
+          |
+          |${(protos, "\n")}
+          |
+          |${(defs, "\n\n")}
+          |
+          |${(pubDefs ++ extra, "\n\n")}
+          |""")
+  }
+
+  /** A thread's predicates and containers, or none if any part fails (reported). */
+  def thread(t: AadlThread, capacity: Z, defined: ISZ[String]): Option[ThreadFiles] = {
+    val r = Reporter.create
+    val nz = GumboCNormalizer(r)
+    val em = GumboCEmitter(aadlTypes, capacity, nz, r)
+    val prefix = s"gx_${GumboCTypes.mangle(t.path)}"
+    val owner = st"${(t.path, ".")}".render
+    val gOpt: Option[GclAnnexClauseInfo] = symbolTable.annexClauseInfos.get(t.path) match {
+      case Some(infos) =>
+        var x: Option[GclAnnexClauseInfo] = None()
+        for (i <- infos) {
+          i match {
+            case g: GclAnnexClauseInfo if x.isEmpty => x = Some(g)
+            case _ =>
+          }
+        }
+        x
+      case _ => None()
+    }
+
+    // the thread's parameters
+    var portParams = ISZ[Param]()
+    var portTypes = ISZ[(String, Option[AadlType])]()
+    for (p <- t.getPorts()) {
+      val isIn = p.direction == ir.Direction.In
+      val (k, vt): (Kind.Type, Option[AadlType]) = p match {
+        case d: AadlDataPort => (if (isIn) Kind.InData else Kind.OutData, Some(d.aadlType))
+        case d: AadlEventDataPort => (if (isIn) Kind.InEventData else Kind.OutEventData, Some(d.aadlType))
+        case _ => (if (isIn) Kind.InEvent else Kind.OutEvent, None())
+      }
+      portParams = portParams :+ Param(k, s"api_${p.identifier}", s"api_${GumboCTypes.fieldName(p.identifier)}",
+        k != Kind.InData && k != Kind.OutData, vt)
+      portTypes = portTypes :+ ((p.identifier, vt))
+    }
+    var preParams = ISZ[Param]()
+    var postParams = ISZ[Param]()
+    gOpt match {
+      case Some(g) =>
+        for (v <- g.annex.state) {
+          val vt = aadlTypes.typeMap.get(v.classifier)
+          preParams = preParams :+ Param(Kind.StateVarPre, s"In_${v.name}", s"In_${GumboCTypes.fieldName(v.name)}", F, vt)
+          postParams = postParams :+ Param(Kind.StateVar, v.name, s"post_${GumboCTypes.fieldName(v.name)}", F, vt)
+        }
+      case _ =>
+    }
+    val inPorts: ISZ[Param] = for (p <- portParams if p.kind == Kind.InEvent || p.kind == Kind.InEventData || p.kind == Kind.InData) yield p
+    val outPorts: ISZ[Param] = for (p <- portParams if p.kind == Kind.OutEvent || p.kind == Kind.OutEventData || p.kind == Kind.OutData) yield p
+    // C names: unique (`x_present` beside an event port `x` would clash)
+    var seen = ISZ[String]()
+    for (p <- portParams ++ preParams ++ postParams; n <- p.names) {
+      if (ops.ISZOps(seen).contains(n)) {
+        r.error(t.component.identifier.pos, GumboCGen.toolName, s"${t.identifier}: two of its ports or state variables would both be the C parameter $n")
+      }
+      seen = seen :+ n
+    }
+    @pure def portParam(name: String): Param = {
+      return ops.ISZOps(portParams).filter((p: Param) => p.arsitName == s"api_$name")(0)
+    }
+    @pure def integrationParam(name: String): Param = {
+      val p = portParam(name)
+      return Param(Kind.Integration, name, p.cName, F, p.valueType)
+    }
+
+    val env = Env(inPort = "api_", outPort = "api_", present = "_present", preState = "In_", postState = "post_", value = "",
+      aggByPtr = T, payloadPresent = F)
+
+    var leaves = ISZ[Pred]()
+
+    /** a clause of the thread: its parameters (those its normalized body reads, sorted), its body's
+      * C function, its descriptor */
+    def leaf(name: String, kind: String, id: String, doc: String, n: NExp, integration: Option[String]): Option[Pred] = {
+      val refs = Refs(ISZ(), ISZ(), ISZ(), F)
+      refs.add(n)
+      if (integration.nonEmpty && refs.presence) {
+        r.error(n.posOpt, GumboCGen.toolName, s"$name: an integration constraint may not read its port's presence (it applies to a value that arrives)")
+        return None()
+      }
+      var ps = ISZ[Param]()
+      integration match {
+        case Some(port) => ps = ps :+ integrationParam(port)
+        case _ =>
+          for (p <- refs.ports) {
+            ps = union(ps, ISZ(portParam(p)))
+          }
+      }
+      for (s <- refs.pre) {
+        ps = union(ps, for (p <- preParams if p.arsitName == s"In_$s") yield p)
+      }
+      for (s <- refs.post) {
+        ps = union(ps, for (p <- postParams if p.arsitName == s) yield p)
+      }
+      val sorted = sortParams(ps)
+      val fname = s"${prefix}_$name"
+      em.function(s"${fname}_e", for (p <- sorted; d <- p.decls) yield d, n, if (integration.nonEmpty) env(payloadPresent = T) else env, T, None()) match {
+        case Some(f) =>
+          val p = Pred(fname, doc, sorted, Some(Leaf(owner, kind, id, f)), None(), ISZ())
+          leaves = leaves :+ p
+          return Some(p)
+        case _ => return None()
+      }
+    }
+
+    def norm(e: AST.Exp, clause: Clause.Type): Option[NExp] = {
+      gOpt match {
+        case Some(g) => return nz.normalize(e, GumboCNorm.threadCtx(t, g, aadlTypes, store, clause))
+        case _ => return None()
+      }
+    }
+
+    @strictpure def agg(name: String, doc: String, params: ISZ[Param], guard: Option[String], segments: ISZ[Segment]): Pred =
+      Pred(s"${prefix}_$name", doc, sortParams(params), None(), guard, segments)
+
+    /** the D-Inv guards of sorted params whose (immediate) type has an invariant: arsit's choice */
+    def dInvCalls(params: ISZ[Param]): ISZ[Call] = {
+      var calls = ISZ[Call]()
+      for (p <- sortParams(params); vt <- p.valueType.toIS if isInv(vt)) {
+        if (!ops.ISZOps(invOk).contains(vt.name)) {
+          r.error(t.component.identifier.pos, GumboCGen.toolName, s"${t.identifier}: ${p.arsitName}'s type ${vt.name} has no datatype invariant in C")
+        }
+        calls = calls :+ (if (p.presence) Call(s"${dInvGuardName(vt)}_u", argsOf(ISZ(p))) else Call(s"${dInvName(vt)}_u", argsOf(ISZ(p))))
+      }
+      return calls
+    }
+
+    // integration constraints, by port (in the thread's port order), with their guards
+    var iAssmGuards = ISZ[Call]()
+    var iGuarCalls = ISZ[Call]()
+    var guardPreds = ISZ[Pred]()
+    var iGuarParams = ISZ[Param]()
+    gOpt match {
+      case Some(g) =>
+        for (port <- t.getPorts(); spec <- g.gclSymbolTable.integrationMap.get(port).toIS) {
+          val isIn = port.direction == ir.Direction.In
+          val kindName: String = if (isIn) "I_Assm" else "I_Guar"
+          val pp = portParam(port.identifier)
+          norm(spec.exp, Clause.Integration) match {
+            case Some(n) =>
+              leaf(s"${kindName}_${port.identifier}", if (isIn) "integration assume" else "integration guarantee", spec.id,
+                s"$kindName: integration constraint ${spec.id} on ${port.identifier}", n, Some(port.identifier)) match {
+                case Some(l) =>
+                  val guard = agg(s"${kindName}_Guard_${port.identifier}", s"$kindName-Guard: ${port.identifier}'s integration constraint, when a value arrives",
+                    ISZ(pp), if (pp.presence) Some(s"${pp.cName}_present") else None(), ISZ(Segment("", ISZ(Call(s"${l.name}_u", ISZ(st"${pp.cName}"))))))
+                  guardPreds = guardPreds :+ guard
+                  if (isIn) {
+                    iAssmGuards = iAssmGuards :+ guard.call
+                  } else {
+                    // arsit: an outgoing data port's constraint unguarded, an event port's guarded
+                    iGuarCalls = iGuarCalls :+ (if (pp.presence) guard.call else Call(s"${l.name}_u", ISZ(st"${pp.cName}")))
+                    iGuarParams = union(iGuarParams, ISZ(pp))
+                  }
+                case _ =>
+              }
+            case _ =>
+          }
+        }
+      case _ =>
+    }
+
+    var aggs = ISZ[Pred]()
+
+    // initialize
+    var iepGuarParams: ISZ[Param] = outPorts ++ postParams
+    var iepGuar: Option[Pred] = None()
+    gOpt match {
+      case Some(g) =>
+        g.annex.initializes match {
+          case Some(i) if i.guarantees.nonEmpty =>
+            var calls = ISZ[Call]()
+            for (s <- i.guarantees; n <- norm(s.exp, Clause.Initialize).toIS;
+                 l <- leaf(s"initialize_${s.id}", "initialize guarantee", s.id, s"initialize guarantee ${s.id}", n, None()).toIS) {
+              calls = calls :+ l.call
+              iepGuarParams = union(iepGuarParams, l.params)
+            }
+            iepGuar = Some(agg("initialize_IEP_Guar", "IEP-Guar: the initialize entrypoint's guarantees", iepGuarParams, None(), ISZ(Segment("", calls))))
+          case _ =>
+        }
+      case _ =>
+    }
+    val iepPostParams = union(iepGuarParams, iGuarParams)
+    var iepPost: Option[Pred] = None()
+
+    var iepSegs = ISZ[Segment]()
+    val iepDinv = dInvCalls(iepPostParams)
+    if (iepDinv.nonEmpty) {
+      iepSegs = iepSegs :+ Segment(s"D-Inv-Guard: datatype invariants of ${t.identifier}'s state variables and outgoing ports", iepDinv)
+    }
+    if (iGuarCalls.nonEmpty) {
+      iepSegs = iepSegs :+ Segment(s"I-Guar-Guard: integration constraints of ${t.identifier}'s outgoing ports", iGuarCalls)
+    }
+    for (x <- iepGuar.toIS) {
+      aggs = aggs :+ x
+      iepSegs = iepSegs :+ Segment(s"IEP-Guar: the initialize entrypoint's guarantees of ${t.identifier}", ISZ(x.call))
+    }
+    if (iepSegs.nonEmpty) {
+      val iepP = agg("initialize_IEP_Post", "IEP-Post: the initialize entrypoint's post-condition", iepPostParams, None(), iepSegs)
+      aggs = aggs :+ iepP
+      iepPost = Some(iepP)
+    }
+
+    // compute
+    var tAssm: Option[Pred] = None()
+    var tGuar: Option[Pred] = None()
+    var tCase: Option[Pred] = None()
+    var handlers = ISZ[Pred]()
+    gOpt match {
+      case Some(g) =>
+        g.annex.compute match {
+          case Some(c) =>
+            var calls = ISZ[Call]()
+            var ps = ISZ[Param]()
+            for (s <- c.assumes; n <- norm(s.exp, Clause.Assume).toIS;
+                 l <- leaf(s"compute_spec_${s.id}_assume", "compute assume", s.id, s"compute assume ${s.id}", n, None()).toIS) {
+              calls = calls :+ l.call
+              ps = union(ps, l.params)
+            }
+            if (c.assumes.nonEmpty) {
+              tAssm = Some(agg("compute_CEP_T_Assm", "CEP-T-Assm: the compute entrypoint's top-level assumes", ps, None(), ISZ(Segment("", calls))))
+            }
+            calls = ISZ()
+            ps = ISZ()
+            for (s <- c.guarantees; n <- norm(s.exp, Clause.Guarantee).toIS;
+                 l <- leaf(s"compute_spec_${s.id}_guarantee", "compute guarantee", s.id, s"compute guarantee ${s.id}", n, None()).toIS) {
+              calls = calls :+ l.call
+              ps = union(ps, l.params)
+            }
+            if (c.guarantees.nonEmpty) {
+              tGuar = Some(agg("compute_CEP_T_Guar", "CEP-T-Guar: the compute entrypoint's top-level guarantees", ps, None(), ISZ(Segment("", calls))))
+            }
+            calls = ISZ()
+            ps = ISZ()
+            for (k <- c.cases) {
+              val gn = norm(k.guarantees, Clause.Guarantee)
+              val body: Option[NExp] = k.assumes match {
+                case Some(a) =>
+                  val an = norm(a, Clause.Assume)
+                  if (an.nonEmpty && gn.nonEmpty) Some(NOp(Op.CondImply, ISZ(an.get, gn.get), CTy.Bool(), None(), None()))
+                  else None()
+                case _ => gn
+              }
+              for (n <- body.toIS; l <- leaf(s"compute_case_${k.id}", "compute case", k.id, s"compute case ${k.id}", n, None()).toIS) {
+                calls = calls :+ l.call
+                ps = union(ps, l.params)
+              }
+            }
+            if (c.cases.nonEmpty) {
+              tCase = Some(agg("compute_CEP_T_Case", "CEP-T-Case: the compute entrypoint's cases", ps, None(), ISZ(Segment("", calls))))
+            }
+            for (h <- c.handlers) {
+              val hp: String = h.port match {
+                case id: AST.Exp.Ident => id.id.value
+                case x => x.prettyST.render
+              }
+              if (h.assumes.nonEmpty || h.cases.nonEmpty) {
+                val names = (for (s <- h.assumes) yield s"assume ${s.id}") ++ (for (k <- h.cases) yield s"case ${k.id}")
+                r.warn(h.port.posOpt, GumboCGen.toolName,
+                  s"${t.identifier}: the handler of $hp's ${st"${(names, ", ")}".render} are not checked (as in arsit's GumboX, only a handler's guarantees are)")
+              }
+              val pp = portParam(hp)
+              calls = ISZ()
+              ps = ISZ(pp)
+              for (s <- h.guarantees; n <- norm(s.exp, Clause.Guarantee).toIS;
+                   l <- leaf(s"compute_handle_${hp}_${s.id}_guarantee", "handler guarantee", s.id, s"guarantee ${s.id} of the handler of $hp", n, None()).toIS) {
+                calls = calls :+ l.call
+                ps = union(ps, l.params)
+              }
+              handlers = handlers :+ agg(s"compute_CEP_Handler_${hp}_Guar", s"CEP-T-Handle_${hp}_Guar: the guarantees of $hp's handler (which hold when no event arrived)",
+                ps, Some(s"${pp.cName}_present"), ISZ(Segment("", calls)))
+            }
+          case _ =>
+        }
+      case _ =>
+    }
+
+    // CEP-Pre
+    var cepPreParams: ISZ[Param] = inPorts ++ preParams
+    var cepPre: Option[Pred] = None()
+
+    val preDinv = dInvCalls(cepPreParams)
+    var preSegs = ISZ[Segment]()
+    if (preDinv.nonEmpty) {
+      preSegs = preSegs :+ Segment(s"D-Inv-Guard: datatype invariants of ${t.identifier}'s state variables and incoming ports", preDinv)
+    }
+    if (iAssmGuards.nonEmpty) {
+      preSegs = preSegs :+ Segment(s"I-Assm-Guard: integration constraints of ${t.identifier}'s incoming ports", iAssmGuards)
+    }
+    for (x <- tAssm.toIS) {
+      aggs = aggs :+ x
+      cepPreParams = union(cepPreParams, x.params)
+      preSegs = preSegs :+ Segment(s"CEP-Assm: the assumes of ${t.identifier}'s compute entrypoint", ISZ(x.call))
+    }
+    if (preSegs.nonEmpty) {
+      val preP = agg("compute_CEP_Pre", "CEP-Pre: the compute entrypoint's pre-condition", cepPreParams, None(), preSegs)
+      aggs = aggs :+ preP
+      cepPre = Some(preP)
+    }
+
+    // CEP-Post
+    var cepPostParams: ISZ[Param] = inPorts ++ preParams ++ outPorts ++ postParams
+    var cepPost: Option[Pred] = None()
+
+    val postDinv = dInvCalls(cepPostParams)
+    var postSegs = ISZ[Segment]()
+    if (postDinv.nonEmpty) {
+      postSegs = postSegs :+ Segment(s"D-Inv-Guard: datatype invariants of ${t.identifier}'s state variables and outgoing ports", postDinv)
+    }
+    if (iGuarCalls.nonEmpty) {
+      postSegs = postSegs :+ Segment(s"I-Guar-Guard: integration constraints of ${t.identifier}'s outgoing ports", iGuarCalls)
+    }
+    for (x <- tGuar.toIS) {
+      aggs = aggs :+ x
+      cepPostParams = union(cepPostParams, x.params)
+      postSegs = postSegs :+ Segment(s"CEP-Guar: the guarantees of ${t.identifier}'s compute entrypoint", ISZ(x.call))
+    }
+    for (x <- tCase.toIS) {
+      aggs = aggs :+ x
+      cepPostParams = union(cepPostParams, x.params)
+      postSegs = postSegs :+ Segment(s"CEP-T-Case: the cases of ${t.identifier}'s compute entrypoint", ISZ(x.call))
+    }
+    if (handlers.nonEmpty) {
+      aggs = aggs ++ handlers
+      for (x <- handlers) {
+        cepPostParams = union(cepPostParams, x.params)
+      }
+      postSegs = postSegs :+ Segment(s"CEP-T-Handlers: the handlers of ${t.identifier}'s compute entrypoint", for (x <- handlers) yield x.call)
+    }
+    if (postSegs.nonEmpty) {
+      val postP = agg("compute_CEP_Post", "CEP-Post: the compute entrypoint's post-condition", cepPostParams, None(), postSegs)
+      aggs = aggs :+ postP
+      cepPost = Some(postP)
+    }
+
+    // the GUMBO functions the clauses call: a clause calling one that failed fails the thread
+    val fs0 = em.functions(symbolTable, store)
+    for (l <- leaves if em.callsFailed(l.leaf.get.body.callees, fs0)) {
+      val names: ISZ[String] = for (q <- l.leaf.get.body.callees if ops.ISZOps(fs0.failed).contains(q)) yield st"${(q, "::")}".render
+      r.error(t.component.identifier.pos, GumboCGen.toolName,
+        s"${t.identifier}: ${l.leaf.get.kind} ${l.leaf.get.id} calls ${st"${(names, ", ")}".render}, which could not be generated")
+    }
+    reporter.reports(r.messages)
+    if (r.hasError) {
+      reporter.error(t.component.identifier.pos, GumboCGen.toolName, s"${t.identifier} gets no C GUMBOX: see the errors above")
+      return None()
+    }
+    if (leaves.isEmpty && aggs.isEmpty) {
+      return None()
+    }
+    val fs = fs0.reachable(for (p <- leaves; c <- p.leaf.get.body.callees) yield c)
+    exprTypes = exprTypes ++ (for (x <- em.exprTypes if !ops.ISZOps(exprTypes).contains(x)) yield x)
+    usesString = usesString || em.usesString
+
+    // containers and their wrappers
+    val preName = s"${prefix}_PreState_Container_PS"
+    val postName = s"${prefix}_PostState_Container_PS"
+    @pure def isPre(p: Param): B = {
+      return p.kind == Kind.StateVarPre || p.kind == Kind.InEvent || p.kind == Kind.InEventData || p.kind == Kind.InData
+    }
+    var wrappers = ISZ[ST]()
+    var wrapperProtos = ISZ[ST]()
+    for (p <- iepPost.toIS) {
+      val sig = st"hamr_gx_result ${prefix}_initialize_IEP_Post_Container(const $postName *post)"
+      wrapperProtos = wrapperProtos :+ st"/* IEP-Post via the post-state container */\n$sig;"
+      wrappers = wrappers :+
+        st"""$sig {
+            |  return ${p.name}(${(for (q <- p.params; a <- q.fromContainer("post")) yield a, ", ")});
+            |}"""
+    }
+    for (p <- cepPre.toIS) {
+      val sig = st"hamr_gx_result ${prefix}_compute_CEP_Pre_Container(const $preName *pre)"
+      wrapperProtos = wrapperProtos :+ st"/* CEP-Pre via the pre-state container */\n$sig;"
+      wrappers = wrappers :+
+        st"""$sig {
+            |  return ${p.name}(${(for (q <- p.params; a <- q.fromContainer("pre")) yield a, ", ")});
+            |}"""
+    }
+    for (p <- cepPost.toIS) {
+      val sig = st"hamr_gx_result ${prefix}_compute_CEP_Post_Container(const $preName *pre, const $postName *post)"
+      wrapperProtos = wrapperProtos :+ st"/* CEP-Post via the pre- and post-state containers */\n$sig;"
+      wrappers = wrappers :+
+        st"""$sig {
+            |  return ${p.name}(${(for (q <- p.params; a <- q.fromContainer(if (isPre(q)) "pre" else "post")) yield a, ", ")});
+            |}"""
+    }
+
+    val preds: ISZ[Pred] = leaves ++ guardPreds ++ aggs
+    var protos = ISZ[ST]()
+    var defs = ISZ[ST]()
+    var pubProtos = ISZ[ST]()
+    var pubDefs = ISZ[ST]()
+    for (p <- preds) {
+      val (up, ud, pp, pd) = emitPred(p, T)
+      protos = protos :+ up
+      defs = defs :+ ud
+      pubProtos = pubProtos :+ pp
+      pubDefs = pubDefs :+ pd
+    }
+    val guardName = ops.StringOps(s"${prefix}_GUMBOX_H").toUpper
+    val header =
+      st"""/* The C GUMBOX of thread $owner. Do not edit: generated by HAMR codegen. */
+          |#ifndef $guardName
+          |#define $guardName
+          |
+          |#include "hamr_gumbox_types.h"
+          |
+          |#ifdef __cplusplus
+          |extern "C" {
+          |#endif
+          |
+          |${container(preName, inPorts ++ preParams, s"the values of $owner's incoming ports and the pre-state values of its state variables")}
+          |
+          |${container(postName, outPorts ++ postParams, s"the values of $owner's outgoing ports and the post-state values of its state variables")}
+          |
+          |${(for (p <- leaves; c <- clauseDecl(p).toIS) yield c, "\n")}
+          |
+          |${(pubProtos ++ wrapperProtos, "\n\n")}
+          |
+          |#ifdef __cplusplus
+          |}
+          |#endif
+          |
+          |#endif
+          |"""
+    val usesInv = ops.ISZOps(preds).exists((p: Pred) => ops.ISZOps(p.segments).exists((s: Segment) =>
+      ops.ISZOps(s.calls).exists((c: Call) => ops.StringOps(c.fn).startsWith("hamr_gx_D_Inv_"))))
+    val includes: ST =
+      if (usesInv)
+        st"""#include "${prefix}_gumbox.h"
+            |#include "$invariantsName.h""""
+      else st"""#include "${prefix}_gumbox.h""""
+    return Some(ThreadFiles(t.path, prefix, header, file(includes, leaves, fs, em, protos, defs, pubDefs, wrappers)))
+  }
+}
+
+/** The ports and state variables a normalized expression reads (each once, in order of first read),
+  * and whether it reads a port's presence. */
+@record class Refs(var ports: ISZ[String], var pre: ISZ[String], var post: ISZ[String], var presence: B) {
+  def add(e: NExp): Unit = {
+    e match {
+      case p: NPort =>
+        if (!ops.ISZOps(ports).contains(p.port)) {
+          ports = ports :+ p.port
+        }
+        if (p.read == PortRead.Present) {
+          presence = T
+        }
+      case s: NState =>
+        if (s.pre) {
+          if (!ops.ISZOps(pre).contains(s.name)) {
+            pre = pre :+ s.name
+          }
+        } else if (!ops.ISZOps(post).contains(s.name)) {
+          post = post :+ s.name
+        }
+      case f: NField => add(f.base)
+      case i: NIndexConv => add(i.z)
+      case i: NIndex =>
+        add(i.array)
+        add(i.idx)
+      case o: NOp =>
+        for (a <- o.args) {
+          add(a)
+        }
+      case c: NConv => add(c.arg)
+      case i: NIte =>
+        add(i.cond)
+        add(i.thenExp)
+        add(i.elseExp)
+      case q: NQuant =>
+        add(q.lo)
+        add(q.hi)
+        add(q.body)
+      case c: NCall =>
+        for (a <- c.args) {
+          add(a)
+        }
+      case _ =>
+    }
+  }
+}

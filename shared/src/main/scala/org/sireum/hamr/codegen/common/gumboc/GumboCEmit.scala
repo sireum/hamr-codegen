@@ -22,13 +22,30 @@ object GumboCEmit {
     * `<inPort|outPort><port><present>`, a state variable `<preState|postState><name>`, a datatype
     * invariant's value `value` (port, state and field names as GumboCTypes.fieldName gives them).
     * Prefixes must keep these apart from the emitted code's own names: `cx`, `out`, temporaries
-    * `t<N>` and locals `l_<name>` (an empty prefix could collide with them). */
+    * `t<N>` and locals `l_<name>` (an empty prefix could collide with them).
+    * `aggByPtr`: ports and state variables of a record, array or String type are pointers to their
+    * values (`(*<name>)`), as a predicate's parameters are. `payloadPresent`: an event-data port's
+    * payload is known to be present (an integration constraint, called by its guard only when it
+    * is), so reading it is not checked. */
   @datatype class Env(val inPort: String,
                       val outPort: String,
                       val present: String,
                       val preState: String,
                       val postState: String,
-                      val value: String)
+                      val value: String,
+                      val aggByPtr: B,
+                      val payloadPresent: B) {
+    /** a port's or state variable's value of type t, by its C name */
+    @strictpure def read(name: String, t: CTy): ST =
+      if (aggByPtr && byPtr(t)) st"(*$name)" else st"$name"
+  }
+
+  /** Whether a value of type t is passed by pointer: a record, array or String. */
+  @strictpure def byPtr(t: CTy): B = t match {
+    case _: CTy.Aggregate => T
+    case _: CTy.Str => T
+    case _ => F
+  }
 
   /** An emitted expression: its statements, then a side-effect-free C expression for its value
     * (a temporary, a literal, or an lvalue of the environment). */
@@ -339,13 +356,14 @@ import GumboCEmit._
       case p: NPort =>
         val base: String = s"${if (p.isIn) env.inPort else env.outPort}${GumboCTypes.fieldName(p.port)}"
         p.read match {
-          case PortRead.Value => return Some(Em(ISZ(), st"$base"))
+          case PortRead.Value => return Some(Em(ISZ(), env.read(base, p.ty)))
           case PortRead.Present => return Some(Em(ISZ(), st"$base${env.present}"))
+          case PortRead.Payload if env.payloadPresent => return Some(Em(ISZ(), env.read(base, p.ty)))
           case PortRead.Payload =>
-            return Some(Em(ISZ(check(st"$base${env.present}", "ABSENT_EVENT", p.posOpt, s"the payload of ${p.port}")), st"$base"))
+            return Some(Em(ISZ(check(st"$base${env.present}", "ABSENT_EVENT", p.posOpt, s"the payload of ${p.port}")), env.read(base, p.ty)))
         }
       case s: NState =>
-        return Some(Em(ISZ(), st"${if (s.pre) env.preState else env.postState}${GumboCTypes.fieldName(s.name)}"))
+        return Some(Em(ISZ(), env.read(s"${if (s.pre) env.preState else env.postState}${GumboCTypes.fieldName(s.name)}", s.ty)))
       case l: NLocal => return Some(Em(ISZ(), st"${localName(l.name)}"))
       case v: NValue =>
         // the datatype of an invariant's value: recorded like any type the C names
@@ -884,6 +902,7 @@ import GumboCEmit._
         return Some(CFun(
           st"$sig;",
           st"""$sig {
+              |  (void) cx; /* (a body that cannot fail does not use it) */
               |  ${(em.stmts, "\n")}
               |  *out = ${em.value};
               |  return true;
@@ -1021,7 +1040,7 @@ import GumboCEmit._
       case _ => None()
     }
     nz.normalize(bodyExp, ctx) match {
-      case Some(n) => return function(functionName(path), params, n, Env("", "", "", "", "", ""), T, declared)
+      case Some(n) => return function(functionName(path), params, n, Env(inPort = "", outPort = "", present = "", preState = "", postState = "", value = "", aggByPtr = F, payloadPresent = F), T, declared)
       case _ => return None()
     }
   }

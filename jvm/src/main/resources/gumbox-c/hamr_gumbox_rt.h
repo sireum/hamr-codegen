@@ -450,6 +450,8 @@ static inline bool hamr_utf8_valid(const uint8_t *s, uint32_t len) {
  *   CONVERSION_RANGE  a checked conversion's argument outside the target type
  *   INDEX_RANGE       an array index outside the array
  *   ABSENT_EVENT      an event-data port's payload read when no event arrived
+ *   INVALID_INPUT     a predicate's input outside its type (an enum out of range, an invalid
+ *                     String): a C caller's error, which Slang values cannot have
  * ------------------------------------------------------------------------------------------- */
 
 enum {
@@ -459,7 +461,8 @@ enum {
   HAMR_GX_ERR_TYPE_RANGE = 3,
   HAMR_GX_ERR_CONVERSION_RANGE = 4,
   HAMR_GX_ERR_INDEX_RANGE = 5,
-  HAMR_GX_ERR_ABSENT_EVENT = 6
+  HAMR_GX_ERR_ABSENT_EVENT = 6,
+  HAMR_GX_ERR_INVALID_INPUT = 7
 };
 
 typedef struct hamr_gx_ctx {
@@ -482,6 +485,93 @@ static inline bool hamr_gx_fail(hamr_gx_ctx *cx, uint32_t error, uint32_t site) 
 
 static inline void hamr_gx_nan(hamr_gx_ctx *cx, int32_t site, bool saw) {
   if (saw && cx->nan_site < 0) cx->nan_site = site;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * A predicate's result.  `clause` identifies a GUMBO clause (a generated constant); `site` is a
+ * site number of the file that defines the clause, which may lie in a GUMBO function the clause
+ * calls.
+ *   holds       the verdict, when error is HAMR_GX_OK
+ *   clause      the first false clause, or the clause whose evaluation failed; NULL if it holds
+ *               (and for INVALID_INPUT, whose site is the parameter's 1-based position)
+ *   nan_clause  the first clause, in evaluation order, with a NaN observation at nan_site (-1: none)
+ * ------------------------------------------------------------------------------------------- */
+
+typedef struct hamr_gx_clause {
+  const char *owner; /* the thread's or the datatype's name */
+  const char *kind;  /* e.g. "compute assume", "invariant" */
+  const char *id;    /* the clause's id */
+} hamr_gx_clause;
+
+typedef struct hamr_gx_result {
+  bool holds;
+  uint32_t error;
+  const hamr_gx_clause *clause;
+  uint32_t site;
+  const hamr_gx_clause *nan_clause;
+  int32_t nan_site;
+} hamr_gx_result;
+
+static inline hamr_gx_result hamr_gx_holds(void) {
+  hamr_gx_result r;
+  r.holds = true;
+  r.error = HAMR_GX_OK;
+  r.clause = NULL;
+  r.site = 0;
+  r.nan_clause = NULL;
+  r.nan_site = -1;
+  return r;
+}
+
+/* a clause's result: `ok` is its evaluation's success, `v` its value */
+static inline hamr_gx_result hamr_gx_clause_result(const hamr_gx_ctx *cx, bool ok, bool v, const hamr_gx_clause *c) {
+  hamr_gx_result r = hamr_gx_holds();
+  if (!ok) {
+    r.holds = false;
+    r.error = cx->error;
+    r.clause = c;
+    r.site = cx->site;
+  } else if (!v) {
+    r.holds = false;
+    r.clause = c;
+  }
+  if (cx->nan_site >= 0) {
+    r.nan_clause = c;
+    r.nan_site = cx->nan_site;
+  }
+  return r;
+}
+
+/* an invalid input: the parameter's 1-based position */
+static inline hamr_gx_result hamr_gx_invalid(uint32_t param) {
+  hamr_gx_result r = hamr_gx_holds();
+  r.holds = false;
+  r.error = HAMR_GX_ERR_INVALID_INPUT;
+  r.site = param;
+  return r;
+}
+
+/* Combines the next constituent of an aggregate (evaluated in order) into r: an error becomes the
+ * result (keeping an earlier NaN observation), and false is returned, so the aggregate stops there;
+ * otherwise the first false clause and the first NaN observation are kept. */
+static inline bool hamr_gx_and(hamr_gx_result *r, hamr_gx_result next) {
+  if (next.error != HAMR_GX_OK) {
+    if (r->nan_site >= 0) {
+      next.nan_clause = r->nan_clause;
+      next.nan_site = r->nan_site;
+    }
+    *r = next;
+    return false;
+  }
+  if (r->nan_site < 0 && next.nan_site >= 0) {
+    r->nan_clause = next.nan_clause;
+    r->nan_site = next.nan_site;
+  }
+  if (r->holds && !next.holds) {
+    r->holds = false;
+    r->clause = next.clause;
+  }
+  return true;
 }
 
 /* a signalling NaN: a NaN whose quiet bit (the significand's top bit) is clear */
