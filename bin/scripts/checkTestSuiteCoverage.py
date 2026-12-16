@@ -17,6 +17,13 @@ PLATFORMS = ("CI_linux.yml", "CI-macOS.yml", "CI-windows.yml")
 # exempts a suite from every platform
 ALL = "*"
 
+# the reason shared by the suites that build and run C under UBSan
+UBSAN = "compiles C with -fsanitize=undefined, which Cygwin's gcc has no runtime for"
+
+# development spikes: they compare a new parser with the one it replaces over every file of the
+# test resources and report timings; the parsers' own unit tests are run instead
+SPIKE = "development spike: corpus comparison and timings, not a regression test"
+
 # suites deliberately not run, keyed by suite and then by the platform exempted, with the
 # reason. A suite exempted via ALL may still be run by a non-platform workflow -- the report
 # shows where each suite actually runs.
@@ -30,6 +37,27 @@ EXCLUDED = {
     "SymlinkAuxCodeTest": {
         "CI-windows.yml": "Os_Ext.mklink makes an NTFS junction for directory targets on "
                           "Windows, which Files.isSymbolicLink reports as false",
+    },
+    "GumboxCSemanticsTest": {
+        "CI-windows.yml": UBSAN,
+    },
+    "GumboCTypesTest": {
+        "CI-windows.yml": UBSAN,
+    },
+    "GumboCEmitTest": {
+        "CI-windows.yml": UBSAN,
+    },
+    "GumboCGenTest": {
+        "CI-windows.yml": UBSAN,
+    },
+    "GumboCOracleTest": {
+        "CI-windows.yml": UBSAN,
+    },
+    "CParserSpikeTest": {
+        ALL: SPIKE,
+    },
+    "RustParserSpikeTest": {
+        ALL: SPIKE,
     },
 }
 

@@ -72,6 +72,9 @@ jobs:
           # add verbose flag if workflow is restarted with "enable debug logging" checked or if requested
           # via workflow dispatch
           VERBOSE_DEBUG: ${{ ( runner.debug == '1' || inputs.verbose == '1' ) && ',verbose' || '' }}
+          # Sireum's GitHub client (GitHub_Ext.connectRepo) falls back to anonymous API access
+          # without it, and can then wait silently on the shared runner IP's rate limit
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # Debian Bullseye is no longer fully available on deb.debian.org or security.debian.org,
           # especially for the armel architecture. Packages have been moved to archive.debian.org,

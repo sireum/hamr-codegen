@@ -31,7 +31,7 @@ jobs:
           - "BaseBehaviorTestDynamic"
           - "GumboTest,HamrTranspileTests"
           - "BaseBehaviorTestStatic,MicrokitBehaviorTests"
-          - "MicrokitTests,SharedMemorySafetyTests,CoverageReportTests,GumboExpRenderingTests,SystemTestingTests,GumboLibraryTests,R2U2MonitorTests,R2U2MonitorBehaviorTests,CParserTest,TimeUtilTests,ExactTimeTests,ExactTimeResolveTests,SlangExp2RustTests,Ros2Tests,SysVCTest,SysVCVerusGenTest,AirOutputTest"
+          - "MicrokitTests,SharedMemorySafetyTests,CoverageReportTests,GumboExpRenderingTests,SystemTestingTests,GumboLibraryTests,R2U2MonitorTests,R2U2MonitorBehaviorTests,CParserTest,TimeUtilTests,ExactTimeTests,ExactTimeResolveTests,SlangExp2RustTests,Ros2Tests,SysVCTest,SysVCVerusGenTest,AirOutputTest,GumboCNormTest,GumboCTypingTest,GumboXIndexedInvariantTest,GumboXOracleModelTest,GumboXRecursiveInvariantTest,RustParserUnitTest,RustParserRecoveryTest"
     name: '${{ matrix.testSuffix }}'
     steps:
       - name: Support longpaths
@@ -78,6 +78,10 @@ jobs:
           (Get-ItemProperty "HKLM:System\CurrentControlSet\Control\FileSystem").LongPathsEnabled
       - name: Test
         shell: cmd
+        env:
+          # Sireum's GitHub client (GitHub_Ext.connectRepo) falls back to anonymous API access
+          # without it, and can then wait silently on the shared runner IP's rate limit
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           xcopy %GITHUB_WORKSPACE%\cache\coursier %HOMEDRIVE%%HOMEPATH%\cache\coursier\ /E/H
           set COURSIER_CACHE=%HOMEDRIVE%%HOMEPATH%\cache\coursier

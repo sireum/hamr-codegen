@@ -39,7 +39,7 @@ jobs:
           - "CodeGenTest_Base"
           - "CodegenTest_CASE"
           - "BaseBehaviorTestDynamic,GumboTest,HamrTranspileTests,SysVCTest,SysVCVerusGenTest"
-          - "BaseBehaviorTestStatic,MicrokitTests,MicrokitBehaviorTests,SharedMemorySafetyTests,CoverageReportTests,GumboExpRenderingTests,SystemTestingTests,GumboLibraryTests,R2U2MonitorTests,R2U2MonitorBehaviorTests,SymlinkAuxCodeTest,CParserTest,TimeUtilTests,ExactTimeTests,ExactTimeResolveTests,SlangExp2RustTests,AirOutputTest"
+          - "BaseBehaviorTestStatic,MicrokitTests,MicrokitBehaviorTests,SharedMemorySafetyTests,CoverageReportTests,GumboExpRenderingTests,SystemTestingTests,GumboLibraryTests,R2U2MonitorTests,R2U2MonitorBehaviorTests,SymlinkAuxCodeTest,CParserTest,TimeUtilTests,ExactTimeTests,ExactTimeResolveTests,SlangExp2RustTests,AirOutputTest,GumboxCSemanticsTest,GumboCTypesTest,GumboCEmitTest,GumboCGenTest,GumboCOracleTest,GumboCNormTest,GumboCTypingTest,GumboXIndexedInvariantTest,GumboXOracleModelTest,GumboXRecursiveInvariantTest,RustParserUnitTest,RustParserRecoveryTest"
           # Ros2Tests on its own: its Python cases build each workspace and its C++ twin and run
           # their checks in running graphs (doc/Ros2PythonNodes-design.md, milestones 2-6), which
           # takes about as long as the longest row
@@ -117,6 +117,9 @@ jobs:
           # add verbose flag if workflow is restarted with "enable debug logging" checked or if requested
           # via workflow dispatch
           VERBOSE_DEBUG: ${{ ( runner.debug == '1' || inputs.verbose == '1' ) && ',verbose' || '' }}
+          # Sireum's GitHub client (GitHub_Ext.connectRepo) falls back to anonymous API access
+          # without it, and can then wait silently on the shared runner IP's rate limit
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           [ -d /opt/ros/jazzy ] && export ROS2_HOME=/opt/ros/jazzy
 
@@ -224,6 +227,10 @@ jobs:
             ${{ runner.os }}-${{ hashFiles('versions.properties') }}-coursier
       - name: Test
         shell: bash
+        env:
+          # Sireum's GitHub client (GitHub_Ext.connectRepo) falls back to anonymous API access
+          # without it, and can then wait silently on the shared runner IP's rate limit
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # The image's own environment: MICROKIT_SDK, MICROKIT_BOARD, LIONSOS and the tools'
           # PATH, as INSPECTA-models' Docker CI uses it
