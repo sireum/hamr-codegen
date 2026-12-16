@@ -26,6 +26,9 @@ jobs:
     # caused the issue. Switching to a vanilla ubuntu-24.04 docker image resolved the issue
     container:
       image: ubuntu:24.04
+      credentials: # Docker Hub; needs both secrets in this repository or the organization
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
@@ -160,6 +163,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: jasonbelt/microkit_provers:latest
+      credentials: # Docker Hub; needs both secrets in this repository or the organization
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
     name: 'SystemTestingTests under QEMU'
     # above the passing runs' 48-89 minutes plus the watchdog's 70 (see the Test step), so that
     # a run that hangs after installing OSATE, which can take 53 of them, is stopped by the

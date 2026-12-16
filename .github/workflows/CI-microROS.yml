@@ -31,6 +31,9 @@ jobs:
     runs-on: ubuntu-22.04
     container:
       image: ubuntu:22.04
+      credentials: # Docker Hub; needs both secrets in this repository or the organization
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
     env:
       MICROROS_WS: ${{ github.workspace }}/microros_ws
     steps:

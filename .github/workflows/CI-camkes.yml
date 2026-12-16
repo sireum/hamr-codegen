@@ -26,6 +26,9 @@ jobs:
     runs-on: ubuntu-24.04
     container:
       image: ${{ inputs.docker_image != '' && inputs.docker_image || 'trustworthysystems/camkes' }}
+      credentials: # Docker Hub; needs both secrets in this repository or the organization
+        username: ${{ secrets.DOCKERHUB_USERNAME }}
+        password: ${{ secrets.DOCKERHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
