@@ -579,6 +579,21 @@ import GumboCNorm._
           case Some(base) => return Some(NField(base, v.id, cty(s, ctx), s.posOpt))
           case _ => return None()
         }
+      // `<exp>.toZ`, ZLike's own method (the resolver rewrites `x.toZ` on a variable to
+      // conversions.<T>.toZ(x), but leaves it on other receivers, e.g. an indexed element): the same
+      // value as conversions.<T>.toZ
+      case Some(m: AST.ResolvedInfo.Method) if s.receiverOpt.nonEmpty && m.id == "toZ" =>
+        val from: String = s.receiverOpt.get.typedOpt match {
+          case Some(t: AST.Typed.Name) if t.ids.size == 3 && t.ids(0) == "org" && t.ids(1) == "sireum" => t.ids(2)
+          case _ => return err(s.posOpt, s"the selection ${s.prettyST.render} is not supported by the C GUMBOX")
+        }
+        if (!GumboCNorm.isSupportedConversion(from, "toZ")) {
+          return err(s.posOpt, s"the conversion conversions.$from.toZ is not in the C GUMBOX's conversion table")
+        }
+        normalize(s.receiverOpt.get, ctx) match {
+          case Some(a) => return Some(NConv(from, "toZ", a, cty(s, ctx), nanSiteFor(ISZ(a), F, ctx), s.posOpt))
+          case _ => return None()
+        }
       case _ => return err(s.posOpt, s"the selection ${s.prettyST.render} is not supported by the C GUMBOX")
     }
   }

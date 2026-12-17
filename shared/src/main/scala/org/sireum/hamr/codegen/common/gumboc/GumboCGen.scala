@@ -133,7 +133,7 @@ object GumboCGen {
 
   /** A thread's files: `<prefix>_gumbox.h` and `.c`, and the C++ facade `<prefix>_gumbox.hpp`. */
   @datatype class ThreadFiles(val path: IdPath, val prefix: String, val header: ST, val source: ST, val cppHeader: ST,
-                              val predicates: Z, val clauses: Z)
+                              val predicates: Z, val clauses: Z, val preds: ISZ[Pred])
 
   /** The model's C GUMBOX: the portable types, the C++ facade's common header `hamr_gumbox.hpp`, the
     * datatype invariants (if any type has one, with their C++ facade), and the files of each thread
@@ -145,7 +145,8 @@ object GumboCGen {
                         val invariantsSource: Option[ST],
                         val invariantsCppHeader: Option[ST],
                         val threads: ISZ[ThreadFiles],
-                        val summary: ST)
+                        val summary: ST,
+                        val invariants: ISZ[(AadlType, ISZ[Pred])])
 
   val invariantsName: String = "hamr_gumbox_invariants"
 
@@ -325,6 +326,8 @@ import GumboCGen._
   // the types with a D_Inv (arsit's set), and those whose D_Inv generated
   var invTypes: ISZ[AadlType] = ISZ()
   var invOk: ISZ[String] = ISZ()
+  // the types whose D_Inv generated, with their own clauses
+  var invGood: ISZ[(AadlType, ISZ[Pred])] = ISZ()
 
   def generate(): Files = {
     // every type of arsit's set gets its invariant, whether or not a thread uses it (it is defined
@@ -412,6 +415,7 @@ import GumboCGen._
           |  ${(skipped, "\n")}"""
     reporter.info(None(), GumboCGen.toolName, summary.render)
     return Files(
+      invariants = invGood,
       summary = summary,
       types = header.header,
       stringCapacity = header.stringCapacity,
@@ -762,6 +766,7 @@ import GumboCGen._
     reporter.reports(allMessages(r, em))
     val good: ISZ[(AadlType, ISZ[Pred])] = for (d <- dinvs if !ops.ISZOps(failed).contains(d._1.name)) yield d
     invOk = for (d <- good) yield d._1.name
+    invGood = good
     val goodLeaves: ISZ[Pred] = for (d <- good; p <- d._2) yield p
     val fs = fs0.reachable(for (p <- goodLeaves; c <- p.leaf.get.body.callees) yield c)
     exprTypes = exprTypes ++ (for (x <- em.exprTypes if !ops.ISZOps(exprTypes).contains(x)) yield x)
@@ -1099,7 +1104,8 @@ import GumboCGen._
                 case Some(l) =>
                   // arsit's I_Guar_Guard takes an optional value, a data port's too (its aggregates call
                   // a data port's constraint directly); an I_Assm_Guard takes a data port's value
-                  val gp: Param = if (isIn) pp else pp(presence = T)
+                  // (arsit names a guard's parameter after the port itself, not api_<port>)
+                  val gp: Param = if (isIn) pp(arsitName = port.identifier) else pp(arsitName = port.identifier, presence = T)
                   val guard = agg(s"${kindName}_Guard_${port.identifier}", s"$kindName-Guard: ${port.identifier}'s integration constraint, when a value is present",
                     ISZ(gp), if (gp.presence) Some(s"${gp.cName}_present") else None(), ISZ(Segment("", ISZ(Call(s"${l.name}_u", ISZ(st"${pp.cName}"))))))
                   guardPreds = guardPreds :+ guard
@@ -1455,7 +1461,7 @@ import GumboCGen._
           |#endif
           |"""
     return Some(ThreadFiles(t.path, prefix, header, file(prefix, includes, leaves, fs, em, protos, defs, pubDefs, wrappers), cppHeader,
-      preds.size + wrappers.size, leaves.size))
+      preds.size + wrappers.size, leaves.size, preds))
   }
 }
 
