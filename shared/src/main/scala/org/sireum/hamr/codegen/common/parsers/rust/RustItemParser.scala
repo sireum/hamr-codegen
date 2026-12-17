@@ -206,8 +206,7 @@ object RustItemParser {
 
   /** comment body: the text after `//` (or `///`, `//!`), untrimmed */
   @pure def lineCommentBody(source: SourceText, tr: Trivia): String = {
-    val t = source.text(tr.span)
-    return ops.StringOps(t).substring(2, ops.StringOps(t).size)
+    return source.text(Span(tr.span.offset + 2, tr.span.length - 2))
   }
 
   @pure def gumboKindOf(w: String): Option[GumboKind.Type] = {
@@ -316,6 +315,8 @@ object RustItemParser {
     }
     p.innerAttrs(0, n - 1, p.fileAttrs)
     val items = p.parseItems(start = 0, end = n - 1, modPath = ISZ(), container = RustItemKind.Module, verus = F, uncertain = F, isOpen = F, inSpec = F, depth = 0)
+    // the record holds a copy of `reporter` when Slang code calls this (a mutable object stored in a field is copied)
+    reporter.setMessages(p.reporter.messages)
     return RustIndex(source = toks.source, tokens = toks, attrs = p.fileAttrs.toIS, items = items, markers = markers, placeholders = meta.placeholders,
       headers = meta.headers,
       docIds = p.docIds.toIS, lexErrors = toks.errorCount, parseErrors = p.errors, opaqueMacroCalls = p.opaque,
@@ -325,6 +326,19 @@ object RustItemParser {
   def parseText(uriOpt: Option[String], text: String, reporter: Reporter): RustIndex = {
     val source = SourceText.create(uriOpt, text)
     return parse(RustLexer.lex(source, reporter), reporter)
+  }
+
+  /** Parse one file, with a reporter of its own: its index and its messages. */
+  def parseFile(uriOpt: Option[String], text: String): (RustIndex, ISZ[message.Message]) = {
+    val reporter = Reporter.create
+    val idx = parseText(uriOpt, text, reporter)
+    return (idx, reporter.messages)
+  }
+
+  /** Parse each of `files` (its URI and text) on its own, in parallel on up to `cores` cores (all of them with 0):
+    * the indexes and each file's messages in the order of `files`, the same as `parseFile` gives one by one. */
+  def parseFiles(files: ISZ[(Option[String], String)], cores: Z): ISZ[(RustIndex, ISZ[message.Message])] = {
+    return ops.ISZOps(files).mParMapCores((f: (Option[String], String)) => parseFile(f._1, f._2), cores)
   }
 }
 
@@ -755,51 +769,122 @@ object MarkerIndex {
     while (k < kEnd) {
       val tr = stream.toks.trivia(k)
       if (tr.kind == TriviaKind.DocBlockComment) {
-        val text = stream.toks.source.text(tr.span)
-        val lines = ops.StringOps(text).split((c: C) => c == '\n')
-        var section: String = ""
-        var li: Z = 0
-        for (line <- lines) {
-          var l = RustItemParser.trimmed(line)
-          if (ops.StringOps(l).endsWith("*/")) {
-            l = RustItemParser.trimmed(ops.StringOps(l).substring(0, ops.StringOps(l).size - 2))
-          }
-          if (li == 0) {
-            l = if (ops.StringOps(l).size > 3) RustItemParser.trimmed(ops.StringOps(l).substring(3, ops.StringOps(l).size)) else ""
-            val (w, rest) = RustItemParser.firstWordAndRest(l)
-            if (ops.StringOps(l).startsWith("I-Assm")) {
-              section = "I-Assm"
-            } else if (ops.StringOps(l).startsWith("I-Guar")) {
-              section = "I-Guar"
-            } else if (ops.StringOps(l).startsWith("Initialize")) {
-              section = "Initialize"
-            } else if (ops.StringOps(l).startsWith("Compute")) {
-              section = "Compute"
-            } else if (w == "guarantee" && rest != "") {
-              section = "Case"
-              docIds.append(GumboDocId(kind = "guarantee", id = RustItemParser.firstWordAndRest(rest)._1, idSpan = tr.span, section = section, ownerPath = owner))
-            } else if ((w == "initialize" || w == "compute" || w == "integration") && rest != "") {
-              val (k2, rest2) = RustItemParser.firstWordAndRest(rest)
-              section = st"$w $k2".render
-              docIds.append(GumboDocId(kind = k2, id = RustItemParser.firstWordAndRest(rest2)._1, idSpan = tr.span, section = section, ownerPath = owner))
-            } else {
-              section = l
-            }
-          } else if (ops.StringOps(l).startsWith("* ")) {
-            // id lines have exactly one space after the `*`; descriptor lines have more
-            val after = ops.StringOps(l).substring(1, ops.StringOps(l).size)
-            if (ops.StringOps(after).startsWith(" ") && !ops.StringOps(after).startsWith("  ")) {
-              val (w, rest) = RustItemParser.firstWordAndRest(RustItemParser.trimmed(after))
-              if ((w == "assume" || w == "assumes" || w == "guarantee") && rest != "" && !ops.StringOps(rest).contains(" ")) {
-                docIds.append(GumboDocId(kind = w, id = rest, idSpan = tr.span, section = section, ownerPath = owner))
-              }
-            }
-          }
-          li = li + 1
-        }
+        docIdsIn(tr.span, owner)
       }
       k = k + 1
     }
+  }
+
+  /** The GUMBO ids in the doc comment at `span` of the item with path `owner`, line by line (§5.4): the first line
+    * names a section (`I-Assm`, `I-Guar`, `Initialize`, `Compute`) or has an id (`guarantee <id>`, `compute <kind>
+    * <id>`), and a later `* assume <id>` or `* guarantee <id>` line, with one space after the `*`, has one. Lines are
+    * looked at as offsets into the source; text is made only for what is found. */
+  def docIdsIn(span: Span, owner: ISZ[String]): Unit = {
+    val src = stream.toks.source
+    var section: String = ""
+    var a = span.offset
+    var isFirst = T
+    while (a < span.end) {
+      var e = a
+      while (e < span.end && src.cis(e) != '\n') {
+        e = e + 1
+      }
+      // the line `[a, e)`, without the white space around it and a closing `*/`
+      val t0 = trimBounds(a, e)
+      var b = t0._1
+      var c = t0._2
+      if (c - b >= 2 && src.cis(c - 2) == '*' && src.cis(c - 1) == '/') {
+        val t = trimBounds(b, c - 2)
+        b = t._1
+        c = t._2
+      }
+      if (isFirst) {
+        // after the opener `/**`
+        if (c - b > 3) {
+          val t = trimBounds(b + 3, c)
+          b = t._1
+          c = t._2
+        } else {
+          b = c
+        }
+        val w = wordEnd(b, c)
+        val (rb, rc) = trimBounds(w, c)
+        val word = src.text(Span(b, w - b))
+        if (startsAt(b, c, "I-Assm")) {
+          section = "I-Assm"
+        } else if (startsAt(b, c, "I-Guar")) {
+          section = "I-Guar"
+        } else if (startsAt(b, c, "Initialize")) {
+          section = "Initialize"
+        } else if (startsAt(b, c, "Compute")) {
+          section = "Compute"
+        } else if (word == "guarantee" && rc > rb) {
+          section = "Case"
+          docIds.append(GumboDocId(kind = "guarantee", id = src.text(Span(rb, wordEnd(rb, rc) - rb)), idSpan = span, section = section, ownerPath = owner))
+        } else if ((word == "initialize" || word == "compute" || word == "integration") && rc > rb) {
+          val w2 = wordEnd(rb, rc)
+          val k2 = src.text(Span(rb, w2 - rb))
+          val (sb, sc) = trimBounds(w2, rc)
+          section = st"$word $k2".render
+          docIds.append(GumboDocId(kind = k2, id = src.text(Span(sb, wordEnd(sb, sc) - sb)), idSpan = span, section = section, ownerPath = owner))
+        } else {
+          section = src.text(Span(b, c - b))
+        }
+      } else if (c - b >= 3 && src.cis(b) == '*' && src.cis(b + 1) == ' ' && src.cis(b + 2) != ' ') {
+        // an id line has exactly one space after the `*`; a descriptor line has more
+        val (xb, xc) = trimBounds(b + 1, c)
+        val w = wordEnd(xb, xc)
+        val (rb, rc) = trimBounds(w, xc)
+        val word = src.text(Span(xb, w - xb))
+        if ((word == "assume" || word == "assumes" || word == "guarantee") && rc > rb && !hasSpace(rb, rc)) {
+          docIds.append(GumboDocId(kind = word, id = src.text(Span(rb, rc - rb)), idSpan = span, section = section, ownerPath = owner))
+        }
+      }
+      isFirst = F
+      a = e + 1
+    }
+  }
+
+  /** `[a, b)` without the white space at either end */
+  @pure def trimBounds(a: Z, b: Z): (Z, Z) = {
+    val cis = stream.toks.source.cis
+    var i = a
+    while (i < b && cis(i).isWhitespace) {
+      i = i + 1
+    }
+    var j = b
+    while (j > i && cis(j - 1).isWhitespace) {
+      j = j - 1
+    }
+    return (i, j)
+  }
+
+  /** the end of the word at `a`, before white space or `b` */
+  @pure def wordEnd(a: Z, b: Z): Z = {
+    val cis = stream.toks.source.cis
+    var i = a
+    while (i < b && !cis(i).isWhitespace) {
+      i = i + 1
+    }
+    return i
+  }
+
+  /** the text `[a, b)` starts with `s` */
+  @pure def startsAt(a: Z, b: Z, s: String): B = {
+    val cs = conversions.String.toCis(s)
+    return b - a >= cs.size && stream.toks.source.startsWith(a, cs)
+  }
+
+  /** the text `[a, b)` has a space */
+  @pure def hasSpace(a: Z, b: Z): B = {
+    var i = a
+    while (i < b) {
+      if (stream.toks.source.cis(i) == ' ') {
+        return T
+      }
+      i = i + 1
+    }
+    return F
   }
 
   /** report diagnostics returned by a body parser */

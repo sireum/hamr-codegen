@@ -17,14 +17,26 @@ import org.sireum.message.{FlatPos, Position}
   @strictpure def to(other: Span): Span = Span(offset, other.offset + other.length - offset)
 }
 
-/** Decoded source text plus a line-start table, built once, for O(log n) span-to-position
-  * conversion. `lineStarts(i)` is the offset of the first character of line i+1; lines end at
-  * `\n` (a preceding `\r` stays part of the line, as in the existing reporting parsers). */
+/** Decoded source text plus a line-start table, built on the first need (a position for a message), for
+  * O(log n) span-to-position conversion. `lineStarts(i)` is the offset of the first character of line i+1;
+  * lines end at `\n` (a preceding `\r` stays part of the line, as in the existing reporting parsers). */
 @datatype class SourceText(val uriOpt: Option[String],
-                           val cis: ISZ[C],
-                           val lineStarts: ISZ[Z]) {
+                           val cis: ISZ[C]) {
 
   @strictpure def size: Z = cis.size
+
+  @memoize def lineStarts: ISZ[Z] = {
+    val starts = Buffer.createWithCapacity[Z](cis.size / 32 + 1, 0)
+    starts.append(0)
+    var i: Z = 0
+    while (i < cis.size) {
+      if (cis(i) == '\n') {
+        starts.append(i + 1)
+      }
+      i = i + 1
+    }
+    return starts.toIS
+  }
 
   /** 1-based line containing `offset` (an offset at or past the end maps to the last line). */
   @pure def lineOf(offset: Z): Z = {
@@ -48,12 +60,12 @@ import org.sireum.message.{FlatPos, Position}
 
   /** whether only spaces and tabs precede `offset` on its line */
   @pure def onlyIndentBefore(offset: Z): B = {
-    var k = lineStartOf(offset)
-    while (k < offset) {
+    var k = offset - 1
+    while (k >= 0 && cis(k) != '\n') {
       if (!(cis(k) == ' ' || cis(k) == '\t')) {
         return F
       }
-      k = k + 1
+      k = k - 1
     }
     return T
   }
@@ -84,7 +96,7 @@ import org.sireum.message.{FlatPos, Position}
     val b: Z = if (span.offset < 0) 0 else if (span.offset > cis.size) cis.size else span.offset
     val e0: Z = span.offset + span.length
     val e: Z = if (e0 < b) b else if (e0 > cis.size) cis.size else e0
-    return conversions.String.fromCis(ops.ISZOps(cis).slice(b, e))
+    return ops.StringOps.Ext.nativeSubstring(cis, b, e)
   }
 
   /** Whether the text at `offset` starts with `s` (given as code points). */
@@ -106,17 +118,7 @@ import org.sireum.message.{FlatPos, Position}
 object SourceText {
 
   @pure def create(uriOpt: Option[String], text: String): SourceText = {
-    val cis = conversions.String.toCis(text)
-    val starts = Buffer.createWithCapacity[Z](cis.size / 32 + 1, 0)
-    starts.append(0)
-    var i: Z = 0
-    while (i < cis.size) {
-      if (cis(i) == '\n') {
-        starts.append(i + 1)
-      }
-      i = i + 1
-    }
-    return SourceText(uriOpt = uriOpt, cis = cis, lineStarts = starts.toIS)
+    return SourceText(uriOpt = uriOpt, cis = conversions.String.toCis(text))
   }
 }
 

@@ -412,7 +412,7 @@ object CMeta {
   /** Markers, placeholders, and edit-policy headers from the `//` comments (§4, shared scanner). */
   def scan(toks: CTokens, reporter: Reporter): CommentMetadata = {
     val cs: ISZ[LineComment] = for (tr <- toks.trivia if tr.kind == TriviaKind.LineComment)
-      yield LineComment(tr.span, body(toks.source.text(tr.span)))
+      yield LineComment(tr.span, toks.source.text(Span(tr.span.offset + 2, tr.span.length - 2)))
     return CommentMeta.scan(toks.source, cs, ParserLimits.default, reporter)
   }
 

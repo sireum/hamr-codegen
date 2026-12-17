@@ -233,8 +233,25 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
     other 4 are tests that expect exactly our error, in plain Rust, which the corpus wraps in `verus!`. Name uses and
     clauses differ from `verus_syn`'s only by what its resolver does not read: the attribute form and proof macros.
     Speed is within 1% of step 7.
-- **Next, before step 9: speed.** Profile, then parse files and the top-level items of a file in parallel (Slang `@par`),
-  with the same results, ids, and diagnostics in the same order whatever the number of threads.
+- **Speed (2026-12-17), before step 9.** Profiled with async-profiler (CPU and allocations) on 3,000 corpus files.
+  - Most time and allocation was not in the grammar but in Slang's boxed `Z` and `C` in loops over characters: 57% of all
+    allocations were boxed `Z`, 14% boxed `C`. Text of a span is now one native copy (`StringOps.Ext.nativeSubstring`)
+    instead of a slice copied element by element, line starts are computed only when a position is needed, a comment is
+    looked at as text only when its first character (or its length, for the positional phrase) allows a marker, and GUMBO
+    doc ids are found on offsets into the source instead of strings for each line. Parsing the 3,000 files takes 1,649 ms
+    instead of 2,314 (29% less), lexing 354 instead of 717. The output is identical on all 62,578 corpus files. In the
+    spike test, the 6,826 repository files take 4.2 s instead of 5.7, the largest 18 ms instead of 25, and the C lexer
+    and scanner, which share the text and comment code, 4.8 s instead of 6.1 for 9,559 files.
+  - `RustItemParser.parseFiles` parses files in parallel (`mParMapCores`), each with a reporter of its own, and gives what
+    `parseFile` gives for each, in their order, on any number of cores: 3.8 times as fast on 8 cores and about 5 times on
+    16 (12 performance and 4 efficiency cores). Allocation, mostly the boxing above, is what limits the scaling.
+  - Found on the way: called from Slang code, the item parser reported to a copy of the caller's reporter (a mutable
+    object stored in a field of a record is copied), so the caller saw none of its messages; it now copies them back.
+  - Not done: Slang's `@par` is not in this checkout, so `mParMapCores` is used. Within one file, items are not parsed in
+    parallel: the largest corpus file takes 25 ms, and the files of a project already keep the cores busy. A JVM-only
+    `@ext` for the character loops would help most, but §2 requires plain, platform-neutral Slang. In the runtime,
+    `conversions.String.toCis` boxes every character on the way into an array that already holds them; a direct
+    construction there would help every Slang tool.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.

@@ -93,6 +93,25 @@ object CommentMeta {
     return None()
   }
 
+  /** Whether the comment `c` (`//` and its body) can be a marker, placeholder, or edit-policy header, from what
+    * `scan` looks for: the first character of its body after at most one space can start `BEGIN`, `END`,
+    * `PLACEHOLDER`, or a policy, or it is long enough for `positionalPhrase`. Most comments are neither, and no
+    * string is made of them. */
+  @pure def mayBeMeta(source: SourceText, c: LineComment): B = {
+    if (c.span.length >= positionalPhrase.size + 2) {
+      return T
+    }
+    var k = c.span.offset + 2
+    if (k < c.span.end && source.cis(k).isWhitespace) {
+      k = k + 1
+    }
+    if (k >= c.span.end) {
+      return F
+    }
+    val ch = source.cis(k)
+    return ch == 'B' || ch == 'E' || ch == 'P' || ch == 'D' || ch == 'T' || ch == 'C'
+  }
+
   /** Markers, placeholders, and edit-policy headers among `comments` (in source order). Only a
     * comment that is the whole line (after indentation) and is not an indented description line
     * (`metaBody`) can be one (§4). Keyword markers pair by id with a stack searched at most
@@ -105,7 +124,7 @@ object CommentMeta {
     val open = Buffer.create[(String, Span)]()
     var positionalOpen: Option[(String, Span)] = None()
     for (c <- comments) {
-      val metaOpt: Option[String] = if (source.onlyIndentBefore(c.span.offset)) metaBody(c.body) else None()
+      val metaOpt: Option[String] = if (mayBeMeta(source, c) && source.onlyIndentBefore(c.span.offset)) metaBody(c.body) else None()
       metaOpt match {
         case Some(body) =>
           val (w, rest) = firstWordAndRest(body)
