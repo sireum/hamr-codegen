@@ -273,6 +273,28 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   - *Tests.* The phase 2 grid compares an id's item, owner, clause, and entry, not only its form, except for an edit at a
     name or in that entry; its source has the attribute form with ids. It found the unsorted ranges above. The parallel
     test compares scopes, bindings, clauses, and regions too.
+- **Step 9 done (2026-12-17).** The macros of §4.J that hold Verus code are parsed in Verus code and in the code of
+  `verus_spec`, each with the shape its `macro_rules!` in vstd (or its parser in `builtin_macros`) gives it; elsewhere a macro
+  of that name is another crate's and is left alone. Names a macro declares for its block are `BindingKind.Macro`, in a scope
+  over that block.
+  - `calc!`: a relation, then steps `e;` with an optional middle relation that must fit the top one and a proof block;
+    at least two steps; a statement, not an expression. `seq!` (also `e; n`), `set!`, `iset!`, `map!` and `imap!` (`k => v`).
+    `assert_*_equal!(a, b)` or `(a == b)`, optionally `, x[: T] => { … }` (no type for seqs); `assert_by_contradiction!(e,
+    { … })`. `open_atomic_invariant!` and the like: `inv => x => { … }`, with a credit first in proof code and optionally in
+    exec code; `x` is tracked. The atomic-update macros: `au, p => { … }`. `atomic_with_ghost!`: the operation by name and
+    number of operands, then `update prev -> next;`, `returning ret;`, and `ghost g => { … }`, in that order.
+  - `struct_with_invariants!` is a struct and a `spec` method of it (`<Lock<T>>::wf`) whose first parameter is `self`; its body
+    is invariant declarations (`invariant on f with (…) forall |…| where (…) specifically (…) is (…) { … }` and `predicate
+    { … }`), whose names are plain, distinct, and bound over the declaration. The checks that need the struct's field types
+    (`AtomicU64<_, u64, _>`) are left to Verus.
+  - Of about 170 small programs, Verus and we disagree on 6: two are unqualified `assert_by_contradiction!`, which the
+    judging script cannot find; `a == b` for maps and multisets works only inside vstd, which we accept everywhere; and two are
+    the field-type checks. Of 13,883 one-token edits of a source with every macro, we accept 232 that Verus rejects, almost all
+    those field-type checks, and reject 132 that it accepts: the clause-keyword rule, and `seq![id 1int]`, which Verus's token
+    rejoining reads as a path. The edits found an endless loop on `predicate` without a block, and that Verus rejects
+    `forall(…)`, `exists(…)`, and `choose(…)` with parentheses.
+  - The corpus: no new error but in Verus tests that expect it; the meaning of the index changes only in Verus code (492 files).
+    Speed is unchanged.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.

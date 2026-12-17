@@ -672,6 +672,9 @@ object RustStream {
       case "open_atomic_update" => return T
       case "try_open_atomic_update" => return T
       case "peek_atomic_update" => return T
+      case "open_atomic_update_in_proof" => return T
+      case "try_open_atomic_update_in_proof" => return T
+      case "peek_atomic_update_in_proof" => return T
       case "atomic_with_ghost" => return T
       case "struct_with_invariants" => return T
       case _ => return F

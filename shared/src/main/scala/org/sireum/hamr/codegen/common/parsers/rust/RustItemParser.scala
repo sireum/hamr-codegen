@@ -973,6 +973,8 @@ object MarkerIndex {
   def parseItems(start: Z, end: Z, modPath: ISZ[String], container: RustItemKind.Type, verus: B, uncertain: B, isOpen: B, inSpec: B, depth: Z): ISZ[RustItem] = {
     // the item before was a damaged prefix that runs into the next one
     var afterDamage = F
+    // the path of the items here (`struct_with_invariants!` changes it after its struct)
+    var path = modPath
     if (depth > limits.maxNesting) {
       // §4: a documented nesting limit; deeper input is one opaque region, never a stack overflow
       error(start, s"Item nesting deeper than ${limits.maxNesting}")
@@ -997,7 +999,8 @@ object MarkerIndex {
         // only (inner) attributes are left
         i = end
       } else {
-        val (h, br) = RustBodyParser.itemAt(stream = stream, i = i, end = end, verus = verus, inSpec = inSpec, scopeBase = scopeCount, depth0 = depth, limits = limits)
+        val (h, br) = RustBodyParser.itemAt(stream = stream, i = i, end = end, verus = verus, inSpec = inSpec, invariantBody = container == RustItemKind.MacroCall,
+          scopeBase = scopeCount, depth0 = depth, limits = limits)
         scopeCount = scopeCount + br.scopes.size
         reportAll(br.diagnostics)
         addRegions(br.regions)
@@ -1016,8 +1019,13 @@ object MarkerIndex {
           // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
           // never presented as exact
           checkItem(h = h, br = br, container = container, verus = verus, isOpen = open || canRewrite(h.attrs))
-          val item = itemOf(h = h, br = br, start = i, end = end, modPath = modPath, verus = verus, uncertain = uncertain || afterDamage, isOpen = open || canRewrite(h.attrs), inSpec = inSpec, depth = depth)
+          val item = itemOf(h = h, br = br, start = i, end = end, modPath = path, verus = verus, uncertain = uncertain || afterDamage, isOpen = open || canRewrite(h.attrs), inSpec = inSpec, depth = depth)
           items.append(if (!item.uncertain && itemUncertain(i, h.end)) item(uncertain = T) else item)
+          if (container == RustItemKind.MacroCall && item.kind == RustItemKind.Struct && path.size == modPath.size) {
+            // in `struct_with_invariants!` the function after the struct is a method of it
+            val gs: ISZ[String] = for (g <- item.generics) yield g.name
+            path = modPath :+ (if (gs.isEmpty) st"<${item.name}>".render else st"<${item.name}<${(gs, ", ")}>>".render)
+          }
           // what a damaged prefix could not hold (qualifiers before a misspelled word) may belong to the next item,
           // unless the prefix ended a statement or block of its own
           afterDamage = h.kind == RustItemKind.Error && h.end > i && !isP(h.end - 1, ";") && !isP(h.end - 1, "}") && holdsQualifier(i, h.end, verus)
@@ -1177,11 +1185,31 @@ object MarkerIndex {
       case RustItemKind.ExternBlock =>
         return base(children = nested ++ membersOf(h = h, close = close, path = path, verus = verus, unc = unc, isOpen = isOpen, inSpec = inner, depth = depth))
       case RustItemKind.MacroCall =>
+        val open = h.name + 2
+        if (isId(h.name, "struct_with_invariants") && (verus || inSpec) && open < h.end && stream.isOpener(open)) {
+          return base(children = withInvariants(h = h, open = open, modPath = modPath, unc = uncertain, isOpen = isOpen, inSpec = inSpec, depth = depth))
+        }
         opaque = opaque + 1
         regions.append(Region(RegionKind.Opaque, spanOf(h.keyword, h.end), "macro invocation"))
         return base
       case _ => return base(children = nested)
     }
+  }
+
+  /** The items of `struct_with_invariants!` (`struct_decl_inv.rs`), whose argument opens at `open`: a struct, and a `spec`
+    * function whose first parameter is `self` and whose body has invariant declarations (`RustBodyParser.invariantDecls`);
+    * the function is a method of the struct. */
+  def withInvariants(h: ItemHead, open: Z, modPath: ISZ[String], unc: B, isOpen: B, inSpec: B, depth: Z): ISZ[RustItem] = {
+    val r = parseItems(start = open + 1, end = stream.closeOf(open, h.end), modPath = modPath, container = RustItemKind.MacroCall, verus = T,
+      uncertain = unc || stream.matchIdx(open) < 0, isOpen = isOpen, inSpec = inSpec, depth = depth + 1)
+    if (!(r.size == 2 && r(0).kind == RustItemKind.Struct && r(1).kind == RustItemKind.Fn)) {
+      error(h.name, "struct_with_invariants holds a struct and then a spec function")
+    } else if (r(1).mode != "spec") {
+      error(h.name, "The function of struct_with_invariants is a spec function")
+    } else if (r(1).params.isEmpty || !ops.StringOps(r(1).params(0).patternText).endsWith("self")) {
+      error(h.name, "The first parameter of the function of struct_with_invariants is self")
+    }
+    return r
   }
 
   def membersOf(h: ItemHead, close: Z, path: ISZ[String], verus: B, unc: B, isOpen: B, inSpec: B, depth: Z): ISZ[RustItem] = {

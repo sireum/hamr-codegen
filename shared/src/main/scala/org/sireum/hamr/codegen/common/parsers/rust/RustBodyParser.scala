@@ -150,6 +150,10 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
   "WhileLet"
   "For"
   "MatchArm"
+  /** a name that a Verus macro declares for its block: `k` of `assert_maps_equal!(a, b, k => { … })`, the name of
+    * `open_atomic_invariant!`, the pattern of `open_atomic_update!`, and `prev`, `next`, `ret`, and `g` of
+    * `atomic_with_ghost!` */
+  "Macro"
 }
 
 /** A lexical scope. What is visible in it: its own bindings, then those of the scopes in `sees`, then what is
@@ -301,15 +305,16 @@ object RustBodyParser {
       diagnostics = Buffer.create[(Span, String)](), scopes = Buffer.create[Scope](), bindings = Buffer.create[Binding](),
       scopeStack = Buffer.create[Z](), openLets = Buffer.create[Z](), itemRanges = Buffer.create[(Z, Z, Z, B, B)](), regions = Buffer.create[Region](),
       clauses = Buffer.create[ClauseHead](), scopeBase = scopeBase, brokenList = F, bodyNode = None(), ownerSpecs = ISZ(), inSpec = F,
-      envelopes = Buffer.create[(Z, Z)]())
+      envelopes = Buffer.create[(Z, Z)](), stmtMacro = -1, invariantBody = F)
   }
 
   /** Parse the item starting at `i`, a function's parameters, clauses, and body included; members of
     * impls and other containers, and items nested in a body, are left to the item parser. `inSpec` as in
     * `RustBodyParser`, for what is around the item. */
-  def itemAt(stream: RustStream, i: Z, end: Z, verus: B, inSpec: B, scopeBase: Z, depth0: Z, limits: ParserLimits): (ItemHead, BodyResult) = {
+  def itemAt(stream: RustStream, i: Z, end: Z, verus: B, inSpec: B, invariantBody: B, scopeBase: Z, depth0: Z, limits: ParserLimits): (ItemHead, BodyResult) = {
     val p = create(stream = stream, verus = verus, scopeBase = scopeBase, depth0 = depth0, limits = limits)
     p.inSpec = inSpec
+    p.invariantBody = invariantBody
     val h = p.itemHead(i, end, T)
     var fields = ISZ[FieldHead]()
     var variants = ISZ[VariantHead]()
@@ -364,7 +369,12 @@ object RustBodyParser {
                              var inSpec: B,
                              /** the contracts in attributes of statements and expressions and the `proof_with!` payloads read so far
                                * (`BodyResult.envelopes`) */
-                             val envelopes: Buffer[(Z, Z)]) {
+                             val envelopes: Buffer[(Z, Z)],
+                             /** the first token of the macro that starts the statement being parsed, if any: `calc!` and the
+                               * `assert_*` macros expand to statements */
+                             var stmtMacro: Z,
+                             /** a function's body holds invariant declarations (`struct_with_invariants!`, `invariantDecls`) */
+                             var invariantBody: B) {
 
   // ------------------------------------------------------------------ tokens
 
@@ -1589,6 +1599,565 @@ object RustBodyParser {
     return (s, next)
   }
 
+  // ------------------------------------------------------------------ Verus macros with Verus code (§4.J)
+
+  /** The macro at `i` whose argument, Verus code, opens at `open` (inventory §4.J): `calc!`, `seq!`, `set!`, `map!`,
+    * `imap!`, `iset!`, `assert_*_equal!`, `assert_by_contradiction!`, the macros that open an invariant or an atomic update,
+    * and `atomic_with_ghost!`. Each has the shape that its `macro_rules!` in vstd (or its parser in `builtin_macros`) gives it;
+    * where that is broken, the error is reported and the rest of the argument recorded. The names a macro declares for its
+    * block are bound in a scope over that block. */
+  def containerMacro(i: Z, open: Z, end: Z): (SyntaxNode[RustNodeKind.Type], Z) = {
+    val after = skipTree(open, end)
+    if (!enter(open, end)) {
+      return (node(RustNodeKind.MacroCall, i, after, ISZ()), after)
+    }
+    val (verus0, inSpec0) = (verus, inSpec)
+    verus = T
+    inSpec = F
+    val close = closeOf(open, end)
+    val w = tok(open - 2).text
+    if ((w == "calc" || ops.StringOps(w).startsWith("assert_")) && i != stmtMacro) {
+      error(i, s"$w is a statement, not an expression")
+    }
+    val kids = Buffer.create[SyntaxNode[RustNodeKind.Type]]()
+    if (w == "calc") {
+      calcArgs(open + 1, close, kids)
+    } else if (w == "seq" || w == "set" || w == "map" || w == "imap" || w == "iset") {
+      collectionArgs(w, open + 1, close, kids)
+    } else if (w == "assert_by_contradiction") {
+      contradictionArgs(open + 1, close, kids)
+    } else if (ops.StringOps(w).startsWith("assert_")) {
+      equalArgs(w, open + 1, close, kids)
+    } else if (ops.StringOps(w).startsWith("open_atomic_invariant") || ops.StringOps(w).startsWith("open_local_invariant")) {
+      invariantArgs(ops.StringOps(w).endsWith("_in_proof"), open + 1, close, kids)
+    } else if (w == "atomic_with_ghost") {
+      atomicGhostArgs(open + 1, close, kids)
+    } else {
+      updateArgs(open + 1, close, kids)
+    }
+    verus = verus0
+    inSpec = inSpec0
+    leave()
+    return (node(RustNodeKind.MacroCall, i, after, kids.toIS), after)
+  }
+
+  /** Report that the argument of a macro is broken at `k`, before `close`, and record what is left of it. */
+  def macroError(k: Z, close: Z, msg: String): Unit = {
+    error(k, msg)
+    if (k < close) {
+      regions.append(Region(RegionKind.Recovered, spanOf(k, close), "macro argument"))
+    }
+  }
+
+  /** an expression of a macro's argument at `k`, added to `kids`; the index after it, or -1 when it is broken (reported) */
+  def macroExpr(k: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Z = {
+    if (k >= close) {
+      macroError(k, close, "Expected an expression")
+      return -1
+    }
+    val nd = diagnostics.len
+    val (e, after) = expr(k, close, 0, F)
+    kids.append(e)
+    if (e.kind == RustNodeKind.Error || diagnostics.len > nd) {
+      if (after < close) {
+        regions.append(Region(RegionKind.Recovered, spanOf(after, close), "macro argument"))
+      }
+      return -1
+    }
+    return after
+  }
+
+  /** the token `p` at `k` of a macro's argument: the index after it, or -1 (reported) */
+  def macroPunct(k: Z, close: Z, p: String, what: String): Z = {
+    if (k < close && isP(k, p)) {
+      return k + 1
+    }
+    macroError(k, close, s"Expected '$p' $what, found '${shown(k)}'")
+    return -1
+  }
+
+  /** the block at `k`, in a scope that `names` (identifier tokens, or -1) and `pat` (if any) are bound in as `Macro`
+    * with `mode`; the index after it, or -1 (reported) */
+  def macroBlock(k: Z, close: Z, names: ISZ[Z], patOpt: Option[SyntaxNode[RustNodeKind.Type]], mode: String, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Z = {
+    if (!(k < close && isP(k, "{"))) {
+      macroError(k, close, s"Expected a block, found '${shown(k)}'")
+      return -1
+    }
+    pushScope(ScopeKind.Block, k, k + 1)
+    for (n <- names if n >= 0) {
+      val t = tok(n)
+      bindings.append(Binding(name = t.text, nameSpan = t.span, patternSpan = t.span, scope = currentScope, kind = BindingKind.Macro,
+        mutable = F, mode = mode, maybeConstant = F))
+    }
+    patOpt match {
+      case Some(p) => bindNode(p, BindingKind.Macro, mode)
+      case _ =>
+    }
+    val (b, after) = block(k, close)
+    kids.append(b)
+    popScope(after)
+    return after
+  }
+
+  /** nothing but at most a trailing comma (`comma`) is left before `close` */
+  def macroEnd(k: Z, close: Z, comma: B): Unit = {
+    val e: Z = if (comma && k < close && isP(k, ",")) k + 1 else k
+    if (e < close) {
+      macroError(e, close, s"Unexpected '${shown(e)}' at the end of the macro")
+    }
+  }
+
+  /** `calc!`: `(R) e0; ((R2)? { proof } e1;)+` where each middle relation fits the top one (`calc_macro.rs`) */
+  def calcArgs(first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    val (top, k0) = calcRelation(first, close)
+    if (top == "") {
+      return
+    }
+    var k = macroExpr(k0, close, kids)
+    k = if (k >= 0) macroPunct(k, close, ";", "after a step of calc") else -1
+    var steps: Z = 0
+    while (k >= 0 && k < close) {
+      if (!isP(k, "{")) {
+        val (r, k2) = calcRelation(k, close)
+        if (r == "") {
+          return
+        }
+        if (!calcFits(top, r)) {
+          error(k, s"The relation '$r' does not fit the relation '$top' of calc")
+        }
+        k = k2
+      }
+      if (k >= close) {
+        macroError(k, close, "Expected a block after the relation")
+        return
+      }
+      k = macroBlock(k, close, ISZ(), None(), "", kids)
+      k = if (k >= 0) macroExpr(k, close, kids) else -1
+      k = if (k >= 0) macroPunct(k, close, ";", "after a step of calc") else -1
+      steps = steps + 1
+    }
+    if (k >= 0 && steps == 0) {
+      error(first, "A calc has more than one step")
+    }
+  }
+
+  /** the relation of `calc!` at `k`, also in parentheses: its operator and the index after it; "" when it is missing
+    * (reported) */
+  def calcRelation(k: Z, close: Z): (String, Z) = {
+    if (k < close && isP(k, "(")) {
+      val inner = closeOf(k, close)
+      if (!enter(k, close)) {
+        return ("", -1)
+      }
+      val (r, after) = calcRelation(k + 1, inner)
+      leave()
+      if (r != "" && after < inner) {
+        macroError(after, close, s"Unexpected '${shown(after)}' in a relation of calc")
+        return ("", -1)
+      }
+      return (r, skipTree(k, close))
+    }
+    val (o, n) = op(k)
+    if (k < close && (o == "==>" || o == "==" || o == "<==>" || o == "<=" || o == "<" || o == ">=" || o == ">")) {
+      return (o, k + n)
+    }
+    macroError(k, close, s"Expected a relation of calc ('==', '<', '<=', '>', '>=', '==>', '<==>'), found '${shown(k)}'")
+    return ("", -1)
+  }
+
+  /** the middle relation `r` of `calc!` can prove the relation `top` (`RelationOp::compatible`) */
+  @pure def calcFits(top: String, r: String): B = {
+    top match {
+      case "==" => return r == "=="
+      case "<=" => return r == "<" || r == "==" || r == "<="
+      case "<" => return r == "<" || r == "==" || r == "<="
+      case ">=" => return r == ">" || r == "==" || r == ">="
+      case ">" => return r == ">" || r == "==" || r == ">="
+      case "==>" => return r == "==>" || r == "==" || r == "<==>"
+      case _ => return r == "<==>" || r == "=="
+    }
+  }
+
+  /** `seq![e, …]` or `seq![e; n]`, `set![e, …]`, `iset![e, …]`, `map![k => v, …]`, `imap![k => v, …]`, each list with an
+    * optional trailing comma */
+  def collectionArgs(w: String, first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    val isMap = w == "map" || w == "imap"
+    var k = first
+    var n: Z = 0
+    if (k < close && isP(k, ",") && k + 1 == close) {
+      return
+    }
+    while (k >= 0 && k < close) {
+      k = macroExpr(k, close, kids)
+      if (k >= 0 && isMap) {
+        k = macroPunct(k, close, "=>", "after a key")
+        k = if (k >= 0) macroExpr(k, close, kids) else -1
+      }
+      n = n + 1
+      if (k >= 0 && k < close) {
+        if (w == "seq" && n == 1 && isP(k, ";")) {
+          // `seq![e; n]`
+          k = macroExpr(k + 1, close, kids)
+          if (k >= 0) {
+            macroEnd(k, close, F)
+          }
+          return
+        }
+        k = macroPunct(k, close, ",", s"between the elements of $w")
+      }
+    }
+  }
+
+  /** `assert_by_contradiction!(e, { proof })` */
+  def contradictionArgs(first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    var k = macroExpr(first, close, kids)
+    k = if (k >= 0) macroPunct(k, close, ",", "and a block after the condition") else -1
+    k = if (k >= 0) macroBlock(k, close, ISZ(), None(), "", kids) else -1
+    if (k >= 0) {
+      macroEnd(k, close, F)
+    }
+  }
+
+  /** `assert_seqs_equal!(a, b)` and the like, with an optional trailing comma, then optionally `, x => { proof }` where `x`
+    * is bound in the block. All but `assert_seqs_equal!` allow a type after `x`. `a == b` can stand for `a, b`: the
+    * `macro_rules!` match the `spec_eq` that it becomes, which for maps and multisets is spelled so only in vstd itself. */
+  def equalArgs(w: String, first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    val eqForm = T
+    val n0 = kids.size
+    var k = macroExpr(first, close, kids)
+    if (k < 0) {
+      return
+    }
+    val e = kids.data(n0)
+    val isEq = eqForm && e.kind == RustNodeKind.Binary && e.children.size == 2 && op(e.children(0).endToken)._1 == "=="
+    if (!(isEq && (k >= close || isP(k, ",")))) {
+      k = macroPunct(k, close, ",", s"between the two arguments of $w")
+      k = if (k >= 0) macroExpr(k, close, kids) else -1
+    }
+    if (k < 0 || k >= close) {
+      return
+    }
+    k = macroPunct(k, close, ",", s"after the arguments of $w")
+    if (k < 0 || (k >= close && !isEq)) {
+      // (`a, b,`; the form `a == b` has no trailing comma)
+      return
+    }
+    if (k >= close) {
+      error(k - 1, s"Unexpected ',' at the end of $w")
+      return
+    }
+    val x = k
+    if (!stream.nameable(x)) {
+      macroError(x, close, s"Expected the name of the element in $w, found '${shown(x)}'")
+      return
+    }
+    k = x + 1
+    if (isP(k, ":")) {
+      if (w == "assert_seqs_equal") {
+        error(k, "The index of assert_seqs_equal has no type")
+      }
+      k = requiredTypeEnd(k + 1, close)
+    }
+    k = macroPunct(k, close, "=>", s"after the name of the element in $w")
+    k = if (k >= 0) macroBlock(k, close, ISZ(x), None(), "", kids) else -1
+    if (k >= 0) {
+      macroEnd(k, close, F)
+    }
+  }
+
+  /** `open_atomic_invariant!(inv => x => { … })` and the like, also with a credit first: `(credit => inv => x => { … })`,
+    * which the `_in_proof` ones need. `x` is a name, bound in the block. */
+  def invariantArgs(inProof: B, first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    var k = first
+    var n: Z = 0
+    while (k >= 0 && n < 2 && !(n > 0 && stream.nameable(k) && isP(k + 1, "=>") && isP(k + 2, "{"))) {
+      k = macroExpr(k, close, kids)
+      k = if (k >= 0) macroPunct(k, close, "=>", "after the invariant") else -1
+      n = n + 1
+    }
+    if (k < 0) {
+      return
+    }
+    if (inProof && n < 2) {
+      error(first, "An invariant opened in proof code needs a credit first: 'credit => inv => x => { … }'")
+    }
+    if (!stream.nameable(k)) {
+      macroError(k, close, s"Expected the name of the opened invariant, found '${shown(k)}'")
+      return
+    }
+    val x = k
+    k = macroPunct(x + 1, close, "=>", "after the name of the opened invariant")
+    k = if (k >= 0) macroBlock(k, close, ISZ(x), None(), "tracked", kids) else -1
+    if (k >= 0) {
+      macroEnd(k, close, F)
+    }
+  }
+
+  /** `open_atomic_update!(au, p => { … })` and the like: a pattern (without alternatives at the top), bound in the block */
+  def updateArgs(first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    var k = macroExpr(first, close, kids)
+    k = if (k >= 0) macroPunct(k, close, ",", "after the atomic update") else -1
+    if (k < 0) {
+      return
+    }
+    val (pat, afterPat) = pattern(k, close, T)
+    if (pat.kind == RustNodeKind.PatOr) {
+      error(k, "Alternatives in the pattern of an atomic update need parentheses")
+    }
+    k = macroPunct(afterPat, close, "=>", "after the pattern")
+    k = if (k >= 0) macroBlock(k, close, ISZ(), Some(pat), "", kids) else -1
+    if (k >= 0) {
+      macroEnd(k, close, F)
+    }
+  }
+
+  /** `atomic_with_ghost!(a => op(args); update prev -> next; returning ret; ghost g => { … })` (`atomic_ghost.rs`):
+    * the operation is one of vstd's, with its number of operands; `update` and `returning` are optional, in that order, and
+    * `ghost` may be left out. `prev`, `next`, `ret`, and `g` are bound in the block. */
+  def atomicGhostArgs(first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    var k = macroExpr(first, close, kids)
+    k = if (k >= 0) macroPunct(k, close, "=>", "after the atomic") else -1
+    if (k < 0) {
+      return
+    }
+    if (!(tok(k).isIdentLike && isP(k + 1, "("))) {
+      macroError(k, close, s"Expected an atomic operation and its operands, found '${shown(k)}'")
+      return
+    }
+    val opName = tok(k).text
+    val arity: Z = opName match {
+      case "load" => 0
+      case "no_op" => 0
+      case "compare_exchange" => 2
+      case "compare_exchange_weak" => 2
+      case "store" => 1
+      case "swap" => 1
+      case "fetch_add" => 1
+      case "fetch_add_wrapping" => 1
+      case "fetch_sub" => 1
+      case "fetch_sub_wrapping" => 1
+      case "fetch_or" => 1
+      case "fetch_and" => 1
+      case "fetch_xor" => 1
+      case "fetch_nand" => 1
+      case "fetch_max" => 1
+      case "fetch_min" => 1
+      case _ => -1
+    }
+    val (args, afterArgs) = exprList(k + 1, close)
+    for (a <- args) {
+      kids.append(a)
+    }
+    if (arity < 0) {
+      error(k, s"'$opName' is not an operation of atomic_with_ghost")
+    } else if (args.size != arity) {
+      error(k, s"'$opName' takes $arity operand${if (arity == 1) "" else "s"}, found ${args.size}")
+    }
+    k = macroPunct(afterArgs, close, ";", "after the operation")
+    var names = ISZ[Z]()
+    if (k >= 0 && isId(k, "update") && !isP(k + 1, "=>")) {
+      if (!(stream.nameable(k + 1) && isP(k + 2, "->") && stream.nameable(k + 3))) {
+        macroError(k + 1, close, "Expected 'update prev -> next;'")
+        return
+      }
+      names = names ++ ISZ(k + 1, k + 3)
+      k = macroPunct(k + 4, close, ";", "after 'update prev -> next'")
+    }
+    if (k >= 0 && isId(k, "returning") && !isP(k + 1, "=>")) {
+      if (!stream.nameable(k + 1)) {
+        macroError(k + 1, close, "Expected 'returning ret;'")
+        return
+      }
+      names = names :+ (k + 1)
+      k = macroPunct(k + 2, close, ";", "after 'returning ret'")
+    }
+    if (k < 0) {
+      return
+    }
+    if (isId(k, "ghost") && !isP(k + 1, "=>")) {
+      k = k + 1
+    }
+    if (!stream.nameable(k)) {
+      macroError(k, close, s"Expected the name of the ghost state, found '${shown(k)}'")
+      return
+    }
+    val g = k
+    k = macroPunct(g + 1, close, "=>", "after the name of the ghost state")
+    if (k < 0) {
+      return
+    }
+    // (the ghost state is tracked; the others are values of the atomic)
+    val n0 = bindings.len
+    k = macroBlock(k, close, names :+ g, None(), "", kids)
+    for (i <- n0 until bindings.len) {
+      val b = bindings.data(i)
+      if (b.kind == BindingKind.Macro && b.nameSpan == tok(g).span) {
+        bindings.data(i) = b(mode = "tracked")
+      }
+    }
+    if (k >= 0) {
+      macroEnd(k, close, F)
+    }
+  }
+
+  /** The body at `open` of the `spec` function of `struct_with_invariants!` (`struct_decl_inv.rs`): declarations
+    * `invariant on f with (a, b) forall |x: T, …| where (e) specifically (e) is (p: T, …) { … }`, where `on` and `is` may
+    * be left out and the parts between are optional, and `predicate { … }`. The names after `with`, the bound variables,
+    * and the parameters are names, distinct, and bound in a scope over their declaration. */
+  def invariantDecls(open: Z, end: Z): (SyntaxNode[RustNodeKind.Type], Z) = {
+    if (!enter(open, end)) {
+      return tooDeep(open, end)
+    }
+    val close = closeOf(open, end)
+    val after: Z = if (close < end) close + 1 else end
+    pushScope(ScopeKind.Block, open, after)
+    val kids = Buffer.create[SyntaxNode[RustNodeKind.Type]]()
+    var k = open + 1
+    while (k < close) {
+      val start = k
+      if (isId(k, "invariant")) {
+        val (afterDecl, ks) = invariantDecl(k, close)
+        for (x <- ks) {
+          kids.append(x)
+        }
+        k = afterDecl
+      } else if (isId(k, "predicate") && isP(k + 1, "{")) {
+        val (b, afterB) = block(k + 1, close)
+        kids.append(b)
+        k = afterB
+      } else {
+        error(k, s"Expected an 'invariant' or 'predicate' declaration, found '${shown(k)}'")
+      }
+      if (k < close && (k <= start || (!isId(k, "invariant") && !isId(k, "predicate")))) {
+        // what is left of a broken declaration, up to the next one
+        var m: Z = if (k > start) k else k + 1
+        while (m < close && !isId(m, "invariant") && !isId(m, "predicate")) {
+          m = skipTree(m, close)
+        }
+        if (k > start) {
+          error(k, s"Unexpected '${shown(k)}' after an invariant declaration")
+        }
+        regions.append(Region(RegionKind.Recovered, spanOf(k, m), "invariant declaration"))
+        k = m
+      }
+    }
+    popScope(after)
+    leave()
+    return (node(RustNodeKind.Block, open, after, kids.toIS), after)
+  }
+
+  /** the declaration `invariant …` at `k` of `invariantDecls`, in a scope of its own; the index after it, and its
+    * expressions and predicate */
+  def invariantDecl(k0: Z, close: Z): (Z, ISZ[SyntaxNode[RustNodeKind.Type]]) = {
+    val kids = Buffer.create[SyntaxNode[RustNodeKind.Type]]()
+    pushScope(ScopeKind.Block, k0, k0 + 1)
+    val names = Buffer.create[String]()
+    def declare(x: Z): Unit = {
+      val t = tok(x)
+      if (ops.ISZOps(names.toIS).contains(t.text)) {
+        error(x, s"'${t.text}' is declared twice in this invariant")
+      }
+      names.append(t.text)
+      bindings.append(Binding(name = t.text, nameSpan = t.span, patternSpan = t.span, scope = currentScope, kind = BindingKind.Macro,
+        mutable = F, mode = "", maybeConstant = F))
+    }
+    var k = k0 + 1
+    if (isId(k, "on") && stream.nameable(k + 1)) {
+      k = k + 1
+    }
+    if (stream.nameable(k)) {
+      k = k + 1
+    } else {
+      error(k, s"Expected the field of the invariant, found '${shown(k)}'")
+    }
+    if (isId(k, "with") && isP(k + 1, "(")) {
+      val rs = stream.splitTop(k + 2, closeOf(k + 1, close), ",")
+      for (j <- 0 until rs.size) {
+        val r = rs(j)
+        if (r._2 == r._1 + 1 && stream.nameable(r._1)) {
+          declare(r._1)
+        } else {
+          error(r._1, s"Expected the name of a field, found '${shown(r._1)}'")
+        }
+      }
+      k = skipTree(k + 1, close)
+    }
+    if (isId(k, "forall") && isP(k + 1, "|")) {
+      var m = k + 2
+      while (m < close && !isP(m, "|") && !isP(m, "{")) {
+        val (pat, afterPat) = pattern(m, close, F)
+        if (pat.kind == RustNodeKind.PatIdent && pat.children.isEmpty && stream.nameable(pat.firstToken) && afterPat == pat.firstToken + 1) {
+          declare(pat.firstToken)
+        } else {
+          error(m, "A bound variable of an invariant is a name")
+        }
+        var n = afterPat
+        if (isP(n, ":")) {
+          n = requiredTypeEnd(n + 1, close)
+        } else {
+          error(n, s"Expected ':' and a type after a bound variable, found '${shown(n)}'")
+        }
+        if (isP(n, ",")) {
+          n = n + 1
+        } else if (!isP(n, "|")) {
+          n = skipToSep(n, close, F, T, "bound variables")
+          n = if (isP(n, ",")) n + 1 else n
+        }
+        m = if (n > m) n else m + 1
+      }
+      k = if (m < close && isP(m, "|")) m + 1 else m
+    }
+    for (part <- ISZ[String]("where", "specifically")) {
+      if (isId(k, part) && isP(k + 1, "(")) {
+        val (es, afterEs) = exprList(k + 1, close)
+        if (es.size != 1 || isP(closeOf(k + 1, close) - 1, ",")) {
+          error(k + 1, s"'$part' takes one expression")
+        }
+        for (e <- es) {
+          kids.append(e)
+        }
+        k = afterEs
+      }
+    }
+    if (isId(k, "is") && isP(k + 1, "(")) {
+      k = k + 1
+    }
+    if (isP(k, "(")) {
+      val ms = members(k, closeOf(k, close))
+      for (j <- 0 until ms.size if ms(j)._2 <= ms(j)._1) {
+        error(ms(j)._1, s"Expected a parameter, found '${shown(ms(j)._1)}'")
+      }
+      for (r <- ms if r._2 > r._1) {
+        val (pat, afterPat) = pattern(r._1, r._2, F)
+        if (pat.kind == RustNodeKind.PatIdent && pat.children.isEmpty && stream.nameable(pat.firstToken) && afterPat == pat.firstToken + 1) {
+          declare(pat.firstToken)
+        } else {
+          error(r._1, "A parameter of an invariant is a name")
+        }
+        if (isP(afterPat, ":")) {
+          val te = requiredTypeEnd(afterPat + 1, r._2)
+          if (te < r._2) {
+            error(te, s"Unexpected '${shown(te)}' in a parameter")
+          }
+        } else {
+          error(afterPat, s"Expected ':' and a type after a parameter, found '${shown(afterPat)}'")
+        }
+      }
+      k = skipTree(k, close)
+    } else {
+      error(k, s"Expected the parameters of the invariant in '(…)', found '${shown(k)}'")
+    }
+    if (isP(k, "{")) {
+      val (b, afterB) = block(k, close)
+      kids.append(b)
+      k = afterB
+    } else {
+      error(k, s"Expected the predicate of the invariant, found '${shown(k)}'")
+    }
+    popScope(k)
+    return (k, kids.toIS)
+  }
+
   /** the `verus_spec` attributes of the expression that starts here, once */
   def takeSpecs(): ISZ[AttrMacro] = {
     val r = ownerSpecs
@@ -2800,7 +3369,7 @@ object RustBodyParser {
     val itemEnd = pastBlockOrSemi(k, end)
     if (full && hasBody) {
       val ix = scopes.len
-      val (body, _) = block(k, itemEnd)
+      val (body, _): (SyntaxNode[RustNodeKind.Type], Z) = if (invariantBody) invariantDecls(k, itemEnd) else block(k, itemEnd)
       bodyNode = Some(body)
       if (bodySees.nonEmpty && ix < scopes.len) {
         val sc = scopes.data(ix)
@@ -3288,6 +3857,7 @@ object RustBodyParser {
     // `m! { … }` is a whole statement, unless `.` or `?` continues it
     val bang = stream.macroBang(i)
     val braceMacro = bang >= 0 && isP(bang + 1, "{")
+    stmtMacro = if (bang >= 0) i else -1
     ownerSpecs = specs
     val (e, next): (SyntaxNode[RustNodeKind.Type], Z) = if (startsBullets(i)) bullets(i, end) else boundaryExpr(i, end, braceMacro)
     ownerSpecs = ISZ()
@@ -3898,6 +4468,9 @@ object RustBodyParser {
     if (t.kind == RustTokenKind.Int || t.kind == RustTokenKind.Float) {
       checkSuffix(i)
     }
+    if (verus && (t.text == "forall" || t.text == "exists" || t.text == "choose") && t.kind == RustTokenKind.Ident && isP(i + 1, "(")) {
+      error(i, s"'${t.text}' takes its variables between '|', not parentheses")
+    }
     if (isLiteral(t)) {
       return (node(RustNodeKind.Literal, i, i + 1, ISZ()), i + 1)
     }
@@ -4116,6 +4689,9 @@ object RustBodyParser {
       }
       if (name == "proof_with" && afterPath == i + 1) {
         error(i, "proof_with must be a statement before the one it is for")
+      }
+      if ((verus || inSpec) && RustStream.isVerusContainer(name) && name != "struct_with_invariants") {
+        return containerMacro(i, afterPath + 1, end)
       }
       if (verus && RustStream.isVerusContainer(name)) {
         unparsed(i, after, s"macro $name")
