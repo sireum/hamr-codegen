@@ -154,6 +154,31 @@ jobs:
           path: cache/coursier
           key: ${{ steps.cache-coursier.outputs.cache-primary-key }}
 
+  # The SysML test models must pass the OMG SysML v2 pilot implementation, which HAMR's new SysML front
+  # end follows (hamr-sysml's doc/SysmlResolver-design.md, D6). It needs only Java and the pilot's release,
+  # which bin/scripts/pilot-check.sh downloads once per release; it clones INSPECTA-models itself.
+  pilot-check:
+    runs-on: ubuntu-latest
+    name: 'SysML models pass the SysML v2 pilot'
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - name: Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Cache the pilot
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/hamr-pilot-check
+          key: pilot-check-${{ hashFiles('bin/scripts/pilot-check.sh') }}
+      - name: Check the models
+        run: bin/scripts/pilot-check.sh
+
   # SystemTestingTests' QEMU half (HAMR_ST_QEMU): it builds the generated Microkit images and
   # runs the system tests and the monitor images under QEMU.  The job above runs the same suite
   # without it, since its container has no Microkit SDK, sDDF, QEMU or aarch64 Rust toolchain;
