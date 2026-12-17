@@ -560,7 +560,7 @@ object MarkerIndex {
   /** The source ranges of the contracts of closures, loops, and assertions and of the items inside entry `e`,
     * disjoint and in order, where `heads` are all clauses and `items` the token ranges of the nested items of the
     * item, both in source order. */
-  @pure def innerContracts(e: EntryHead, heads: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B)]): ISZ[(Z, Z)] = {
+  @pure def innerContracts(e: EntryHead, heads: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B, B)]): ISZ[(Z, Z)] = {
     // the first clause whose keyword is in the entry
     var i: Z = 0
     var hi: Z = heads.size
@@ -685,7 +685,7 @@ object MarkerIndex {
     * token ranges of its nested items. A
     * synthetic id labels the entries after it until the next id or marker line. The offsets of the labels that
     * belong to an entry, or were warned about, are added to `done`. */
-  def clausesOf(heads: ISZ[ClauseHead], all: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B)], done: Buffer[Z]): ISZ[Clause] = {
+  def clausesOf(heads: ISZ[ClauseHead], all: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B, B)], done: Buffer[Z]): ISZ[Clause] = {
     val r = Buffer.create[Clause]()
     for (h <- heads) {
       val entries = Buffer.create[ClauseEntry]()
@@ -726,21 +726,31 @@ object MarkerIndex {
   /** Warn about the labels in the contracts of the item with header `h` (in Verus or not) and clauses `heads` that no entry has
     * and that are not in `done`: one before a first clause keyword, after a last entry, or on a part labels
     * nothing. Other comments in a body are no labels. */
-  def warnOrphans(h: ItemHead, verus: B, heads: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B)], done: ISZ[Z]): Unit = {
-    // the tokens of the attributes that are contracts, of the header, and of the contracts in the body up to
-    // the token after each, in order; disjoint after merging
-    val ranges = Buffer.create[(Z, Z)]()
+  def warnOrphans(h: ItemHead, verus: B, heads: ISZ[ClauseHead], items: ISZ[(Z, Z, Z, B, B)], envelopes: ISZ[(Z, Z)], done: ISZ[Z]): Unit = {
+    // the tokens of the attributes that are contracts, of the header, of the contracts in the body up to the token
+    // after each, and of the payloads of attributes and `proof_with!`; merged in order, so they are disjoint
+    val cands = Buffer.create[(Z, Z)]()
     for (a <- h.attrs if RustStream.attrMacros(stream, a._1, a._2, "verus_spec").nonEmpty) {
-      addRange(ranges, a._1 + 1, a._2)
+      cands.append((a._1 + 1, a._2))
     }
-    if (verus) {
-      addRange(ranges, h.keyword + 1, if (h.bodyOpen >= 0) h.bodyOpen + 1 else if (h.init._2 > h.init._1) h.init._1 else h.end)
+    val hasContract = h.kind == RustItemKind.Fn || h.kind == RustItemKind.AssumeSpecification || h.kind == RustItemKind.Const || h.kind == RustItemKind.Static
+    if (verus && hasContract) {
+      cands.append((h.keyword + 1, if (h.bodyOpen >= 0) h.bodyOpen + 1 else if (h.init._2 > h.init._1) h.init._1 else h.end))
     }
     for (c <- heads) {
       // up to the token after the contract, also after a trailing comma
       val end = clauseEnd(c)
       val e: Z = if (end < h.end && isP(end, ",")) end + 1 else end
-      addRange(ranges, c.keyword + 1, if (e < h.end) e + 1 else e)
+      cands.append((c.keyword + 1, if (e < h.end) e + 1 else e))
+    }
+    // the whole of a contract in an attribute of a statement or expression, or of a `proof_with!` payload, also before
+    // its first clause
+    for (e <- envelopes) {
+      cands.append((e._1 + 1, if (e._2 > e._1 + 1) e._2 else e._1 + 2))
+    }
+    val ranges = Buffer.create[(Z, Z)]()
+    for (c <- ops.ISZOps(cands.toIS).sortWith((x: (Z, Z), y: (Z, Z)) => x._1 < y._1)) {
+      addRange(ranges, c._1, c._2)
     }
     // the labels of nested items are theirs
     val itemSpans = Buffer.create[(Z, Z)]()
@@ -961,6 +971,8 @@ object MarkerIndex {
     * `Fn` for any block). With `isOpen`, an attribute around them can be a macro or a `cfg` that rewrites or removes
     * them (see `checkItem`). `inSpec` as in `RustBodyParser`. */
   def parseItems(start: Z, end: Z, modPath: ISZ[String], container: RustItemKind.Type, verus: B, uncertain: B, isOpen: B, inSpec: B, depth: Z): ISZ[RustItem] = {
+    // the item before was a damaged prefix that runs into the next one
+    var afterDamage = F
     if (depth > limits.maxNesting) {
       // §4: a documented nesting limit; deeper input is one opaque region, never a stack overflow
       error(start, s"Item nesting deeper than ${limits.maxNesting}")
@@ -1004,8 +1016,11 @@ object MarkerIndex {
           // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
           // never presented as exact
           checkItem(h = h, br = br, container = container, verus = verus, isOpen = open || canRewrite(h.attrs))
-          val item = itemOf(h = h, br = br, start = i, end = end, modPath = modPath, verus = verus, uncertain = uncertain, isOpen = open || canRewrite(h.attrs), inSpec = inSpec, depth = depth)
+          val item = itemOf(h = h, br = br, start = i, end = end, modPath = modPath, verus = verus, uncertain = uncertain || afterDamage, isOpen = open || canRewrite(h.attrs), inSpec = inSpec, depth = depth)
           items.append(if (!item.uncertain && itemUncertain(i, h.end)) item(uncertain = T) else item)
+          // what a damaged prefix could not hold (qualifiers before a misspelled word) may belong to the next item,
+          // unless the prefix ended a statement or block of its own
+          afterDamage = h.kind == RustItemKind.Error && h.end > i && !isP(h.end - 1, ";") && !isP(h.end - 1, "}") && holdsQualifier(i, h.end, verus)
         }
         i = h.end
       }
@@ -1120,8 +1135,9 @@ object MarkerIndex {
     val labels = Buffer.create[Z]()
     val ownClauses = clausesOf(heads = for (c <- br.clauses if c.isItemClause) yield c, all = br.clauses, items = br.itemRanges, done = labels)
     val innerClauses = clausesOf(heads = for (c <- br.clauses if !c.isItemClause) yield c, all = br.clauses, items = br.itemRanges, done = labels)
-    if (h.kind == RustItemKind.Fn || h.kind == RustItemKind.AssumeSpecification || h.kind == RustItemKind.Const || h.kind == RustItemKind.Static) {
-      warnOrphans(h = h, verus = verus, heads = br.clauses, items = br.itemRanges, done = labels.toIS)
+    if (h.kind == RustItemKind.Fn || h.kind == RustItemKind.AssumeSpecification || h.kind == RustItemKind.Const || h.kind == RustItemKind.Static ||
+      br.clauses.nonEmpty || br.envelopes.nonEmpty) {
+      warnOrphans(h = h, verus = verus, heads = br.clauses, items = br.itemRanges, envelopes = br.envelopes, done = labels.toIS)
     }
     val headStart: Z = if (h.vis._2 > h.vis._1) h.vis._1 else if (h.quals.nonEmpty) h.quals(0)._1 else h.keyword
     // a constant without an initializer, or an item of another kind, has a body only for its clauses
@@ -1137,14 +1153,10 @@ object MarkerIndex {
     // `#[verus_verify]` on an impl is for its functions, and on a module or trait for nothing in it
     val inner: B = if (h.kind == RustItemKind.Fn || h.kind == RustItemKind.Const || h.kind == RustItemKind.Static || h.kind == RustItemKind.Impl) br.inSpec else inSpec
     if (h.bodyOpen >= 0 && (h.kind == RustItemKind.Struct || h.kind == RustItemKind.Union || h.kind == RustItemKind.Enum)) {
-      val (fs, vs, nested, diags, regs) = RustBodyParser.memberHeadsAt(stream = stream, open = h.bodyOpen, end = h.end, isEnum = h.kind == RustItemKind.Enum,
-        verus = verus, depth0 = depth, limits = limits)
-      reportAll(diags)
-      addRegions(regs)
-      return base(fields = fieldsOf(fs), variants = for (v <- vs) yield variantOf(v), children = nestedItems(br.itemRanges ++ nested, base, isOpen, inner))
+      return base(fields = fieldsOf(br.fields), variants = for (v <- br.variants) yield variantOf(v), children = nestedItems(br.itemRanges, base, isOpen))
     }
     // any item can have items in its clauses, its body or value, or a constant in a type
-    val nested = nestedItems(br.itemRanges, base, isOpen, inner)
+    val nested = nestedItems(br.itemRanges, base, isOpen)
     h.kind match {
       case RustItemKind.Fn =>
         collectDocIds(start, h.keyword, path)
@@ -1356,11 +1368,25 @@ object MarkerIndex {
   /** The items nested in a function, in a constant's initializer (which often holds whole impls,
     * `const _: () = { … };`), or in a clause, parsed at the depth where the body parser met them (§5.2,
     * §5.5). */
-  def nestedItems(ranges: ISZ[(Z, Z, Z, B)], base: RustItem, isOpen: B, inSpec: B): ISZ[RustItem] = {
+  /** the tokens `[a, b)` have a visibility or a qualifier, which an item after them may have lost */
+  @pure def holdsQualifier(a: Z, b: Z, verus: B): B = {
+    var k = a
+    while (k < b) {
+      if (tok(k).kind == RustTokenKind.Ident && (tok(k).text == "pub" || RustStream.isQualifierWord(tok(k).text, verus))) {
+        return T
+      }
+      k = k + 1
+    }
+    return F
+  }
+
+  /** the items in `ranges`: the range, the nesting around it, whether it is Verus code, and whether `proof_with!` has an
+    * effect there (`RustBodyParser.inSpec`), as the body parser found them */
+  def nestedItems(ranges: ISZ[(Z, Z, Z, B, B)], base: RustItem, isOpen: B): ISZ[RustItem] = {
     val nested = Buffer.create[RustItem]()
     for (r <- ranges) {
       for (ni <- parseItems(start = r._1, end = r._2, modPath = base.path, container = RustItemKind.Fn, verus = r._4, uncertain = base.uncertain, isOpen = isOpen,
-        inSpec = inSpec, depth = r._3)) {
+        inSpec = r._5, depth = r._3)) {
         nested.append(ni)
       }
     }

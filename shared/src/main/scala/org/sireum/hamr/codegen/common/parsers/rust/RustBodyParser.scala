@@ -261,16 +261,24 @@ object ContractView {
                            val clauses: ISZ[ClauseHead],
                            /** nested items: token range, the nesting depth around it, and whether they are in Verus code, so item
                              * parsing continues the same nesting budget (§4) */
-                           val itemRanges: ISZ[(Z, Z, Z, B)],
+                           val itemRanges: ISZ[(Z, Z, Z, B, B)],
                            val regions: ISZ[Region],
                            /** diagnostics (span, message); the caller reports them, so a stored
                              * reporter is never deep-copied into this record */
                            val diagnostics: ISZ[(Span, String)],
                            /** `proof_with!` has an effect in the item (`RustBodyParser.inSpec`) */
-                           val inSpec: B)
+                           val inSpec: B,
+                           /** the fields of a struct or union, or the variants of an enum, with what their types and
+                             * discriminants hold among the rest */
+                           val fields: ISZ[FieldHead],
+                           val variants: ISZ[VariantHead],
+                           /** the token ranges of the contracts in attributes of statements and expressions and of
+                             * `proof_with!` payloads, from opener to closer, whose GUMBO labels must belong to an entry */
+                           val envelopes: ISZ[(Z, Z)])
 
 /** the sizes of what a `RustBodyParser` records */
-@datatype class ParserMark(val diagnostics: Z, val scopes: Z, val bindings: Z, val clauses: Z, val itemRanges: Z, val openLets: Z, val regions: Z)
+@datatype class ParserMark(val diagnostics: Z, val scopes: Z, val bindings: Z, val clauses: Z, val itemRanges: Z, val openLets: Z, val regions: Z,
+                           val envelopes: Z)
 
 /** what follows a `->`: the index after it, the pattern of a named return value, its mode, and its type */
 @datatype class ReturnPart(val end: Z, val patternOpt: Option[SyntaxNode[RustNodeKind.Type]], val tracked: B, val typ: (Z, Z)) {
@@ -291,8 +299,9 @@ object RustBodyParser {
   def create(stream: RustStream, verus: B, scopeBase: Z, depth0: Z, limits: ParserLimits): RustBodyParser = {
     return RustBodyParser(stream = stream, verus = verus, depth = depth0, limits = limits,
       diagnostics = Buffer.create[(Span, String)](), scopes = Buffer.create[Scope](), bindings = Buffer.create[Binding](),
-      scopeStack = Buffer.create[Z](), openLets = Buffer.create[Z](), itemRanges = Buffer.create[(Z, Z, Z, B)](), regions = Buffer.create[Region](),
-      clauses = Buffer.create[ClauseHead](), scopeBase = scopeBase, brokenList = F, bodyNode = None(), ownerSpecs = ISZ(), inSpec = F)
+      scopeStack = Buffer.create[Z](), openLets = Buffer.create[Z](), itemRanges = Buffer.create[(Z, Z, Z, B, B)](), regions = Buffer.create[Region](),
+      clauses = Buffer.create[ClauseHead](), scopeBase = scopeBase, brokenList = F, bodyNode = None(), ownerSpecs = ISZ(), inSpec = F,
+      envelopes = Buffer.create[(Z, Z)]())
   }
 
   /** Parse the item starting at `i`, a function's parameters, clauses, and body included; members of
@@ -302,11 +311,21 @@ object RustBodyParser {
     val p = create(stream = stream, verus = verus, scopeBase = scopeBase, depth0 = depth0, limits = limits)
     p.inSpec = inSpec
     val h = p.itemHead(i, end, T)
+    var fields = ISZ[FieldHead]()
+    var variants = ISZ[VariantHead]()
+    if (h.bodyOpen >= 0 && (h.kind == RustItemKind.Struct || h.kind == RustItemKind.Union)) {
+      fields = p.fieldHeads(h.bodyOpen, h.end)
+    } else if (h.bodyOpen >= 0 && h.kind == RustItemKind.Enum) {
+      variants = p.variantHeads(h.bodyOpen, h.end)
+    }
     for (k <- p.openLets.toIS) {
       p.misplacedLet(k)
     }
-    return (h, BodyResult(nodeOpt = p.bodyNode, scopes = p.scopes.toIS, bindings = p.bindings.toIS, clauses = p.clauses.toIS,
-      itemRanges = p.itemRanges.toIS, regions = p.regions.toIS, diagnostics = p.diagnostics.toIS, inSpec = p.inSpec))
+    // in source order, which label attachment relies on: a constant's attributes are read after its value
+    val clauses = ops.ISZOps(p.clauses.toIS).sortWith((x: ClauseHead, y: ClauseHead) => x.keyword < y.keyword)
+    return (h, BodyResult(nodeOpt = p.bodyNode, scopes = p.scopes.toIS, bindings = p.bindings.toIS, clauses = clauses,
+      itemRanges = p.itemRanges.toIS, regions = p.regions.toIS, diagnostics = p.diagnostics.toIS, inSpec = p.inSpec,
+      fields = fields, variants = variants, envelopes = p.envelopes.toIS))
   }
 
   /** what is wrong in the attributes in `[a, b)`; for the item parser */
@@ -314,24 +333,6 @@ object RustBodyParser {
     val p = create(stream = stream, verus = F, scopeBase = 0, depth0 = 0, limits = limits)
     p.checkAttrs(a, b)
     return p.diagnostics.toIS
-  }
-
-  /** The fields or (`isEnum`) variants in the member list at `open`, the items nested in their types and
-    * discriminants, and diagnostics and regions; for the item parser. */
-  def memberHeadsAt(stream: RustStream, open: Z, end: Z, isEnum: B, verus: B, depth0: Z,
-                    limits: ParserLimits): (ISZ[FieldHead], ISZ[VariantHead], ISZ[(Z, Z, Z, B)], ISZ[(Span, String)], ISZ[Region]) = {
-    val p = create(stream = stream, verus = verus, scopeBase = 0, depth0 = depth0, limits = limits)
-    var fields = ISZ[FieldHead]()
-    var variants = ISZ[VariantHead]()
-    if (isEnum) {
-      variants = p.variantHeads(open, end)
-    } else {
-      fields = p.fieldHeads(open, end)
-    }
-    for (k <- p.openLets.toIS) {
-      p.misplacedLet(k)
-    }
-    return (fields, variants, p.itemRanges.toIS, p.diagnostics.toIS, p.regions.toIS)
   }
 
 }
@@ -347,7 +348,7 @@ object RustBodyParser {
                              val scopeStack: Buffer[Z],
                              /** the `let` conditions (token indices) that no `if`, `while`, or match guard has yet */
                              val openLets: Buffer[Z],
-                             val itemRanges: Buffer[(Z, Z, Z, B)],
+                             val itemRanges: Buffer[(Z, Z, Z, B, B)],
                              val regions: Buffer[Region],
                              val clauses: Buffer[ClauseHead],
                              val scopeBase: Z,
@@ -360,7 +361,10 @@ object RustBodyParser {
                              var ownerSpecs: ISZ[AttrMacro],
                              /** The code here is that of `#[verus_spec]` or `#[verus_verify]`, which gives each `proof_with!` to
                                * the statement after it; elsewhere the macro has no effect. */
-                             var inSpec: B) {
+                             var inSpec: B,
+                             /** the contracts in attributes of statements and expressions and the `proof_with!` payloads read so far
+                               * (`BodyResult.envelopes`) */
+                             val envelopes: Buffer[(Z, Z)]) {
 
   // ------------------------------------------------------------------ tokens
 
@@ -798,7 +802,7 @@ object RustBodyParser {
   /** what is recorded so far, for `reset` after looking ahead */
   def mark: ParserMark = {
     return ParserMark(diagnostics = diagnostics.len, scopes = scopes.len, bindings = bindings.len, clauses = clauses.len, itemRanges = itemRanges.len,
-      openLets = openLets.len, regions = regions.len)
+      openLets = openLets.len, regions = regions.len, envelopes = envelopes.len)
   }
 
   def reset(m: ParserMark): Unit = {
@@ -809,6 +813,7 @@ object RustBodyParser {
     itemRanges.len = m.itemRanges
     openLets.len = m.openLets
     regions.len = m.regions
+    envelopes.len = m.envelopes
   }
 
   /** index past the item starting at `i`, without keeping anything else of it: the item parser
@@ -1015,7 +1020,7 @@ object RustBodyParser {
         }
         seen = seen || !s.isGated
         if (s.open >= 0) {
-          attrContract(s = s, owner = h.keyword, context = context, hasReturn = hasReturn, isFirst = isFirst)
+          attrContract(s = s, owner = h.keyword, context = context, hasReturn = hasReturn, isFirst = isFirst, bindingsFrom = 0)
         }
         if (!isOwner || (isConstant && !verus && h.init._2 <= h.init._1)) {
           error(s.name, if (isConstant) "A constant with verus_spec needs a value" else "verus_spec is for functions, constants, loops, closures, and calls")
@@ -1136,6 +1141,9 @@ object RustBodyParser {
               error(p._1, "'cfg' has one condition")
             } else if (depth < limits.maxNesting) {
               checkMeta(p._1, p._2, depth + 1)
+            } else {
+              error(p._1, s"Nesting deeper than ${limits.maxNesting}")
+              regions.append(Region(RegionKind.Opaque, spanOf(p._1, p._2), "nesting limit"))
             }
           }
         }
@@ -1169,7 +1177,9 @@ object RustBodyParser {
         if (skipTree(p + 1, q) < q) {
           error(skipTree(p + 1, q), s"Unexpected '${shown(skipTree(p + 1, q))}' in a condition")
         }
-        for (r <- stream.splitTop(p + 2, closeOf(p + 1, q), ",")) {
+        // only `all`, `any`, and `not` hold conditions; `version("1.42")` and other (nightly) predicates have their own arguments
+        val rs: ISZ[(Z, Z)] = if (isId(p, "all") || isId(p, "any") || isId(p, "not")) stream.splitTop(p + 2, closeOf(p + 1, q), ",") else ISZ()
+        for (r <- rs) {
           if (r._2 <= r._1) {
             error(r._1, s"Expected a condition, found '${shown(r._1)}'")
           } else {
@@ -1195,20 +1205,24 @@ object RustBodyParser {
 
   /** Start on the argument of the attribute macro `s`, which is Verus code in any file; its end, and what
     * `closeSpec` restores. */
-  def openSpec(s: AttrMacro): (Z, B, B) = {
-    val (verus0, broken0) = (verus, brokenList)
+  def openSpec(s: AttrMacro): (Z, B, B, B) = {
+    val (verus0, broken0, inSpec0) = (verus, brokenList, inSpec)
     verus = T
+    // (`proof_with!` has no effect there: the payload is rewritten by the Verus visitor, not by `ExecReplacer`)
+    inSpec = F
     // the macro's own end bounds the list, so an unbalanced `(` cannot run past it and an extra
     // `)` does not end it early
     val m = stream.matchIdx(s.open)
     val close: Z = if (m >= 0 && m + 1 == s.limit) m else s.limit
     brokenList = close == s.limit
-    return (close, verus0, broken0)
+    envelopes.append((s.open, close))
+    return (close, verus0, broken0, inSpec0)
   }
 
-  def closeSpec(verus0: B, broken0: B): Unit = {
+  def closeSpec(verus0: B, broken0: B, inSpec0: B): Unit = {
     verus = verus0
     brokenList = broken0
+    inSpec = inSpec0
   }
 
   /** The clauses of the `verus_spec(…)` (or with `[…]` or `{…}`) at `s`, of the item with keyword `owner` or the
@@ -1216,8 +1230,8 @@ object RustBodyParser {
     * a return type (`hasReturn`) or outputs of `with`. Elsewhere Verus ignores it (`sig_specs_attr`). Only
     * in the first such attribute (`isFirst`) are its names checked. The result says whether it gives the return
     * type (`r: T =>`). */
-  def attrContract(s: AttrMacro, owner: Z, context: ClauseContext.Type, hasReturn: B, isFirst: B): B = {
-    val (close, verus0, broken0) = openSpec(s)
+  def attrContract(s: AttrMacro, owner: Z, context: ClauseContext.Type, hasReturn: B, isFirst: B, bindingsFrom: Z): B = {
+    val (close, verus0, broken0, inSpec0) = openSpec(s)
     var k = s.open + 1
     var view = contractView
     val nb = bindings.len
@@ -1250,7 +1264,7 @@ object RustBodyParser {
     val (_, after) = contract(k0 = k, limit = close, context = context, inAttr = T, owner = owner, view0 = view)
     if (hasReturn || context == ClauseContext.Closure || (after.outs >= 0 && context == ClauseContext.Signature)) {
       if (isFirst) {
-        checkReturnNames(at = s.open + 1, inAttr = T, ret = after.ret, isClosure = context == ClauseContext.Closure)
+        checkReturnNames(at = s.open + 1, inAttr = T, ret = after.ret, isClosure = context == ClauseContext.Closure, from = bindingsFrom)
       }
     } else if (afterReturn > nb) {
       val rest = Buffer.create[Binding]()
@@ -1262,7 +1276,7 @@ object RustBodyParser {
         bindings.append(rest.data(i))
       }
     }
-    closeSpec(verus0, broken0)
+    closeSpec(verus0, broken0, inSpec0)
     return hasType
   }
 
@@ -1281,7 +1295,7 @@ object RustBodyParser {
     for (s <- specs) {
       val m = clauses.len
       if (s.open >= 0) {
-        val (close, verus0, broken0) = openSpec(s)
+        val (close, verus0, broken0, inSpec0) = openSpec(s)
         var k = s.open + 1
         if (iteratorName(s) >= 0) {
           k = k + 2
@@ -1290,7 +1304,7 @@ object RustBodyParser {
           k = k + 2
         }
         contract(k0 = k, limit = close, context = context, inAttr = T, owner = owner, view0 = view)
-        closeSpec(verus0, broken0)
+        closeSpec(verus0, broken0, inSpec0)
       }
       if (!s.isGated) {
         var own = ISZ[String]()
@@ -1303,10 +1317,14 @@ object RustBodyParser {
             } else if (ops.ISZOps(seen).contains(w)) {
               error(c.keyword, s"Repeated '$w'")
             }
-            own = own :+ w
+            if (!ops.ISZOps(own).contains(w)) {
+              own = own :+ w
+            }
           }
         }
-        seen = seen ++ own
+        for (w <- own if !ops.ISZOps(seen).contains(w)) {
+          seen = seen :+ w
+        }
         isFirst = F
       }
     }
@@ -1415,9 +1433,9 @@ object RustBodyParser {
     val r = Buffer.create[WithHead]()
     for (s <- specs) {
       if (s.open >= 0 && s.open + 1 < s.limit && isId(s.open + 1, "with")) {
-        val (close, verus0, broken0) = openSpec(s)
+        val (close, verus0, broken0, inSpec0) = openSpec(s)
         r.append(withHead(kw = s.open + 1, k0 = s.open + 2, limit = close, owner = owner))
-        closeSpec(verus0, broken0)
+        closeSpec(verus0, broken0, inSpec0)
       } else {
         error(s.name, "verus_spec on an expression or a 'let' has a 'with'")
         if (s.open >= 0) {
@@ -1515,6 +1533,7 @@ object RustBodyParser {
     if (inSpec) {
       val verus0 = verus
       verus = T
+      envelopes.append((bang + 1, closeOf(bang + 1, end)))
       r = Some(withHead(kw = bang - 1, k0 = bang + 2, limit = closeOf(bang + 1, end), owner = stream.attrsEnd(pastSemi(after, end), end)))
       verus = verus0
     } else {
@@ -1598,10 +1617,10 @@ object RustBodyParser {
   /** A return value (and, in an attribute, an output of `with`) must not have the name of a parameter; one in
     * `Ghost(x)` or `Tracked(x)` does not count (`check_verus_return_idents`). `ret` is the scope of the return
     * value's name, if any; an error is put at token `at`. */
-  def checkReturnNames(at: Z, inAttr: B, ret: Z, isClosure: B): Unit = {
+  def checkReturnNames(at: Z, inAttr: B, ret: Z, isClosure: B, from: Z): Unit = {
     val rets = Buffer.create[String]()
     val params = Buffer.create[String]()
-    for (i <- 0 until bindings.len) {
+    for (i <- from until bindings.len) {
       val b = bindings.data(i)
       if (isClosure) {
         // (its scope is the current one; the bindings before it are those of the function around it)
@@ -2765,7 +2784,7 @@ object RustBodyParser {
       k = afterSpecs
       bodySees = after.sees
       if (after.ret >= 0) {
-        checkReturnNames(at = retFirst, inAttr = F, ret = after.ret, isClosure = F)
+        checkReturnNames(at = retFirst, inAttr = F, ret = after.ret, isClosure = F, from = 0)
       }
     }
     k = expect(k, end, ISZ("{", ";"), "function")
@@ -3200,7 +3219,7 @@ object RustBodyParser {
       k = whereEnd(k, end)
       k = contract(k0 = k, limit = end, context = ClauseContext.AssumeSpecification, inAttr = F, owner = h.keyword, view0 = view)._1
       if (view.ret >= 0) {
-        checkReturnNames(at = retFirst, inAttr = F, ret = view.ret, isClosure = F)
+        checkReturnNames(at = retFirst, inAttr = F, ret = view.ret, isClosure = F, from = 0)
       }
       k = expect(k, end, ISZ(";"), "assume_specification")
       popScope(pastSemi(k, end))
@@ -3239,7 +3258,7 @@ object RustBodyParser {
     }
     if (stream.beginsItem(i0, verus)) {
       val e = itemExtent(i0, end)
-      itemRanges.append((i0, e, depth, verus))
+      itemRanges.append((i0, e, depth, verus, inSpec))
       return (node(RustNodeKind.ItemStmt, i0, e, ISZ()), e)
     }
     // outer attributes on statements
@@ -3339,6 +3358,12 @@ object RustBodyParser {
   @pure def isBlockLike(k: RustNodeKind.Type): B = {
     return k == RustNodeKind.Block || k == RustNodeKind.If || k == RustNodeKind.Match || k == RustNodeKind.While ||
       k == RustNodeKind.Loop || k == RustNodeKind.For || k == RustNodeKind.BlockExpr
+  }
+
+  /** a keyword of a later edition than Rust 2015 (`async`, `await`, `dyn`, `try`, `gen`), a name in an older one; the edition
+    * is not known here */
+  @pure def isEditionWord(i: Z): B = {
+    return isId(i, "async") || isId(i, "await") || isId(i, "dyn") || isId(i, "try") || isId(i, "gen")
   }
 
   /** a word other than a name that a path starts with */
@@ -3686,7 +3711,10 @@ object RustBodyParser {
   /** Prefix and primary expressions followed by postfix operators, with their attributes; `#[trigger]` is
     * a node around what it marks, and a `verus_spec`, also one in `ownerSpecs`, applies to all of it. */
   def prefix(i0: Z, end: Z, noStruct: B): (SyntaxNode[RustNodeKind.Type], Z) = {
-    var specs = takeSpecs()
+    val specBuf = Buffer.create[AttrMacro]()
+    for (s <- takeSpecs()) {
+      specBuf.append(s)
+    }
     if (stream.beginsItem(i0, verus)) {
       // the operand is missing: the next item keeps its attributes
       return noExpr(i0)
@@ -3704,7 +3732,9 @@ object RustBodyParser {
         checkAttr(i, n0)
         noVerify(i, n0)
         val own = RustStream.attrMacros(stream, i, n0, "verus_spec")
-        specs = specs ++ own
+        for (s <- own) {
+          specBuf.append(s)
+        }
         if (verus && own.isEmpty) {
           // `#![verifier::proof_note(…)]`, …
           unparsed(i, n0, "expression attribute")
@@ -3717,6 +3747,7 @@ object RustBodyParser {
       error(i, "Expected an expression")
       return (node(RustNodeKind.Error, i, i, ISZ()), i)
     }
+    val specs = specBuf.toIS
     val isOwner = specs.nonEmpty && startsClauseOwner(i, end)
     val withs: ISZ[WithHead] = if (specs.isEmpty || isOwner) ISZ() else withSpecs(specs, i)
     ownerSpecs = if (isOwner) specs else ISZ()
@@ -4318,7 +4349,7 @@ object RustBodyParser {
         m = afterB
         quiet = b.kind == RustNodeKind.Error
       } else if ((tok(m).isIdentLike || tok(m).kind == RustTokenKind.Int) && isP(m + 1, ":")) {
-        if (tok(m).kind == RustTokenKind.Ident && !stream.nameable(m)) {
+        if (tok(m).kind == RustTokenKind.Ident && !stream.nameable(m) && !isEditionWord(m)) {
           error(m, s"'${shown(m)}' is a keyword, not the name of a field")
         }
         val (v, afterV) = expr(m + 2, cl, 0, F)
@@ -4529,6 +4560,8 @@ object RustBodyParser {
     * Parameters are `pattern [: type]`, separated by `,`, up to the closing `|`, and are bound as `bk`. */
   def closure(start: Z, bar: Z, end: Z, noStruct: B, bk: BindingKind.Type): (SyntaxNode[RustNodeKind.Type], Z) = {
     val specs = takeSpecs()
+    // (a return name of the closure is checked against the bindings from here on, its own)
+    val closureBindings = bindings.len
     pushScope(ScopeKind.Closure, start, start + 1)
     var k = closureParams(start = start, bar = bar, end = end, bk = bk, isTyped = specs.nonEmpty)
     if (!closesParams(bar, k)) {
@@ -4578,7 +4611,7 @@ object RustBodyParser {
       var hasType = needsBlock && isP(afterParams, "->")
       var isFirst = T
       for (s <- specs) {
-        if (s.open >= 0 && attrContract(s = s, owner = start, context = ClauseContext.Closure, hasReturn = T, isFirst = isFirst)) {
+        if (s.open >= 0 && attrContract(s = s, owner = start, context = ClauseContext.Closure, hasReturn = T, isFirst = isFirst, bindingsFrom = closureBindings)) {
           hasType = T
         }
         isFirst = F
@@ -4958,7 +4991,7 @@ object RustBodyParser {
       error(nameIdx, "Expected an identifier in pattern")
       return (node(RustNodeKind.Error, start, nameIdx, ISZ()), nameIdx)
     }
-    if (!stream.nameable(nameIdx) && !isPathWord(nameIdx)) {
+    if (!stream.nameable(nameIdx) && !isPathWord(nameIdx) && !isEditionWord(nameIdx)) {
       error(nameIdx, s"'${shown(nameIdx)}' is a keyword, not a name")
     }
     if (isP(nameIdx + 1, "@")) {

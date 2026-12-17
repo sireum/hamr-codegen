@@ -620,11 +620,12 @@ object RustStream {
     var k = a
     var n = stream.attrEnd(k, b)
     while (n > k) {
-      // what is left to look at: the start and the limit of a path, and whether it is in a `cfg_attr`
-      var todo = ISZ[(Z, Z, B)]((if (stream.isP(k + 1, "!")) k + 3 else k + 2, n - 1, F))
-      while (todo.nonEmpty) {
-        val (first, limit, isGated) = todo(0)
-        todo = ops.ISZOps(todo).drop(1)
+      // what is left to look at, the next on top: the start and the limit of a path, and whether it is in a `cfg_attr`
+      val todo = Buffer.create[(Z, Z, B)]()
+      todo.append((if (stream.isP(k + 1, "!")) k + 3 else k + 2, n - 1, F))
+      while (todo.size > 0) {
+        val (first, limit, isGated) = todo.data(todo.size - 1)
+        todo.len = todo.size - 1
         var m = first
         while (m + 1 < limit && stream.isP(m + 1, "::")) {
           m = m + 2
@@ -633,7 +634,13 @@ object RustStream {
           r.append(AttrMacro(name = m, open = if (m + 1 < limit && stream.isOpener(m + 1)) m + 1 else -1, limit = limit, isGated = isGated))
         } else if (m == first && stream.isId(m, "cfg_attr") && m + 1 < limit && stream.isP(m + 1, "(")) {
           val args = stream.splitTop(m + 2, stream.closeOf(m + 1, limit), ",")
-          todo = (for (i <- 1 until args.size if args(i)._2 > args(i)._1) yield (args(i)._1, args(i)._2, T)) ++ todo
+          var i = args.size - 1
+          while (i >= 1) {
+            if (args(i)._2 > args(i)._1) {
+              todo.append((args(i)._1, args(i)._2, T))
+            }
+            i = i - 1
+          }
         }
       }
       k = n

@@ -236,8 +236,8 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
 - **Speed (2026-12-17), before step 9.** Profiled with async-profiler (CPU and allocations) on 3,000 corpus files.
   - Most time and allocation was not in the grammar but in Slang's boxed `Z` and `C` in loops over characters: 57% of all
     allocations were boxed `Z`, 14% boxed `C`. Text of a span is now one native copy (`StringOps.Ext.nativeSubstring`)
-    instead of a slice copied element by element, line starts are computed only when a position is needed, a comment is
-    looked at as text only when its first character (or its length, for the positional phrase) allows a marker, and GUMBO
+    instead of a slice copied element by element, line starts are computed only when a position is needed, a comment's body,
+    one native copy, is examined only when its first character (or its length, for the positional phrase) allows a marker, and GUMBO
     doc ids are found on offsets into the source instead of strings for each line. Parsing the 3,000 files takes 1,649 ms
     instead of 2,314 (29% less), lexing 354 instead of 717. The output is identical on all 62,578 corpus files. In the
     spike test, the 6,826 repository files take 4.2 s instead of 5.7, the largest 18 ms instead of 25, and the C lexer
@@ -252,6 +252,27 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
     `@ext` for the character loops would help most, but §2 requires plain, platform-neutral Slang. In the runtime,
     `conversions.String.toCis` boxes every character on the way into an array that already holds them; a direct
     construction there would help every Slang tool.
+- **Codex review p5 (2026-12-17)** of everything since p4: the p4 fixes, step 7 and its review's fixes, step 8, and the
+  speed work (`codex-p5-review.md`, on the state in `codex-p5-snapshot/`): 0 P1, 11 P2, 1 P3. All were reproduced or
+  confirmed by reading, and all are fixed:
+  - *Order and ownership.* An item's clauses are sorted into source order before labels are attached: a constant's
+    attributes are read after its value, and a label then belonged to two entries. A struct's or enum's member list is
+    parsed by the item's own body parser, so contracts, scopes, and bindings in field types and discriminants are kept
+    (they were parsed and then dropped).
+  - *Rewriting context.* Each range of a nested item carries whether `proof_with!` acts there, so a function in a
+    closure with `verus_spec` has it; the payload of an attribute does not, as `ExecReplacer` never visits it.
+  - *Certainty.* An item after a damaged prefix that holds a visibility or qualifier (`pub unsafe exex fn f`) is uncertain.
+  - *Labels.* The whole payload of an attribute on a statement or expression, and of `proof_with!`, is scanned for labels
+    that no entry has, also before the first keyword; the ranges are sorted before they are merged.
+  - *Linear time.* `attrMacros` uses a stack, `prefix` a buffer, `loopSpecs` keeps each clause kind once, and a closure's
+    return names are checked against its own bindings only. Four of Codex's input families are in the scaling test: a
+    `cfg_attr` with many arguments and many attributed closures were quadratic (ratio 13 for 4N), now about 3 and 4.
+  - *False errors.* Only `all`, `any`, and `not` hold conditions (`version("1.42")` and other predicates keep their own
+    arguments), and keywords of later editions (`async`, `await`, `try`, `gen`) are names in patterns and fields, as the edition is not
+    known. The attribute checker reports its nesting limit.
+  - *Tests.* The phase 2 grid compares an id's item, owner, clause, and entry, not only its form, except for an edit at a
+    name or in that entry; its source has the attribute form with ids. It found the unsorted ranges above. The parallel
+    test compares scopes, bindings, clauses, and regions too.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.
