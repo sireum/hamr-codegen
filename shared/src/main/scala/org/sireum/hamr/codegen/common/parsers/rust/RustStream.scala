@@ -471,6 +471,11 @@ import org.sireum.hamr.codegen.common.parsers.{Span, TriviaKind}
   }
 }
 
+/** A use of an attribute macro (`RustStream.attrMacros`): the tokens of its name and of the opener of its argument,
+  * or -1 without one, and where it ends at the latest: the attribute's `]`, or in a `cfg_attr` (`isGated`) the
+  * end of its part there. */
+@datatype class AttrMacro(val name: Z, val open: Z, val limit: Z, val isGated: B)
+
 object RustStream {
 
   /** how many attributes and qualifiers are examined to find an item's keyword */
@@ -608,9 +613,33 @@ object RustStream {
     return if (k < a._2 && stream.isId(k, "verus_spec")) k + 1 else -1
   }
 
-  /** macros of the attribute form that hold Verus proof code in plain Rust (inventory §4.H) */
-  @pure def isProofMacro(name: String): B = {
-    return name == "proof" || name == "proof_decl" || name == "proof_with"
+  /** the uses of the attribute macro `name` (`verus_spec`, `verus_verify`), also with a path before it, in the
+    * attributes in the tokens `[a, b)`, those in a `cfg_attr` included */
+  @pure def attrMacros(stream: RustStream, a: Z, b: Z, name: String): ISZ[AttrMacro] = {
+    val r = Buffer.create[AttrMacro]()
+    var k = a
+    var n = stream.attrEnd(k, b)
+    while (n > k) {
+      // what is left to look at: the start and the limit of a path, and whether it is in a `cfg_attr`
+      var todo = ISZ[(Z, Z, B)]((if (stream.isP(k + 1, "!")) k + 3 else k + 2, n - 1, F))
+      while (todo.nonEmpty) {
+        val (first, limit, isGated) = todo(0)
+        todo = ops.ISZOps(todo).drop(1)
+        var m = first
+        while (m + 1 < limit && stream.isP(m + 1, "::")) {
+          m = m + 2
+        }
+        if (m < limit && stream.isId(m, name)) {
+          r.append(AttrMacro(name = m, open = if (m + 1 < limit && stream.isOpener(m + 1)) m + 1 else -1, limit = limit, isGated = isGated))
+        } else if (m == first && stream.isId(m, "cfg_attr") && m + 1 < limit && stream.isP(m + 1, "(")) {
+          val args = stream.splitTop(m + 2, stream.closeOf(m + 1, limit), ",")
+          todo = (for (i <- 1 until args.size if args(i)._2 > args(i)._1) yield (args(i)._1, args(i)._2, T)) ++ todo
+        }
+      }
+      k = n
+      n = stream.attrEnd(k, b)
+    }
+    return r.toIS
   }
 
   /** macros whose contents are Verus syntax (inventory §4.J), except state machines and contrib ones */

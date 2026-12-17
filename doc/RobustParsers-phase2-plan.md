@@ -194,6 +194,47 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   - In the grid of step 5, an error excuses a lost id only when it is in the edited item, unless a bracket was edited.
   - Not changed: parameters without a name in traits (Rust 2015) are an error, because accepting them would hide a missing
     type; and nested constants are parsed once per level around them, which the nesting limit bounds.
+- **Step 8 done (2026-12-17).** The attribute form is parsed wherever it can be, with the grammar of its owner.
+  `RustStream.attrMacros` finds `verus_spec` and `verus_verify`, also inside `cfg_attr`.
+  - *Loops* (syn `LoopSpec`): `invariant`, `invariant_except_break`, `ensures`, `decreases` in that order; the iterator
+    name `it =>`, which a `for` loop's clauses and body see, but not what it iterates; a clause in two attributes of a
+    loop, or in a later attribute of a `for`, is an error, as in Verus.
+  - *Closures*: `requires` and `ensures` (a prover or an atomic spec is ignored, anything else rejected); a return
+    type is needed (`-> T` or `r: T =>`); the return name must not be a parameter's; a parameter that is not a name
+    needs a type.
+  - *Calls, struct literals, and locals*: `with` (syn `WithSpecOnExpr`) is a clause of context `Call`, its arguments or
+    erased fields its entries and `=> p` and `|= q` its parts. Arguments and results need a call, method call, or
+    `call?`; fields a struct literal, and the two do not mix. On a `let` with a value, each `Ghost(x)` or `Tracked(x)` in
+    the results declares `x` before the `let`; elsewhere names there are uses. Verus reads a statement attribute only
+    if the statement starts with a path or has no `;` after it, which is diagnosed.
+  - *Proof macros*: `proof!` holds a Verus block; a `let ghost` or `let tracked` of `proof_decl!` is declared in the
+    block around it, a plain `let` is an error, and its other statements are blocks of their own. `proof_with!` gives
+    its `with` to the next statement, a `let` with a value or an expression; it has an effect only in the code of
+    `verus_spec` or `verus_verify` (on an impl, for its functions), closures with `verus_spec` included, and is
+    recorded as such elsewhere.
+  - *`verus_verify`*: its arguments, `external*` against the others, `open`/`closed`/`opaque` only with `dual_spec`,
+    `rlimit` with a number, and that it comes before `verus_spec`. The legacy `#[verifier(name)]` takes one name in
+    `verus!`. `verus_spec` on a field, variant, parameter, match arm, or another kind of item is an error. The spec
+    function that `dual_spec` generates is left to step 10.
+  - Constants with `verus_spec` read all of a function's clauses and use `ensures`, so `requires` or `with` there is no
+    error (Verus ignores them); a block entry is followed by a comma in attributes as in functions.
+  - *Checks of plain Rust* found by the edits below: suffixes of numbers (`int`, `nat`, and `real` only in Verus code),
+    the condition of `cfg` and the attributes of `cfg_attr`, nothing after an attribute's arguments, `..=` with an
+    end, keywords as names in patterns and struct literals. They gave no false error in the corpus.
+  - Of 417 small programs about the attribute form, about 250 had a different verdict in Verus before this step and 14
+    have one now: mode and type rules (a spec variable in exec code, `proof!` in proof mode), `cfg_attr` whose
+    condition is false, and `open` without `pub`. About 200 of them are in the unit test, besides tests of scopes and
+    of what the index has.
+  - One-token edits of a source with all of step 8's constructs, judged by Verus: of 17,768, we accept 38 that it
+    rejects (488 at first), mostly `bool` and mode errors, and reject 95 that it accepts, all for the clause-keyword
+    rule. In the edits of the earlier steps the strict suffix rule rejects 20, 6, and 12 more that Verus accepts: a
+    made-up suffix where Verus drops the number before rustc sees it.
+  - The corpus: no new error in the 62,578 files, except 12 test snippets of Verus; it rejects 8 of them too, and the
+    other 4 are tests that expect exactly our error, in plain Rust, which the corpus wraps in `verus!`. Name uses and
+    clauses differ from `verus_syn`'s only by what its resolver does not read: the attribute form and proof macros.
+    Speed is within 1% of step 7.
+- **Next, before step 9: speed.** Profile, then parse files and the top-level items of a file in parallel (Slang `@par`),
+  with the same results, ids, and diagnostics in the same order whatever the number of threads.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.
