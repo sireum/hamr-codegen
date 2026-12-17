@@ -278,7 +278,9 @@ object ContractView {
                            val variants: ISZ[VariantHead],
                            /** the token ranges of the contracts in attributes of statements and expressions and of
                              * `proof_with!` payloads, from opener to closer, whose GUMBO labels must belong to an entry */
-                           val envelopes: ISZ[(Z, Z)])
+                           val envelopes: ISZ[(Z, Z)],
+                           /** the field token of each `invariant on f` declaration of a `struct_with_invariants!` body */
+                           val invariantFields: ISZ[Z])
 
 /** the sizes of what a `RustBodyParser` records */
 @datatype class ParserMark(val diagnostics: Z, val scopes: Z, val bindings: Z, val clauses: Z, val itemRanges: Z, val openLets: Z, val regions: Z,
@@ -305,7 +307,7 @@ object RustBodyParser {
       diagnostics = Buffer.create[(Span, String)](), scopes = Buffer.create[Scope](), bindings = Buffer.create[Binding](),
       scopeStack = Buffer.create[Z](), openLets = Buffer.create[Z](), itemRanges = Buffer.create[(Z, Z, Z, B, B)](), regions = Buffer.create[Region](),
       clauses = Buffer.create[ClauseHead](), scopeBase = scopeBase, brokenList = F, bodyNode = None(), ownerSpecs = ISZ(), inSpec = F,
-      envelopes = Buffer.create[(Z, Z)](), stmtMacro = -1, invariantBody = F)
+      envelopes = Buffer.create[(Z, Z)](), stmtMacro = -1, invariantBody = F, invariantFields = Buffer.create[Z]())
   }
 
   /** Parse the item starting at `i`, a function's parameters, clauses, and body included; members of
@@ -330,7 +332,7 @@ object RustBodyParser {
     val clauses = ops.ISZOps(p.clauses.toIS).sortWith((x: ClauseHead, y: ClauseHead) => x.keyword < y.keyword)
     return (h, BodyResult(nodeOpt = p.bodyNode, scopes = p.scopes.toIS, bindings = p.bindings.toIS, clauses = clauses,
       itemRanges = p.itemRanges.toIS, regions = p.regions.toIS, diagnostics = p.diagnostics.toIS, inSpec = p.inSpec,
-      fields = fields, variants = variants, envelopes = p.envelopes.toIS))
+      fields = fields, variants = variants, envelopes = p.envelopes.toIS, invariantFields = p.invariantFields.toIS))
   }
 
   /** what is wrong in the attributes in `[a, b)`; for the item parser */
@@ -374,7 +376,9 @@ object RustBodyParser {
                                * `assert_*` macros expand to statements */
                              var stmtMacro: Z,
                              /** a function's body holds invariant declarations (`struct_with_invariants!`, `invariantDecls`) */
-                             var invariantBody: B) {
+                             var invariantBody: B,
+                             /** `BodyResult.invariantFields` */
+                             val invariantFields: Buffer[Z]) {
 
   // ------------------------------------------------------------------ tokens
 
@@ -2066,6 +2070,7 @@ object RustBodyParser {
       k = k + 1
     }
     if (stream.nameable(k)) {
+      invariantFields.append(k)
       k = k + 1
     } else {
       error(k, s"Expected the field of the invariant, found '${shown(k)}'")

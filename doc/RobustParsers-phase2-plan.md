@@ -295,6 +295,23 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
     `forall(…)`, `exists(…)`, and `choose(…)` with parentheses.
   - The corpus: no new error but in Verus tests that expect it; the meaning of the index changes only in Verus code (492 files).
     Speed is unchanged.
+- **Step 10 done (2026-12-17).** The lookups of §5.5 that were missing are in `RustIndex`: `structs`, `enums`, `traits`,
+  `impls`; `getImpl(selfType, traitOpt, genericOpt)`, `implsForType`, `implMethod`, `traitMethod`; `fields(owner)` (also
+  `E::V` for a variant) and `field`; `marker(id)`; `gumboDocOwners(id)`; `gumboClause(path, id)`, the one entry and how many
+  there are; and `allSymbols`, every source declaration by qualified name (items, fields, variants, and the bindings of
+  parameters, clauses, and bodies). Matching is syntactic: type and path texts are compared after `RustIndex.normalize`,
+  which writes them as `nameText` does; aliases, imports, and generics are not resolved, and every lookup returns its
+  candidates in source order.
+  - *Derived* (`RustIndex.derived`, `derivedNamed`, `derivedFrom`): what Verus generates, never a declaration. The spec
+    function of `dual_spec` (its given name, or `__VERUS_SPEC_<name>`), `_VERUS_VERIFIED_<name>` of an attribute-form `with`,
+    the predicate type of an atomic spec (its `type P`, or the function's name in Verus's Pascal case with
+    `AtomicUpdatePredicate`, at the module level also for a method), and of `struct_with_invariants!` `FieldType_<S>_<f>`
+    for every field and `InvariantPredicate_auto_<S>_<f>` for each field with an invariant. Each name was confirmed by
+    referring to it in a program that Verus compiled, also for the edge cases of the Pascal case (`get_HTTP_code`, `a1b`).
+    A derived artifact names its source by path and span, as items have no other id.
+  - The inventory's UNVERIFIED items are settled by runs at the pin: two consecutive `proof_with!` are rejected, rustc 1.99.1
+    spells const traits as `const trait` and `const impl`, and the binders of the invariant and atomic-update macros are
+    as step 9 parses them. Function-level `with` in `verus!` was settled earlier.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.

@@ -298,7 +298,7 @@ object RustItemParser {
     val unclosedSorted = ops.ISZOps(unclosed).sortWith((x: (Z, Z), y: (Z, Z)) => x._1 < y._1)
     val p = RustItemParser(stream = RustStream.create(toks, m, unclosedSorted), markerIndex = MarkerIndex.create(markers), reporter = reporter,
       limits = limits, covered = covered.toIS, unclosed = unclosedSorted, errors = 0, warnings = 0, opaque = 0, docIds = Buffer.create[GumboDocId](),
-      fileAttrs = Buffer.create[RustAttr](), regions = regions, scopeCount = 0)
+      fileAttrs = Buffer.create[RustAttr](), regions = regions, scopeCount = 0, derived = Buffer.create[RustDerived]())
     // unmatched delimiters: reported once each
     for (u <- unclosed) {
       val t = toks.tokens(u._1)
@@ -320,7 +320,36 @@ object RustItemParser {
     return RustIndex(source = toks.source, tokens = toks, attrs = p.fileAttrs.toIS, items = items, markers = markers, placeholders = meta.placeholders,
       headers = meta.headers,
       docIds = p.docIds.toIS, lexErrors = toks.errorCount, parseErrors = p.errors, opaqueMacroCalls = p.opaque,
-      regions = p.regions.toIS)
+      regions = p.regions.toIS, derived = p.derived.toIS)
+  }
+
+  /** `s` in Pascal case as Verus's `convert_case` writes it: words split at `_`, `-`, spaces, a lower case letter before
+    * an upper case one, letters next to digits, and before the last capital of an acronym (`HTTPCode`), each then
+    * capitalized and the rest of it in lower case */
+  @pure def pascalCase(s: String): String = {
+    val cs = conversions.String.toCis(s)
+    val r = Buffer.create[C]()
+    var start = T
+    var i: Z = 0
+    while (i < cs.size) {
+      val c = cs(i)
+      if (c == '_' || c == '-' || c == ' ') {
+        start = T
+      } else {
+        val p: C = if (i > 0) cs(i - 1) else ' '
+        val digit = '0' <= c && c <= '9'
+        val pDigit = '0' <= p && p <= '9'
+        val upper = 'A' <= c && c <= 'Z'
+        val pUpper = 'A' <= p && p <= 'Z'
+        val pLower = 'a' <= p && p <= 'z'
+        val nextLower = i + 1 < cs.size && 'a' <= cs(i + 1) && cs(i + 1) <= 'z'
+        val boundary = (pLower && upper) || ((pLower || pUpper) && digit) || (pDigit && !digit) || (pUpper && upper && nextLower)
+        r.append(if (start || boundary) ops.COps(c).toUpper else ops.COps(c).toLower)
+        start = F
+      }
+      i = i + 1
+    }
+    return conversions.String.fromCis(r.toIS)
   }
 
   def parseText(uriOpt: Option[String], text: String, reporter: Reporter): RustIndex = {
@@ -416,7 +445,9 @@ object MarkerIndex {
                              val fileAttrs: Buffer[RustAttr],
                              val docIds: Buffer[GumboDocId],
                              val regions: Buffer[Region],
-                             var scopeCount: Z) {
+                             var scopeCount: Z,
+                             /** what Verus generates from the items (`RustIndex.derived`) */
+                             val derived: Buffer[RustDerived]) {
 
   /** Whether the item spanning tokens `[a, b)` is uncertain (§4): it starts inside an uncertain
     * region, or its own extent runs into one (an unclosed opener in it whose enclosing group ends
@@ -1147,6 +1178,9 @@ object MarkerIndex {
       br.clauses.nonEmpty || br.envelopes.nonEmpty) {
       warnOrphans(h = h, verus = verus, heads = br.clauses, items = br.itemRanges, envelopes = br.envelopes, done = labels.toIS)
     }
+    if (h.kind == RustItemKind.Fn && named) {
+      derivedOfFn(h, br, name, modPath, spanOf(start, h.end))
+    }
     val headStart: Z = if (h.vis._2 > h.vis._1) h.vis._1 else if (h.quals.nonEmpty) h.quals(0)._1 else h.keyword
     // a constant without an initializer, or an item of another kind, has a body only for its clauses
     val hasResult = h.kind == RustItemKind.Fn || br.nodeOpt.nonEmpty || br.scopes.nonEmpty
@@ -1196,6 +1230,41 @@ object MarkerIndex {
     }
   }
 
+  /** What Verus generates from the function `name` with header `h` (§5.5 `Derived`): the spec function of `dual_spec`, the
+    * verified function of an attribute-form `with` (in a function with a body), and the predicate type of an atomic spec,
+    * which is at the module level also for a method. */
+  def derivedOfFn(h: ItemHead, br: BodyResult, name: String, modPath: ISZ[String], span: Span): Unit = {
+    val source = modPath :+ name
+    for (a <- h.attrs; v <- RustStream.attrMacros(stream, a._1, a._2, "verus_verify") if v.open >= 0) {
+      for (r <- stream.splitTop(v.open + 1, stream.closeOf(v.open, v.limit), ",") if r._2 > r._1 && isId(r._1, "dual_spec")) {
+        val k = r._1
+        val n: String = if (isP(k + 1, "(") && stream.nameable(k + 2)) tok(k + 2).text else st"__VERUS_SPEC_$name".render
+        derived.append(RustDerived(kind = DerivedKind.DualSpec, name = n, path = modPath :+ n, sourcePath = source, sourceSpan = span))
+      }
+    }
+    var verified = F
+    for (c <- br.clauses if c.isItemClause) {
+      val w = tok(c.keyword).text
+      if (c.inAttr && w == "with" && h.bodyOpen >= 0 && !verified) {
+        verified = T
+        val n = st"_VERUS_VERIFIED_$name".render
+        derived.append(RustDerived(kind = DerivedKind.VerifiedFunction, name = n, path = modPath :+ n, sourcePath = source, sourceSpan = span))
+      }
+      if (!c.inAttr && w == "atomically") {
+        var n = st"${RustItemParser.pascalCase(name)}AtomicUpdatePredicate".render
+        for (q <- c.parts if isId(q.keyword, "type")) {
+          n = textOf(q.entry.first, q.entry.end)
+        }
+        // (the module around a method's impl)
+        var m = modPath
+        while (m.nonEmpty && ops.StringOps(m(m.size - 1)).startsWith("<")) {
+          m = ops.ISZOps(m).dropRight(1)
+        }
+        derived.append(RustDerived(kind = DerivedKind.AtomicPredicate, name = n, path = m :+ n, sourcePath = source, sourceSpan = span))
+      }
+    }
+  }
+
   /** The items of `struct_with_invariants!` (`struct_decl_inv.rs`), whose argument opens at `open`: a struct, and a `spec`
     * function whose first parameter is `self` and whose body has invariant declarations (`RustBodyParser.invariantDecls`);
     * the function is a method of the struct. */
@@ -1208,6 +1277,24 @@ object MarkerIndex {
       error(h.name, "The function of struct_with_invariants is a spec function")
     } else if (r(1).params.isEmpty || !ops.StringOps(r(1).params(0).patternText).endsWith("self")) {
       error(h.name, "The first parameter of the function of struct_with_invariants is self")
+    }
+    if (r.size >= 1 && r(0).kind == RustItemKind.Struct) {
+      // the type aliases of the fields, and the predicate types of the fields with an invariant
+      val s = r(0)
+      for (f <- s.fields) {
+        val n = st"FieldType_${s.name}_${f.name}".render
+        derived.append(RustDerived(kind = DerivedKind.FieldTypeAlias, name = n, path = modPath :+ n, sourcePath = s.path, sourceSpan = s.span))
+      }
+      if (r.size >= 2) {
+        r(1).body match {
+          case Some(b) =>
+            for (k <- b.invariantFields) {
+              val n = st"InvariantPredicate_auto_${s.name}_${tok(k).text}".render
+              derived.append(RustDerived(kind = DerivedKind.InvariantPredicate, name = n, path = modPath :+ n, sourcePath = s.path, sourceSpan = s.span))
+            }
+          case _ =>
+        }
+      }
     }
     return r
   }

@@ -3,6 +3,7 @@ package org.sireum.hamr.codegen.common.parsers.rust
 
 import org.sireum._
 import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span, SyntaxNode}
+import org.sireum.message.Reporter
 
 /* Model of the Rust/Verus source index (RobustParsers-requirements.md §5.5): items, signatures,
  * fields, clauses, GUMBO ids, markers, GUMBOX doc ids, and (Phase 1) parameters, bodies, scopes,
@@ -200,6 +201,38 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
   }
 }
 
+/** What Verus generates from a source item (§5.5 `Derived`) */
+@enum object DerivedKind {
+  /** the spec function of `#[verus_verify(dual_spec)]`: the name given there, or `__VERUS_SPEC_<name>` */
+  "DualSpec"
+  /** the verified function `_VERUS_VERIFIED_<name>` of an attribute-form function with `with`; the source name is an
+    * unverified stub */
+  "VerifiedFunction"
+  /** the predicate type of a function's atomic spec: its `type P`, or `<Name>AtomicUpdatePredicate` */
+  "AtomicPredicate"
+  /** `InvariantPredicate_auto_<Struct>_<field>` of `struct_with_invariants!`, for a field with an invariant */
+  "InvariantPredicate"
+  /** `FieldType_<Struct>_<field>` of `struct_with_invariants!`, for every field */
+  "FieldTypeAlias"
+}
+
+/** An artifact that Verus generates (§5.5 `Derived`): never declared in the source, so no declaration lookup
+  * returns it. `path` is where it is, and `sourcePath` and `sourceSpan` name the item it comes from. */
+@datatype class RustDerived(val kind: DerivedKind.Type,
+                            val name: String,
+                            val path: ISZ[String],
+                            val sourcePath: ISZ[String],
+                            val sourceSpan: Span)
+
+/** A source declaration (§5.5 `allSymbols`): its qualified name, what it is (an item, a field, a variant, or a binding,
+  * which includes parameters), the kind of item or binding, and the spans of its name and of the item it is in. */
+@datatype class RustSymbol(val name: String,
+                           val artifact: RustArtifactKind.Type,
+                           val itemKind: RustItemKind.Type,
+                           val bindingKindOpt: Option[BindingKind.Type],
+                           val nameSpan: Span,
+                           val itemSpan: Span)
+
 /** A GUMBOX / contracts.rs doc-comment id (§5.4). `section` is the doc comment's title class
   * (`I-Assm`, `I-Guar`, `Initialize`, `Compute`, `Case`, or the contracts.rs leading words). */
 @datatype class GumboDocId(val kind: String,
@@ -262,6 +295,14 @@ object ChainIndex {
 object RustIndex {
   @strictpure def bindingHash(scope: Z, name: String): Z = scope * 31 + name.hash
 
+  /** `text` written as `RustStream.nameText` writes types and paths: the same whatever its spaces and comments are */
+  def normalize(text: String): String = {
+    val toks = RustLexer.lex(SourceText.create(None(), text), Reporter.create)
+    val n = toks.tokens.size
+    val s = RustStream.create(toks, RustItemParser.matchDelimiters(toks.tokens, 64), ISZ())
+    return s.nameText(0, n - 1)
+  }
+
   @pure def isLocal(k: BindingKind.Type): B = {
     k match {
       case BindingKind.Param => return F
@@ -288,7 +329,165 @@ object RustIndex {
                           val parseErrors: Z,
                           val opaqueMacroCalls: Z,
                           /** opaque, recovered, and uncertain regions (§4, §10 criterion 2) */
-                          val regions: ISZ[Region]) {
+                          val regions: ISZ[Region],
+                          /** what Verus generates from the items (§5.5 `Derived`), in source order of those */
+                          val derived: ISZ[RustDerived]) {
+
+  // ---------------------------------------------------------------- lookups of §5.5; syntactic, candidates in source order
+
+  @memoize def structs: ISZ[RustItem] = {
+    return for (i <- allItems if i.kind == RustItemKind.Struct || i.kind == RustItemKind.Union) yield i
+  }
+
+  @memoize def enums: ISZ[RustItem] = {
+    return for (i <- allItems if i.kind == RustItemKind.Enum) yield i
+  }
+
+  @memoize def traits: ISZ[RustItem] = {
+    return for (i <- allItems if i.kind == RustItemKind.Trait) yield i
+  }
+
+  @memoize def impls: ISZ[RustItem] = {
+    return for (i <- allItems if i.kind == RustItemKind.Impl) yield i
+  }
+
+  /** the impls for the type `selfType`, also for a trait (`traitOpt`) or none, and with the generic parameters
+    * `genericOpt` when given (their texts, as `T: Tr, U`); the texts are compared after `RustIndex.normalize` */
+  def getImpl(selfType: String, traitOpt: Option[String], genericOpt: Option[String]): ISZ[RustItem] = {
+    val st = RustIndex.normalize(selfType)
+    val trOpt: Option[String] = traitOpt match {
+      case Some(t) => Some(RustIndex.normalize(t))
+      case _ => None()
+    }
+    val geOpt: Option[String] = genericOpt match {
+      case Some(g) => Some(RustIndex.normalize(g))
+      case _ => None()
+    }
+    val r = Buffer.create[RustItem]()
+    for (i <- impls if i.selfType == st && i.traitOpt == trOpt) {
+      geOpt match {
+        case Some(g) =>
+          if (RustIndex.normalize(st"${(for (x <- i.generics) yield x.text, ", ")}".render) == g) {
+            r.append(i)
+          }
+        case _ => r.append(i)
+      }
+    }
+    return r.toIS
+  }
+
+  /** the impls, inherent and of traits, for the type `selfType` */
+  def implsForType(selfType: String): ISZ[RustItem] = {
+    val st = RustIndex.normalize(selfType)
+    return for (i <- impls if i.selfType == st) yield i
+  }
+
+  /** the functions `method` of the impls for `selfType` */
+  def implMethod(selfType: String, method: String): ISZ[RustItem] = {
+    val r = Buffer.create[RustItem]()
+    for (i <- implsForType(selfType); c <- i.children if c.kind == RustItemKind.Fn && c.name == method) {
+      r.append(c)
+    }
+    return r.toIS
+  }
+
+  /** the functions `method` of the traits named or with the path `traitName` */
+  @pure def traitMethod(traitName: String, method: String): ISZ[RustItem] = {
+    val r = Buffer.create[RustItem]()
+    for (t <- traits if t.name == traitName || t.pathString == traitName; c <- t.children if c.kind == RustItemKind.Fn && c.name == method) {
+      r.append(c)
+    }
+    return r.toIS
+  }
+
+  /** the fields of the structs and unions with the path `owner`, or of the enum variants `E::V` with that path */
+  @pure def fields(owner: String): ISZ[RustField] = {
+    val r = Buffer.create[RustField]()
+    for (s <- structs if s.pathString == owner; f <- s.fields) {
+      r.append(f)
+    }
+    for (e <- enums; v <- e.variants if st"${e.pathString}::${v.name}".render == owner; f <- v.fields) {
+      r.append(f)
+    }
+    return r.toIS
+  }
+
+  @pure def field(owner: String, name: String): ISZ[RustField] = {
+    return for (f <- fields(owner) if f.name == name) yield f
+  }
+
+  /** the markers with the id `id` */
+  @pure def marker(id: String): ISZ[Marker] = {
+    return for (m <- markers if m.id == id) yield m
+  }
+
+  /** the functions whose GUMBOX doc comments have the id `id`, once each, in source order */
+  @pure def gumboDocOwners(id: String): ISZ[RustItem] = {
+    val paths = Buffer.create[String]()
+    for (d <- docIds if d.id == id) {
+      val p = st"${(d.ownerPath, "::")}".render
+      if (!ops.ISZOps(paths.toIS).contains(p)) {
+        paths.append(p)
+      }
+    }
+    val r = Buffer.create[RustItem]()
+    for (i <- functions if ops.ISZOps(paths.toIS).contains(i.pathString)) {
+      r.append(i)
+    }
+    return r.toIS
+  }
+
+  /** the entry with the GUMBO id `id` in the contract of the item with path `path`, when there is exactly one, and how
+    * many there are (several for a synthetic id, §5.4) */
+  @pure def gumboClause(path: String, id: String): (Option[(String, ClauseEntry)], Z) = {
+    val all = gumboClauses(path, id)
+    return (if (all.size == 1) Some(all(0)) else None(), all.size)
+  }
+
+  /** what Verus generates with the name `name` */
+  @pure def derivedNamed(name: String): ISZ[RustDerived] = {
+    return for (d <- derived if d.name == name) yield d
+  }
+
+  /** what Verus generates from the item with path `path` */
+  @pure def derivedFrom(path: String): ISZ[RustDerived] = {
+    return for (d <- derived if st"${(d.sourcePath, "::")}".render == path) yield d
+  }
+
+  /** Every source declaration (§5.5): items, fields, variants and their fields, and the bindings of each item's
+    * parameters, clauses, and body, by qualified name (the item's path, then the name). These are declarations, not
+    * the resolution of names where they are used. */
+  @memoize def allSymbols: ISZ[RustSymbol] = {
+    val r = Buffer.create[RustSymbol]()
+    for (i <- allItems) {
+      val p = i.pathString
+      if (i.name != "" && i.kind != RustItemKind.MacroCall && i.kind != RustItemKind.Error) {
+        r.append(RustSymbol(name = p, artifact = RustArtifactKind.Item, itemKind = i.kind, bindingKindOpt = None(), nameSpan = i.nameSpanOpt.getOrElse(i.span),
+          itemSpan = i.span))
+      }
+      for (f <- i.fields) {
+        r.append(RustSymbol(name = st"$p::${f.name}".render, artifact = RustArtifactKind.Field, itemKind = i.kind, bindingKindOpt = None(), nameSpan = f.nameSpan,
+          itemSpan = i.span))
+      }
+      for (v <- i.variants) {
+        r.append(RustSymbol(name = st"$p::${v.name}".render, artifact = RustArtifactKind.Variant, itemKind = i.kind, bindingKindOpt = None(), nameSpan = v.nameSpan,
+          itemSpan = i.span))
+        for (f <- v.fields) {
+          r.append(RustSymbol(name = st"$p::${v.name}::${f.name}".render, artifact = RustArtifactKind.Field, itemKind = i.kind, bindingKindOpt = None(),
+            nameSpan = f.nameSpan, itemSpan = i.span))
+        }
+      }
+      i.body match {
+        case Some(b) =>
+          for (x <- b.bindings) {
+            r.append(RustSymbol(name = st"$p::${x.name}".render, artifact = RustArtifactKind.Binding, itemKind = i.kind, bindingKindOpt = Some(x.kind),
+              nameSpan = x.nameSpan, itemSpan = i.span))
+          }
+        case _ =>
+      }
+    }
+    return r.toIS
+  }
 
   @memoize def allItems: ISZ[RustItem] = {
     val r = Buffer.create[RustItem]()
