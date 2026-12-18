@@ -362,11 +362,25 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.
 
+## Paired fixtures (2026-12-18)
+
+The exit criterion's list of paired fixtures is a test (`RustParserUnitTest`, "Paired fixtures"): for each owner, the macro
+form and the attribute form of one contract give the same view of the index, and only the recorded form differs. The
+owners: a function with every clause kind (`by`, `requires`, `recommends` with `via`, `ensures` with triggers,
+`default_ensures`, `returns`, `decreases` with `when` and `via`, `opens_invariants`, `no_unwind` with `when`), a function
+with an atomic spec, a constant, a static, `while let`, `loop`, `for` with its iterator, and a closure; each has GUMBO ids.
+Calls have no macro form, so `proof_with!` and `verus_spec(with …)` are paired, on a `let` and on a call. The view: the
+clauses by keyword (the two forms order a loop's clauses differently), and for each entry and part its text, id, mode, type,
+and what it sees, its tree and what `symbolAt` gives at each offset, both relative to the entry's start, and `gumboClause`
+for each id. Verus at the pin accepts all 20 sources; both sides of a pair give the same name errors where a name is unknown.
+
+It found two things, both fixed: `symbolAt` gave no scope for an entry that is only a name in an attribute (the prover of
+`by(…)`, the `type P` of an atomic spec), which lies outside every scope of its item, so it now gives the scope the entry
+records; and the clauses inside an atomic spec in an attribute were recorded with the macro form.
+
 ## Open items (2026-12-18)
 
 Before Phase 2 closes:
-- Paired fixtures of the two forms for closures, constants, and calls, compared through `symbolAt` and the other
-  lookups too (there are pairs for function clauses and loops only).
 - The mapping of each production of inventory §4.A–§4.J to what checks it independently (exit criterion).
 - Step 11's recorded run of the corpus and the oracle, and a Codex review of everything since p5 on a fresh snapshot:
   Codex has not seen steps 9 and 10, the fixes of Claude review p6, or the oracle.

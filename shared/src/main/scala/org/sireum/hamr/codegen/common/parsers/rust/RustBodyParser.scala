@@ -2915,7 +2915,8 @@ object RustBodyParser {
     }
     j = if (j < close && isP(j, ",")) j + 1 else j
     clauses.data(ix) = empty(entries = entries, parts = parts.toIS)
-    contract(k0 = j, limit = close, context = ClauseContext.AtomicSpec, inAttr = F, owner = kw, view0 = inner)
+    // (its clauses have the form of the atomic spec's)
+    contract(k0 = j, limit = close, context = ClauseContext.AtomicSpec, inAttr = empty.inAttr, owner = kw, view0 = inner)
     leave()
     return (next, view)
   }

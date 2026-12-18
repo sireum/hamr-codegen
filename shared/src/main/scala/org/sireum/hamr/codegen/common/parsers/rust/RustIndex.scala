@@ -820,7 +820,8 @@ object RustIndex {
     * a clause keyword, a parameter, a field, or else the innermost item; None outside every item.
     * The scope is the innermost lexical scope of that item (an outer function's scopes are not visible
     * in an item nested in it): on equal spans the later one, which is nested (a function scope and its
-    * body block can coincide). */
+    * body block can coincide). A clause entry that no scope contains, a name in an attribute, is in the scope
+    * it records. */
   @pure def symbolAt(offset: Z): Option[RustArtifact] = {
     var itemOpt: Option[RustItem] = None()
     for (i <- allItems if i.span.contains(offset)) {
@@ -880,7 +881,14 @@ object RustIndex {
       case _ =>
     }
     entryOpt match {
-      case Some((c, e)) => return base(kind = RustArtifactKind.ClauseEntry, clauseOpt = Some(c), entryOpt = Some(e))
+      case Some((c, e)) =>
+        // (an entry that no scope of the item contains, a name in an attribute, is in the scope it records)
+        var sOpt: Option[Scope] = scopeOpt
+        item.body match {
+          case Some(b) if sOpt.isEmpty => for (sc <- b.scopes if sc.id == e.scope) { sOpt = Some(sc) }
+          case _ =>
+        }
+        return base(kind = RustArtifactKind.ClauseEntry, clauseOpt = Some(c), entryOpt = Some(e), scopeOpt = sOpt)
       case _ =>
     }
     var pi: Z = 0
