@@ -280,12 +280,12 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   - `calc!`: a relation, then steps `e;` with an optional middle relation that must fit the top one and a proof block;
     at least two steps; a statement, not an expression. `seq!` (also `e; n`), `set!`, `iset!`, `map!` and `imap!` (`k => v`).
     `assert_*_equal!(a, b)` or `(a == b)`, optionally `, x[: T] => { … }` (no type for seqs); `assert_by_contradiction!(e,
-    { … })`. `open_atomic_invariant!` and the like: `inv => x => { … }`, with a credit first in proof code and optionally in
-    exec code; `x` is tracked. The atomic-update macros: `au, p => { … }`. `atomic_with_ghost!`: the operation by name and
+    { … })`. `open_atomic_invariant!` and the like: `inv => x => { … }`, with a credit first in proof code (corrected in
+    review p6, below: none in exec code); `x` is tracked. The atomic-update macros: `au, p => { … }`. `atomic_with_ghost!`: the operation by name and
     number of operands, then `update prev -> next;`, `returning ret;`, and `ghost g => { … }`, in that order.
   - `struct_with_invariants!` is a struct and a `spec` method of it (`<Lock<T>>::wf`) whose first parameter is `self`; its body
     is invariant declarations (`invariant on f with (…) forall |…| where (…) specifically (…) is (…) { … }` and `predicate
-    { … }`), whose names are plain, distinct, and bound over the declaration. The checks that need the struct's field types
+    { … }`), whose names are plain and distinct (where each is visible was corrected in review p6, below). The checks that need the struct's field types
     (`AtomicU64<_, u64, _>`) are left to Verus.
   - Of about 170 small programs, Verus and we disagree on 6: two are unqualified `assert_by_contradiction!`, which the
     judging script cannot find; `a == b` for maps and multisets works only inside vstd, which we accept everywhere; and two are
@@ -305,13 +305,59 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   - *Derived* (`RustIndex.derived`, `derivedNamed`, `derivedFrom`): what Verus generates, never a declaration. The spec
     function of `dual_spec` (its given name, or `__VERUS_SPEC_<name>`), `_VERUS_VERIFIED_<name>` of an attribute-form `with`,
     the predicate type of an atomic spec (its `type P`, or the function's name in Verus's Pascal case with
-    `AtomicUpdatePredicate`, at the module level also for a method), and of `struct_with_invariants!` `FieldType_<S>_<f>`
+    `AtomicUpdatePredicate`, at the top of the `verus!` invocation: corrected in review p6), and of `struct_with_invariants!` `FieldType_<S>_<f>`
     for every field and `InvariantPredicate_auto_<S>_<f>` for each field with an invariant. Each name was confirmed by
     referring to it in a program that Verus compiled, also for the edge cases of the Pascal case (`get_HTTP_code`, `a1b`).
     A derived artifact names its source by path and span, as items have no other id.
   - The inventory's UNVERIFIED items are settled by runs at the pin: two consecutive `proof_with!` are rejected, rustc 1.99.1
     spells const traits as `const trait` and `const impl`, and the binders of the invariant and atomic-update macros are
-    as step 9 parses them. Function-level `with` in `verus!` was settled earlier.
+    as step 9 parses them; the credit of the invariant macros was settled only in review p6. Function-level `with` in `verus!` was settled earlier.
+- **Claude review p6 (2026-12-18)** of the p5 fixes and steps 9 and 10, by a fresh Claude subagent as Codex had no credits
+  (`claude-review-p6.md`, on the state in `codex-p6-snapshot/`): 0 P1, 6 P2, 8 P3. Each was reproduced by running it, and
+  all are fixed:
+  - *Scopes of `struct_with_invariants!`*, as `struct_decl_inv.rs` expands them: `where` and `specifically` go into the wf
+    function and see the `forall` variables and `self`; the predicate is the body of a function of a generated type and sees
+    the names after `with`, the `forall` variables, and the `is` parameters, but not `self`. Two scopes per declaration; the
+    predicate's has no function parent and sees the other. The distinctness check is n log n (it was quadratic).
+  - *Order.* Nested item ranges are sorted into source order like the clauses: a label of a function nested in a constant's
+    attribute contract also labelled the constant's entry when the value held a function too.
+  - *Recovery.* A broken relation in `calc!` records the rest of the argument as a region (ids in it were lost silently). An
+    item nested in a body after a statement recovery that skipped `pub` or a qualifier word is uncertain, as at item level (p5
+    finding 5 held only there). `struct_with_invariants!` without a struct and then a function gives uncertain items (its `wf`
+    was an exact free function); it is also parsed outside `verus!`, which it wraps its output in.
+  - *The credit of `open_atomic_invariant!` and `open_local_invariant!`*: none in exec code, as they put their own first; one
+    in proof code, where they become `…_in_proof`. Proof code is what the syntax shows: the body of a `proof` or `axiom`
+    function, `proof { }`, `proof!`, the proof of an assertion, a call-site `atomically` block, and the blocks of the macros
+    that expand into a proof. The inventory row said otherwise and is corrected.
+  - *Element grammar*, judged by Verus: the macros' names are identifiers (not `_`, not `update`, `returning`, or `ghost`);
+    the type in `assert_*_equal!` and the pattern of the atomic-update macros are also expressions (generic arguments need
+    `::<`; no `ref`, no `@`); `calc!` and `assert_*_equal!` with `()` or `[]` and no `;` at the end of a block are
+    expressions and rejected; `assert_by_contradiction!` may be an expression; `is (tracked v: T)` and `forall ||` are
+    accepted; the struct has named fields.
+  - *Binders*: `prev`, `next`, and `ret` of `atomic_with_ghost!` are `ghost`, and `g` and the opened invariant are mutable,
+    as vstd declares them.
+  - *Derived*: the atomic predicate type is at the top of the `verus!` invocation, also for a function in a module or nested
+    in a function; every record has `uncertain`, from its source item and from damage in the part that gives its name.
+    Verus's Pascal case of non-ASCII names (`ñandu_x` to `ÑanduX`) is not done: Slang's `C` changes case of ASCII only.
+  - *Lookups* go through indexes built once (`ChainIndex` by self type, owner path, trait, id, and offset), and an impl
+    keeps its generics as normalized text, so nothing is rescanned or lexed again. `gumboDocOwners` gives the item that
+    carries the comment (`GumboDocId.ownerSpan`), not another with its path under `cfg`. `allSymbols` leaves out the target of
+    `assume_specification`. What `getImpl` matches, for Phase 3's adapter: the self type with its arguments (the legacy
+    `getImplH(GenericParam("API", "X_Get_Api"), "X_Application_Api")` is `getImpl("X_Application_Api<API>", None(),
+    Some("API: X_Get_Api"))`), the trait or `None` for inherent impls, and the generic parameters as written with `None` for
+    any; bounds in a `where` clause are not compared; negative impls are not among them (`implsForType` has them).
+  - *Tests.* The three tests that pinned the wrong scopes, credit, and modes are corrected; 38 programs judged by Verus are
+    fixtures (with `vstd::imap`, `iset`, and `iset_lib` imported too, all agree); the nesting test has the step 9 macros and
+    the scaling test the names of an invariant declaration. The grid excuses an edit at a name only for ids that move; ids
+    may be lost without a message only by an edit of a `verus_spec` attribute's name, which makes it another attribute
+    that rustc resolves. It loses ids in 1,579 of 5,928 edits (434 lose the last item), the bound now: the earlier 1,581 was
+    set after the source grew by step 9's macros, and the credit removed from its source here takes 24 edits.
+  - The corpus: no new error. The meaning of the index changes in 34 files, all in macro binders (scopes, modes, and
+    mutability) and the new uncertainty of derived records. Speed is unchanged.
+  - Still open for the end of Phase 2 (review question 6): no oracle compares the attribute form, the proof macros, or the
+    step 9 macros (`builtin_macros`' own parsers could, at the pin); paired fixtures exist for function clauses and loops but
+    not for closures, constants, or calls, nor through the lookups; and the plan has no mapping from production to independent
+    check that the exit criterion asks for.
 - **Speed.** Parsing the corpus takes 9% longer than before Phase 2, for the trees and scopes of contracts. It
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.

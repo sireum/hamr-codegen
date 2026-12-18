@@ -156,6 +156,8 @@ import org.sireum.message.Reporter
                          /** a `broadcast` function */
                          val isBroadcast: B,
                          val generics: ISZ[RustGeneric],
+                         /** the generic parameters as `RustStream.nameText` writes them, without `<` and `>`: `T: Clone, U` */
+                         val genericsText: String,
                          val params: ISZ[RustParam],
                          val retOpt: Option[RustReturn],
                          /** the type of a constant, or what a type alias stands for, as written; or empty */
@@ -222,7 +224,9 @@ import org.sireum.message.Reporter
                             val name: String,
                             val path: ISZ[String],
                             val sourcePath: ISZ[String],
-                            val sourceSpan: Span)
+                            val sourceSpan: Span,
+                            /** its source item is uncertain, or the part that gives its name is damaged (§4) */
+                            val uncertain: B)
 
 /** A source declaration (§5.5 `allSymbols`): its qualified name, what it is (an item, a field, a variant, or a binding,
   * which includes parameters), the kind of item or binding, and the spans of its name and of the item it is in. */
@@ -239,7 +243,9 @@ import org.sireum.message.Reporter
                            val id: String,
                            val idSpan: Span,
                            val section: String,
-                           val ownerPath: ISZ[String])
+                           val ownerPath: ISZ[String],
+                           /** the owner item itself, which a path cannot tell from another item with that path (under `cfg`) */
+                           val ownerSpan: Span)
 
 @enum object RustArtifactKind {
   "Item"
@@ -351,10 +357,68 @@ object RustIndex {
     return for (i <- allItems if i.kind == RustItemKind.Impl) yield i
   }
 
-  /** the impls for the type `selfType`, also for a trait (`traitOpt`) or none, and with the generic parameters
-    * `genericOpt` when given (their texts, as `T: Tr, U`); the texts are compared after `RustIndex.normalize` */
+  // (built once, so lookups do not scan: §4)
+  @memoize def implsBySelf: ChainIndex = {
+    return ChainIndex.create(for (i <- impls) yield i.selfType.hash)
+  }
+
+  /** the owners of fields, by path: structs and unions, and enum variants as `E::V` */
+  @memoize def fieldOwners: ISZ[(String, ISZ[RustField])] = {
+    val r = Buffer.create[(String, ISZ[RustField])]()
+    for (s <- structs) {
+      r.append((s.pathString, s.fields))
+    }
+    for (e <- enums; v <- e.variants) {
+      r.append((st"${e.pathString}::${v.name}".render, v.fields))
+    }
+    return r.toIS
+  }
+
+  @memoize def fieldOwnersByPath: ChainIndex = {
+    return ChainIndex.create(for (o <- fieldOwners) yield o._1.hash)
+  }
+
+  /** each trait by its name and by its path */
+  @memoize def traitKeys: ISZ[(String, RustItem)] = {
+    val r = Buffer.create[(String, RustItem)]()
+    for (t <- traits) {
+      r.append((t.name, t))
+      if (t.pathString != t.name) {
+        r.append((t.pathString, t))
+      }
+    }
+    return r.toIS
+  }
+
+  @memoize def traitsByKey: ChainIndex = {
+    return ChainIndex.create(for (t <- traitKeys) yield t._1.hash)
+  }
+
+  @memoize def markersById: ChainIndex = {
+    return ChainIndex.create(for (m <- markers) yield m.id.hash)
+  }
+
+  @memoize def docIdsById: ChainIndex = {
+    return ChainIndex.create(for (d <- docIds) yield d.id.hash)
+  }
+
+  @memoize def functionsByOffset: ChainIndex = {
+    return ChainIndex.create(for (f <- functions) yield f.span.offset)
+  }
+
+  @memoize def derivedByName: ChainIndex = {
+    return ChainIndex.create(for (d <- derived) yield d.name.hash)
+  }
+
+  @memoize def derivedBySource: ChainIndex = {
+    return ChainIndex.create(for (d <- derived) yield st"${(d.sourcePath, "::")}".render.hash)
+  }
+
+  /** The impls for the type `selfType`, with its arguments (`S<T>`), of the trait `traitOpt` or inherent with `None`, and
+    * with the generic parameters `genericOpt` (as written, `T: Clone, U`; any with `None`). The texts are compared after
+    * `RustIndex.normalize`; bounds in a `where` clause are not compared. A negative impl (`impl !Tr for S`) implements
+    * nothing and is not among them. */
   def getImpl(selfType: String, traitOpt: Option[String], genericOpt: Option[String]): ISZ[RustItem] = {
-    val st = RustIndex.normalize(selfType)
     val trOpt: Option[String] = traitOpt match {
       case Some(t) => Some(RustIndex.normalize(t))
       case _ => None()
@@ -364,10 +428,10 @@ object RustIndex {
       case _ => None()
     }
     val r = Buffer.create[RustItem]()
-    for (i <- impls if i.selfType == st && i.traitOpt == trOpt) {
+    for (i <- implsForType(selfType) if i.traitOpt == trOpt && !i.isNegativeImpl) {
       geOpt match {
         case Some(g) =>
-          if (RustIndex.normalize(st"${(for (x <- i.generics) yield x.text, ", ")}".render) == g) {
+          if (i.genericsText == g) {
             r.append(i)
           }
         case _ => r.append(i)
@@ -376,10 +440,22 @@ object RustIndex {
     return r.toIS
   }
 
-  /** the impls, inherent and of traits, for the type `selfType` */
+  /** the impls, inherent, of traits, and negative, for the type `selfType` (with its arguments) */
   def implsForType(selfType: String): ISZ[RustItem] = {
-    val st = RustIndex.normalize(selfType)
-    return for (i <- impls if i.selfType == st) yield i
+    return implsWithSelf(RustIndex.normalize(selfType))
+  }
+
+  /** the impls whose self type, as `nameText` writes it, is `st` */
+  @pure def implsWithSelf(st: String): ISZ[RustItem] = {
+    val r = Buffer.create[RustItem]()
+    var i = implsBySelf.first(st.hash)
+    while (i >= 0) {
+      if (impls(i).selfType == st) {
+        r.append(impls(i))
+      }
+      i = implsBySelf.nexts(i)
+    }
+    return r.toIS
   }
 
   /** the functions `method` of the impls for `selfType` */
@@ -394,8 +470,14 @@ object RustIndex {
   /** the functions `method` of the traits named or with the path `traitName` */
   @pure def traitMethod(traitName: String, method: String): ISZ[RustItem] = {
     val r = Buffer.create[RustItem]()
-    for (t <- traits if t.name == traitName || t.pathString == traitName; c <- t.children if c.kind == RustItemKind.Fn && c.name == method) {
-      r.append(c)
+    var i = traitsByKey.first(traitName.hash)
+    while (i >= 0) {
+      if (traitKeys(i)._1 == traitName) {
+        for (c <- traitKeys(i)._2.children if c.kind == RustItemKind.Fn && c.name == method) {
+          r.append(c)
+        }
+      }
+      i = traitsByKey.nexts(i)
     }
     return r.toIS
   }
@@ -403,11 +485,14 @@ object RustIndex {
   /** the fields of the structs and unions with the path `owner`, or of the enum variants `E::V` with that path */
   @pure def fields(owner: String): ISZ[RustField] = {
     val r = Buffer.create[RustField]()
-    for (s <- structs if s.pathString == owner; f <- s.fields) {
-      r.append(f)
-    }
-    for (e <- enums; v <- e.variants if st"${e.pathString}::${v.name}".render == owner; f <- v.fields) {
-      r.append(f)
+    var i = fieldOwnersByPath.first(owner.hash)
+    while (i >= 0) {
+      if (fieldOwners(i)._1 == owner) {
+        for (f <- fieldOwners(i)._2) {
+          r.append(f)
+        }
+      }
+      i = fieldOwnersByPath.nexts(i)
     }
     return r.toIS
   }
@@ -418,21 +503,38 @@ object RustIndex {
 
   /** the markers with the id `id` */
   @pure def marker(id: String): ISZ[Marker] = {
-    return for (m <- markers if m.id == id) yield m
+    val r = Buffer.create[Marker]()
+    var i = markersById.first(id.hash)
+    while (i >= 0) {
+      if (markers(i).id == id) {
+        r.append(markers(i))
+      }
+      i = markersById.nexts(i)
+    }
+    return r.toIS
   }
 
-  /** the functions whose GUMBOX doc comments have the id `id`, once each, in source order */
+  /** the functions whose GUMBOX doc comments have the id `id`, once each, in source order: the items that carry the
+    * comment, not others with their path */
   @pure def gumboDocOwners(id: String): ISZ[RustItem] = {
-    val paths = Buffer.create[String]()
-    for (d <- docIds if d.id == id) {
-      val p = st"${(d.ownerPath, "::")}".render
-      if (!ops.ISZOps(paths.toIS).contains(p)) {
-        paths.append(p)
+    val offsets = Buffer.create[Z]()
+    var i = docIdsById.first(id.hash)
+    while (i >= 0) {
+      if (docIds(i).id == id) {
+        offsets.append(docIds(i).ownerSpan.offset)
       }
+      i = docIdsById.nexts(i)
     }
+    val sorted = ops.ISZOps(offsets.toIS).sortWith((x: Z, y: Z) => x < y)
     val r = Buffer.create[RustItem]()
-    for (i <- functions if ops.ISZOps(paths.toIS).contains(i.pathString)) {
-      r.append(i)
+    for (k <- 0 until sorted.size if k == 0 || sorted(k) != sorted(k - 1)) {
+      var j = functionsByOffset.first(sorted(k))
+      while (j >= 0) {
+        if (functions(j).span.offset == sorted(k)) {
+          r.append(functions(j))
+        }
+        j = functionsByOffset.nexts(j)
+      }
     }
     return r.toIS
   }
@@ -446,12 +548,28 @@ object RustIndex {
 
   /** what Verus generates with the name `name` */
   @pure def derivedNamed(name: String): ISZ[RustDerived] = {
-    return for (d <- derived if d.name == name) yield d
+    val r = Buffer.create[RustDerived]()
+    var i = derivedByName.first(name.hash)
+    while (i >= 0) {
+      if (derived(i).name == name) {
+        r.append(derived(i))
+      }
+      i = derivedByName.nexts(i)
+    }
+    return r.toIS
   }
 
   /** what Verus generates from the item with path `path` */
   @pure def derivedFrom(path: String): ISZ[RustDerived] = {
-    return for (d <- derived if st"${(d.sourcePath, "::")}".render == path) yield d
+    val r = Buffer.create[RustDerived]()
+    var i = derivedBySource.first(path.hash)
+    while (i >= 0) {
+      if (st"${(derived(i).sourcePath, "::")}".render == path) {
+        r.append(derived(i))
+      }
+      i = derivedBySource.nexts(i)
+    }
+    return r.toIS
   }
 
   /** Every source declaration (§5.5): items, fields, variants and their fields, and the bindings of each item's
@@ -461,7 +579,8 @@ object RustIndex {
     val r = Buffer.create[RustSymbol]()
     for (i <- allItems) {
       val p = i.pathString
-      if (i.name != "" && i.kind != RustItemKind.MacroCall && i.kind != RustItemKind.Error) {
+      // (the target of an `assume_specification` is its name, but not declared there)
+      if (i.name != "" && i.kind != RustItemKind.MacroCall && i.kind != RustItemKind.Error && i.kind != RustItemKind.AssumeSpecification) {
         r.append(RustSymbol(name = p, artifact = RustArtifactKind.Item, itemKind = i.kind, bindingKindOpt = None(), nameSpan = i.nameSpanOpt.getOrElse(i.span),
           itemSpan = i.span))
       }

@@ -298,7 +298,7 @@ object RustItemParser {
     val unclosedSorted = ops.ISZOps(unclosed).sortWith((x: (Z, Z), y: (Z, Z)) => x._1 < y._1)
     val p = RustItemParser(stream = RustStream.create(toks, m, unclosedSorted), markerIndex = MarkerIndex.create(markers), reporter = reporter,
       limits = limits, covered = covered.toIS, unclosed = unclosedSorted, errors = 0, warnings = 0, opaque = 0, docIds = Buffer.create[GumboDocId](),
-      fileAttrs = Buffer.create[RustAttr](), regions = regions, scopeCount = 0, derived = Buffer.create[RustDerived]())
+      fileAttrs = Buffer.create[RustAttr](), regions = regions, scopeCount = 0, derived = Buffer.create[RustDerived](), verusTop = ISZ())
     // unmatched delimiters: reported once each
     for (u <- unclosed) {
       val t = toks.tokens(u._1)
@@ -447,7 +447,9 @@ object MarkerIndex {
                              val regions: Buffer[Region],
                              var scopeCount: Z,
                              /** what Verus generates from the items (`RustIndex.derived`) */
-                             val derived: Buffer[RustDerived]) {
+                             val derived: Buffer[RustDerived],
+                             /** the module path at the `verus!` invocation being parsed, where Verus puts the items it generates */
+                             var verusTop: ISZ[String]) {
 
   /** Whether the item spanning tokens `[a, b)` is uncertain (§4): it starts inside an uncertain
     * region, or its own extent runs into one (an unclosed opener in it whose enclosing group ends
@@ -802,7 +804,7 @@ object MarkerIndex {
   }
 
   /** GUMBOX / contracts.rs doc ids in the leading trivia of token `i`, owned by `owner` */
-  def collectDocIds(first: Z, last: Z, owner: ISZ[String]): Unit = {
+  def collectDocIds(first: Z, last: Z, owner: ISZ[String], ownerSpan: Span): Unit = {
     // the leading trivia of every token from the item's first token (an attribute or `pub`) to
     // its keyword, so a doc comment after an attribute is found too
     var k = tok(first).triviaStart
@@ -810,7 +812,7 @@ object MarkerIndex {
     while (k < kEnd) {
       val tr = stream.toks.trivia(k)
       if (tr.kind == TriviaKind.DocBlockComment) {
-        docIdsIn(tr.span, owner)
+        docIdsIn(tr.span, owner, ownerSpan)
       }
       k = k + 1
     }
@@ -820,7 +822,7 @@ object MarkerIndex {
     * names a section (`I-Assm`, `I-Guar`, `Initialize`, `Compute`) or has an id (`guarantee <id>`, `compute <kind>
     * <id>`), and a later `* assume <id>` or `* guarantee <id>` line, with one space after the `*`, has one. Lines are
     * looked at as offsets into the source; text is made only for what is found. */
-  def docIdsIn(span: Span, owner: ISZ[String]): Unit = {
+  def docIdsIn(span: Span, owner: ISZ[String], ownerSpan: Span): Unit = {
     val src = stream.toks.source
     var section: String = ""
     var a = span.offset
@@ -861,13 +863,13 @@ object MarkerIndex {
           section = "Compute"
         } else if (word == "guarantee" && rc > rb) {
           section = "Case"
-          docIds.append(GumboDocId(kind = "guarantee", id = src.text(Span(rb, wordEnd(rb, rc) - rb)), idSpan = span, section = section, ownerPath = owner))
+          docIds.append(GumboDocId(kind = "guarantee", id = src.text(Span(rb, wordEnd(rb, rc) - rb)), idSpan = span, section = section, ownerPath = owner, ownerSpan = ownerSpan))
         } else if ((word == "initialize" || word == "compute" || word == "integration") && rc > rb) {
           val w2 = wordEnd(rb, rc)
           val k2 = src.text(Span(rb, w2 - rb))
           val (sb, sc) = trimBounds(w2, rc)
           section = st"$word $k2".render
-          docIds.append(GumboDocId(kind = k2, id = src.text(Span(sb, wordEnd(sb, sc) - sb)), idSpan = span, section = section, ownerPath = owner))
+          docIds.append(GumboDocId(kind = k2, id = src.text(Span(sb, wordEnd(sb, sc) - sb)), idSpan = span, section = section, ownerPath = owner, ownerSpan = ownerSpan))
         } else {
           section = src.text(Span(b, c - b))
         }
@@ -878,7 +880,7 @@ object MarkerIndex {
         val (rb, rc) = trimBounds(w, xc)
         val word = src.text(Span(xb, w - xb))
         if ((word == "assume" || word == "assumes" || word == "guarantee") && rc > rb && !hasSpace(rb, rc)) {
-          docIds.append(GumboDocId(kind = word, id = src.text(Span(rb, rc - rb)), idSpan = span, section = section, ownerPath = owner))
+          docIds.append(GumboDocId(kind = word, id = src.text(Span(rb, rc - rb)), idSpan = span, section = section, ownerPath = owner, ownerSpan = ownerSpan))
         }
       }
       isFirst = F
@@ -1041,11 +1043,14 @@ object MarkerIndex {
           if (modPath.isEmpty) {
             innerAttrs(h.bodyOpen + 1, stream.closeOf(h.bodyOpen, end), fileAttrs)
           }
+          val verusTop0 = verusTop
+          verusTop = modPath
           for (vi <- parseItems(start = h.bodyOpen + 1, end = stream.closeOf(h.bodyOpen, end), modPath = modPath,
             container = if (isId(h.bodyOpen - 2, "verus")) RustItemKind.Module else RustItemKind.Impl, verus = T,
             uncertain = uncertain || stream.matchIdx(h.bodyOpen) < 0, isOpen = open || canRewrite(h.attrs), inSpec = F, depth = depth + 1)) {
             items.append(vi)
           }
+          verusTop = verusTop0
         } else {
           // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
           // never presented as exact
@@ -1179,14 +1184,14 @@ object MarkerIndex {
       warnOrphans(h = h, verus = verus, heads = br.clauses, items = br.itemRanges, envelopes = br.envelopes, done = labels.toIS)
     }
     if (h.kind == RustItemKind.Fn && named) {
-      derivedOfFn(h, br, name, modPath, spanOf(start, h.end))
+      derivedOfFn(h = h, br = br, name = name, modPath = modPath, span = spanOf(start, h.end), unc = unc)
     }
     val headStart: Z = if (h.vis._2 > h.vis._1) h.vis._1 else if (h.quals.nonEmpty) h.quals(0)._1 else h.keyword
     // a constant without an initializer, or an item of another kind, has a body only for its clauses
     val hasResult = h.kind == RustItemKind.Fn || br.nodeOpt.nonEmpty || br.scopes.nonEmpty
     val base = RustItem(kind = h.kind, name = name, path = path, span = spanOf(start, h.end), nameSpanOpt = nameSpanOpt,
       vis = if (h.vis._2 > h.vis._1) textOf(h.vis._1, h.vis._2) else "", attrs = attrs.toIS, qualifiers = quals.toIS, mode = mode, publish = publish, isBroadcast = isBroadcast,
-      generics = genericsOf(h.generics), params = for (r <- h.params) yield param(r._1, r._2, verus), retOpt = retOpt, typeText = textOf(h.typ._1, h.typ._2),
+      generics = genericsOf(h.generics), genericsText = if (h.generics._2 > h.generics._1 + 2) stream.nameText(h.generics._1 + 1, h.generics._2 - 1) else "", params = for (r <- h.params) yield param(r._1, r._2, verus), retOpt = retOpt, typeText = textOf(h.typ._1, h.typ._2),
       headSpan = spanOf(headStart, if (h.bodyOpen > headStart) h.bodyOpen else if (h.init._2 > h.init._1) h.init._1 - 1 else h.end), bodySpanOpt = bodySpanOpt,
       clauses = ownClauses, innerClauses = innerClauses, fields = ISZ(), shapeOpt = if (h.kind != RustItemKind.Struct) None() else Some(shapeOf(h.bodyOpen)), variants = ISZ(),
       paths = if (h.kind == RustItemKind.GlobalLayout) ISZ() else for (p <- h.parts) yield RustPathRef(text = stream.nameText(p._1, p._2), span = spanOf(p._1, p._2)),
@@ -1195,13 +1200,13 @@ object MarkerIndex {
     // `#[verus_verify]` on an impl is for its functions, and on a module or trait for nothing in it
     val inner: B = if (h.kind == RustItemKind.Fn || h.kind == RustItemKind.Const || h.kind == RustItemKind.Static || h.kind == RustItemKind.Impl) br.inSpec else inSpec
     if (h.bodyOpen >= 0 && (h.kind == RustItemKind.Struct || h.kind == RustItemKind.Union || h.kind == RustItemKind.Enum)) {
-      return base(fields = fieldsOf(br.fields), variants = for (v <- br.variants) yield variantOf(v), children = nestedItems(br.itemRanges, base, isOpen))
+      return base(fields = fieldsOf(br.fields), variants = for (v <- br.variants) yield variantOf(v), children = nestedItems(br, base, isOpen))
     }
     // any item can have items in its clauses, its body or value, or a constant in a type
-    val nested = nestedItems(br.itemRanges, base, isOpen)
+    val nested = nestedItems(br, base, isOpen)
     h.kind match {
       case RustItemKind.Fn =>
-        collectDocIds(start, h.keyword, path)
+        collectDocIds(start, h.keyword, path, spanOf(start, h.end))
         return base(children = nested)
       case RustItemKind.Impl =>
         val selfType: String = if (h.implSelf._2 > h.implSelf._1) stream.nameText(h.implSelf._1, h.implSelf._2) else ""
@@ -1220,7 +1225,8 @@ object MarkerIndex {
         return base(children = nested ++ membersOf(h = h, close = close, path = path, verus = verus, unc = unc, isOpen = isOpen, inSpec = inner, depth = depth))
       case RustItemKind.MacroCall =>
         val open = h.name + 2
-        if (isId(h.name, "struct_with_invariants") && (verus || inSpec) && open < h.end && stream.isOpener(open)) {
+        // (unlike `seq!`, the name is no other crate's, and the macro wraps what it makes in `verus!` itself)
+        if (isId(h.name, "struct_with_invariants") && open < h.end && stream.isOpener(open)) {
           return base(children = withInvariants(h = h, open = open, modPath = modPath, unc = uncertain, isOpen = isOpen, inSpec = inSpec, depth = depth))
         }
         opaque = opaque + 1
@@ -1233,13 +1239,29 @@ object MarkerIndex {
   /** What Verus generates from the function `name` with header `h` (§5.5 `Derived`): the spec function of `dual_spec`, the
     * verified function of an attribute-form `with` (in a function with a body), and the predicate type of an atomic spec,
     * which is at the module level also for a method. */
-  def derivedOfFn(h: ItemHead, br: BodyResult, name: String, modPath: ISZ[String], span: Span): Unit = {
+  def derivedOfFn(h: ItemHead, br: BodyResult, name: String, modPath: ISZ[String], span: Span, unc: B): Unit = {
     val source = modPath :+ name
+    // a diagnostic in the tokens `[a, b)`: the part that gives a name is damaged
+    def damaged(a: Z, b: Z): B = {
+      val sp = spanOf(a, b)
+      for (d <- br.diagnostics if sp.offset <= d._1.offset && d._1.offset < sp.end) {
+        return T
+      }
+      for (d <- reporter.messages if d.isError) {
+        d.posOpt match {
+          case Some(p) => if (sp.offset <= p.offset && p.offset < sp.end) {
+            return T
+          }
+          case _ =>
+        }
+      }
+      return F
+    }
     for (a <- h.attrs; v <- RustStream.attrMacros(stream, a._1, a._2, "verus_verify") if v.open >= 0) {
       for (r <- stream.splitTop(v.open + 1, stream.closeOf(v.open, v.limit), ",") if r._2 > r._1 && isId(r._1, "dual_spec")) {
         val k = r._1
         val n: String = if (isP(k + 1, "(") && stream.nameable(k + 2)) tok(k + 2).text else st"__VERUS_SPEC_$name".render
-        derived.append(RustDerived(kind = DerivedKind.DualSpec, name = n, path = modPath :+ n, sourcePath = source, sourceSpan = span))
+        derived.append(RustDerived(kind = DerivedKind.DualSpec, name = n, path = modPath :+ n, sourcePath = source, sourceSpan = span, uncertain = unc || damaged(a._1, a._2)))
       }
     }
     var verified = F
@@ -1248,19 +1270,20 @@ object MarkerIndex {
       if (c.inAttr && w == "with" && h.bodyOpen >= 0 && !verified) {
         verified = T
         val n = st"_VERUS_VERIFIED_$name".render
-        derived.append(RustDerived(kind = DerivedKind.VerifiedFunction, name = n, path = modPath :+ n, sourcePath = source, sourceSpan = span))
+        derived.append(RustDerived(kind = DerivedKind.VerifiedFunction, name = n, path = modPath :+ n, sourcePath = source, sourceSpan = span, uncertain = unc))
       }
       if (!c.inAttr && w == "atomically") {
         var n = st"${RustItemParser.pascalCase(name)}AtomicUpdatePredicate".render
         for (q <- c.parts if isId(q.keyword, "type")) {
           n = textOf(q.entry.first, q.entry.end)
         }
-        // (the module around a method's impl)
-        var m = modPath
-        while (m.nonEmpty && ops.StringOps(m(m.size - 1)).startsWith("<")) {
-          m = ops.ISZOps(m).dropRight(1)
-        }
-        derived.append(RustDerived(kind = DerivedKind.AtomicPredicate, name = n, path = m :+ n, sourcePath = source, sourceSpan = span))
+        // (the clause with its `{ … }`, also when nothing in it could be parsed)
+        val ce0 = clauseEnd(c)
+        val ce: Z = if (isP(ce0, ")")) ce0 + 1 else ce0
+        val atomicEnd: Z = if (isP(ce, "{") && ce != h.bodyOpen) stream.closeOf(ce, h.end) + 1 else ce
+        // (at the top of the `verus!` invocation, `additional_items`, also for a method or a function in a module)
+        derived.append(RustDerived(kind = DerivedKind.AtomicPredicate, name = n, path = verusTop :+ n, sourcePath = source, sourceSpan = span,
+          uncertain = unc || damaged(c.keyword, atomicEnd)))
       }
     }
   }
@@ -1271,8 +1294,13 @@ object MarkerIndex {
   def withInvariants(h: ItemHead, open: Z, modPath: ISZ[String], unc: B, isOpen: B, inSpec: B, depth: Z): ISZ[RustItem] = {
     val r = parseItems(start = open + 1, end = stream.closeOf(open, h.end), modPath = modPath, container = RustItemKind.MacroCall, verus = T,
       uncertain = unc || stream.matchIdx(open) < 0, isOpen = isOpen, inSpec = inSpec, depth = depth + 1)
-    if (!(r.size == 2 && r(0).kind == RustItemKind.Struct && r(1).kind == RustItemKind.Fn)) {
+    val shaped = r.size == 2 && r(0).kind == RustItemKind.Struct && r(1).kind == RustItemKind.Fn
+    if (!shaped) {
       error(h.name, "struct_with_invariants holds a struct and then a spec function")
+      // (what is there cannot be told for sure: the function's path, for one, depends on the struct)
+      return for (x <- r) yield x(uncertain = T)
+    } else if (r(0).shapeOpt != Some(RustShape.Struct)) {
+      error(h.name, "The struct of struct_with_invariants has named fields")
     } else if (r(1).mode != "spec") {
       error(h.name, "The function of struct_with_invariants is a spec function")
     } else if (r(1).params.isEmpty || !ops.StringOps(r(1).params(0).patternText).endsWith("self")) {
@@ -1283,14 +1311,15 @@ object MarkerIndex {
       val s = r(0)
       for (f <- s.fields) {
         val n = st"FieldType_${s.name}_${f.name}".render
-        derived.append(RustDerived(kind = DerivedKind.FieldTypeAlias, name = n, path = modPath :+ n, sourcePath = s.path, sourceSpan = s.span))
+        derived.append(RustDerived(kind = DerivedKind.FieldTypeAlias, name = n, path = modPath :+ n, sourcePath = s.path, sourceSpan = s.span, uncertain = s.uncertain))
       }
       if (r.size >= 2) {
         r(1).body match {
           case Some(b) =>
             for (k <- b.invariantFields) {
               val n = st"InvariantPredicate_auto_${s.name}_${tok(k).text}".render
-              derived.append(RustDerived(kind = DerivedKind.InvariantPredicate, name = n, path = modPath :+ n, sourcePath = s.path, sourceSpan = s.span))
+              derived.append(RustDerived(kind = DerivedKind.InvariantPredicate, name = n, path = modPath :+ n, sourcePath = s.path, sourceSpan = s.span,
+                uncertain = s.uncertain || r(1).uncertain))
             }
           case _ =>
         }
@@ -1497,10 +1526,13 @@ object MarkerIndex {
 
   /** the items in `ranges`: the range, the nesting around it, whether it is Verus code, and whether `proof_with!` has an
     * effect there (`RustBodyParser.inSpec`), as the body parser found them */
-  def nestedItems(ranges: ISZ[(Z, Z, Z, B, B)], base: RustItem, isOpen: B): ISZ[RustItem] = {
+  def nestedItems(br: BodyResult, base: RustItem, isOpen: B): ISZ[RustItem] = {
     val nested = Buffer.create[RustItem]()
-    for (r <- ranges) {
-      for (ni <- parseItems(start = r._1, end = r._2, modPath = base.path, container = RustItemKind.Fn, verus = r._4, uncertain = base.uncertain, isOpen = isOpen,
+    val damagedStarts = HashSSet.empty[Z] ++ br.damagedItems
+    for (r <- br.itemRanges) {
+      // (after a damaged prefix that held a qualifier, as `afterDamage` at item level)
+      val damaged = damagedStarts.contains(r._1)
+      for (ni <- parseItems(start = r._1, end = r._2, modPath = base.path, container = RustItemKind.Fn, verus = r._4, uncertain = base.uncertain || damaged, isOpen = isOpen,
         inSpec = r._5, depth = r._3)) {
         nested.append(ni)
       }
