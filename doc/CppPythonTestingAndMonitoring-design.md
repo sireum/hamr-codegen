@@ -292,6 +292,61 @@ extension to arsit and the C core together (D25), so the oracle stays.
 Every value is an explicit parameter, so the predicates are pure. Each returns a verdict, the
 failing clause's identity, and any evaluation error.
 
+**As built (milestone 1, steps 2 and 3; 2026-12-18).**
+
+- **Lowering.** Not a generalized `SlangExpUtil` C target, as first planned. A separate pipeline
+  is driven by the resolver's typed expressions:
+  - a normalizer (`GumboCNorm`) maps each operator, conversion, index helper, port read and
+    function call to a closed set of semantic operations by resolved type;
+  - an emitter (`GumboCEmit`) writes A-normal-form C over the semantics runtime;
+  - a generator (`GumboCGen`) assembles arsit's predicate set.
+
+  `SlangExpUtil`'s C target still serves R2U2.
+- **Files.** Per model:
+  - `hamr_gumbox_types.h` (the portable types);
+  - `hamr_gumbox_invariants.{h,c}` (`hamr_gx_D_Inv_<T>` and `hamr_gx_D_Inv_Guard_<T>`, recursive);
+  - `hamr_gumbox.hpp` and `hamr_gumbox_invariants.hpp`.
+
+  Per thread, `gx_<thread path>_gumbox.{h,c,hpp}`.
+  - Each generation reports a summary: threads with contracts (predicates, clauses), and threads
+    without them and why.
+  - A thread with any generation error gets no files, since a partial aggregate would weaken its
+    contract silently. So does every thread when the types header has errors.
+- **Predicates.**
+  - **Names and order.** arsit's names, conditions, parameters (arsit's symbol-kind and name order)
+    and aggregate order, prefixed per thread; `initialize_IEP_Post` is spelled correctly
+    (section 9).
+  - **Parameters.** A scalar by value, a record, array or String as `const T *`, an event's
+    presence flag before its payload.
+  - **Pre/post containers.** `<prefix>_PreState_Container_PS` and `_PostState_Container_PS`, with
+    container-taking wrappers.
+  - **Entry.** Each public predicate validates the values it reads (enum ranges, Strings), then
+    calls an unvalidated form that aggregates share.
+  - **Absent payloads.** Never read: wrappers pass 0 for an absent scalar payload.
+  - **Caller obligation.** A present record, array or String pointer must point to a value
+    (documented in each header).
+- **Result** (`hamr_gx_result`): the verdict; the first false clause, else the clause whose
+  evaluation failed; the error kind; its site; the first NaN observation's clause and site.
+  - **Clause identity** is a pointer to a generated descriptor (owner, kind, id), which also points
+    at its file's site tables: each site's kind, model file (no directory), line, column and what
+    fails there. The C++ `describe` renders it, for example "invariant quotient of GumboC::Div_i
+    failed: integer division or remainder by zero at GumboC.sysml:60:21 (/ by zero)".
+  - **Error kinds:** `DIV_BY_ZERO`, `Z_LIMIT` (the 64-bit limit), `TYPE_RANGE`, `CONVERSION_RANGE`,
+    `INDEX_RANGE`, `ABSENT_EVENT`, and `INVALID_INPUT` (C only, section 9).
+  - **Aggregates** evaluate their constituents in arsit's order, continue after a false one and
+    stop at the first error, as Slang's eager `&` over `val` bindings does.
+- **C++ facade.** One namespace per thread, the predicates under arsit's names; references for
+  aggregates, `std::optional` for event payloads. A `Result` class, clause constants, the
+  containers, and `describe`, whose site lookups are C++ inline functions (one definition across
+  translation units).
+- **Generation errors.**
+  - **Names.** C names defined twice: thread prefixes equal ignoring case; a type named like
+    another's `_has_nan` helper; a clause id `X` beside `X_u`.
+  - **Functions.** A recursive GUMBO function, or one outside the profile.
+  - **Profile.** A clause outside the profile.
+
+  Every error is positioned, including the emitter's own.
+
 **Semantics: Slang's** (user decision). The reference is the JVM evaluation of the same GUMBO, and
 **resolved typing drives lowering**. GclResolver types expressions with Slang's type checker: bare
 integer literals are `Z`, and mixed widths are rejected unless converted explicitly. C's implicit
@@ -980,6 +1035,23 @@ Microkit C components keep the Microkit test scheduler for system testing.
   conforming fixtures pass, deliberate violations fail with the expected clause, and expected
   rejections are rejected.
 - Slang conformance and codec round trips (section 1, section 3), from milestone 1.
+  - **Expression conformance (step 2).** An oracle interprets each resolved clause with the Slang
+    runtime's own operations, on edge-dense inputs, against the emitted C (three builds:
+    C11 under UBSan, portable C11, C++17 -O2).
+  - **Predicate conformance against arsit (step 3).** The test generates arsit's JVM project,
+    compiles it against the working tree's runtime (its project pins an older JitPack runtime, see
+    "Open items"), loads it child-first, and calls every GumboX predicate by reflection.
+    - **Signatures.** Predicates, parameters, aggregate order and invariant parts are compared by
+      parsing arsit's source with Slang's parser.
+    - **Behaviour.** Every C predicate, wrapper and public invariant runs on the same inputs:
+      verdicts, error kinds, and the attributed clause, checked leaf by leaf against arsit's own
+      constituents.
+    - **Excuses.** A `Z_LIMIT` is excused only where arsit's evaluation reaches that clause and
+      the expression oracle finds the value left int64_t at C's site; a NaN observation excuses
+      nothing.
+    - **Coverage.** A clause-directed search makes every clause under every aggregate the
+      attributed one, and every clause both true and false. Exceptions are declared per model
+      with reasons: constant clauses, infeasible pairs, the oracle model's contradictory assumes.
 - The runtime fixes get tests: an event is not seen twice, initialization outputs arrive (C++,
   Python, micro-ROS), production sporadic dispatch is unchanged, and a micro-ROS port whose type
   contains a `String` or an unbounded array gets the diagnostic.
@@ -1199,6 +1271,17 @@ and feasibility check.
   no getters, and the handler gets its own event as its argument (ART's API can read them all).
 - Crashes, and failures found by the plain-C runner, get unminimized replay.
 - Lax nodes (which ART does not have) run their callbacks at their slots, not on arrival.
+- The C GUMBOX against arsit's GumboX:
+  - **Invariants nobody uses.** A datatype with an invariant gets one in C even if no thread uses
+    it; arsit emits none. GumboCOracle checks those.
+  - **Spelling.** `initialize_IEP_Post`, where arsit has `inititialize_IEP_Post`.
+  - **Array size.** A fixed array's size check is always true in C (the struct has the
+    dimension), so it is not a clause.
+  - **`INVALID_INPUT`** is a C-only error: a caller's value outside its type, which a Slang value
+    cannot be.
+  - **Recursion.** A recursive GUMBO function is a generation error: its C stack would be
+    unbounded.
+  - **Devices** have no C GUMBOX yet: a warning (see "Open items").
 - A composed sporadic thread's skipped slot fires no transition, and a completion whose
   transition is not enabled is reported as out of order (D18). The Microkit observer is the
   reference for compositions, not ART, which has none; the out-of-order rule is stricter than the
@@ -1614,13 +1697,34 @@ the checks that read it.
    - an rclcpp node inside a Python process alongside rclpy, driven and torn down through a real
      extension module (found: teardown before interpreter exit is required).
 1. **Contract core.** arsit CEP-Post fix. Type profile, semantics and the operation table,
-   generalized `C` target, C GUMBOX + C++ facade (invariants and handler guarantees included;
+   C lowering (built as a separate normalizer and emitter, not a generalized `C` target: section
+   1, "As built"), C GUMBOX + C++ facade (invariants and handler guarantees included;
    the handler-scope warning),
    container JSON codec with `floatBits`, Slang conformance and codec round-trip tests
    (including a failure that depends on two NaNs with different bits, replayed exactly), with
    conformance cases for array indexing through the generated index-helper calls (in and out of
    range), `z8`/`n8`/`u1` literals and a non-wrapped `u9` with their range checks, a wrapped
    `u8`/`u16` beside them, and signed Character intermediates such as `(~x) < x`.
+
+   **Status (2026-12-18).**
+   - **Done.** Step 1, the semantics runtime and its conformance test. Step 2, the generator: the
+     portable types, recursive invariants (arsit extended too), lowering, predicates, the C++
+     facade, diagnostics; closed after five Codex reviews.
+   - **Nearly done.** Step 3, predicate conformance against arsit (section 7) on four models and
+     an acceptance model, `GumboC/conform`. The acceptance model covers:
+     - indexing in and out of range;
+     - `z8`/`n8`/`u1` literals and non-wrapped `u9` beside wrapped `u8`/`u16`;
+     - `(~ch) < ch`;
+     - eager implication with an error in its consequent;
+     - the element order of two different errors;
+     - signed zero and NaN payloads by bits;
+     - a handler-only thread.
+
+     Overflowing `u1`/`n8` arithmetic is not yet a case. Codex's step-3 findings are fixed,
+     uncommitted.
+   - **Not started.** Step 4, the container JSON codec with `floatBits`, and the replay of a
+     failure that depends on two NaNs with different bits.
+   - Everything is committed locally, unpushed.
 2. **C++ test mode** and the event and initialization fixes; dispatch operations; library split;
    test API. It starts by recording today's C++ sporadic dispatch (pending A and B; two arrivals
    on one port giving one invocation and one early exit), so the refactored production path is
@@ -1760,3 +1864,24 @@ Also two discrepancies in the Microkit runtime monitor generated by
 | D28 | Rust GUMBOX arithmetic | Slang semantics (`wrapping_*`, helpers, checked `i64` `Z`, evaluation errors instead of panics); Rust's operators as today | **decided (user, 2026-12-11):** Slang semantics, tested by a Rust conformance test |
 | D29 | Binary-level assurance for verified C components | source-level proofs only (documented); a CompCert build offered for verified components; translation validation of the GCC/Clang output | source-level first; CompCert as an option once 11b works |
 | D30 | Arithmetic in the GUMBO → Verus specifications | align with Slang (per-operation wrapping, truncating division and remainder, explicit definedness, numeric bitwise operators), keeping the executable/specification bindings sound; leave it, documenting that Verus proves a mathematical reading | **known mismatch (2026-12-14), to fix:** align, with D28 where the bindings require it, at the latest before 11b |
+| D31 | The Slang runtime of arsit's generated JVM projects | its pinned JitPack runtime (6644fd93 today, without milestone 1's runtime fixes: conversion maxima, the N64 maximum, `U32.toU17`..`toU31`, a Z product no longer zero when it wraps to zero), so a generated JVM GumboX can disagree with the C GUMBOX; bump the pin with each release; generate against the generating sireum's runtime | open (raised in step 3, whose conformance test compiles against the working tree's runtime) |
+| D32 | C GUMBOX for devices | none (a warning, today); devices as threads, as arsit's GumboX covers them | open |
+
+### Open items (raised in milestone 1)
+
+- **D31.** arsit's generated JVM projects run an older Slang runtime than the C GUMBOX's semantics.
+- **D32.** Devices get no C GUMBOX contracts yet.
+- **Microkit component names.** Thread paths that join alike (`a_b.t`, `a.b_t`) both become
+  component `a_b_t`. Pre-existing; the C GUMBOX rejects such paths for its own files.
+- **The OMG SysML v2 pilot rejects a `part` typed by an enumeration**, where today's front end
+  accepts it. `attribute` is accepted by both; the GumboC main model was changed, and others may
+  need the same.
+- **The installed sireum predates milestone 1's resolver fixes** (indexing in datatype invariants,
+  among others): until it is rebuilt, such models' AIR comes from the in-tree front end.
+- **Conformance cases still to add:** overflowing `u1`/`n8` arithmetic.
+- **Deferred.** The comparison of the Rust GUMBOX's `Z` errors with the C core's (milestone 7 and
+  the Rust milestones); a generated conformance driver, since step 3's is a test.
+- **Accepted limitations of the C GUMBOX:**
+  - aggregate `===`/`=!=` are rejected at generation;
+  - when two elements of an array fail the same clause with the same error kind, which ran first
+    cannot be observed.
