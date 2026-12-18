@@ -11,8 +11,9 @@ import org.omg.sysml.interactive.SysMLInteractive;
 
 /**
  * Checks one HAMR SysML model directory with the OMG SysML v2 pilot implementation: loads the pilot's
- * standard library, the AADL libraries (sysml-aadl-libraries) and the model's .sysml files, validates the
- * model's files as the pilot does, prints each error, and exits with 1 if there is any.
+ * standard library, the AADL libraries (sysml-aadl-libraries) and the model's .sysml and .kerml files,
+ * validates the model's files as the pilot does, prints each error, and exits with 1 if there is any, or with
+ * 2 if the directory has no such file.
  *
  *   java -cp <jupyter-sysml-kernel-*-all.jar> PilotCheck.java <sysml.library> <sysml-aadl-libraries> <model dir>
  *
@@ -21,9 +22,11 @@ import org.omg.sysml.interactive.SysMLInteractive;
  */
 public class PilotCheck {
 
-  static List<Path> sysmlFiles(Path dir) throws Exception {
+  /** The .sysml and .kerml files in dir and below. */
+  static List<Path> modelFiles(Path dir) throws Exception {
     try (Stream<Path> w = Files.walk(dir, FileVisitOption.FOLLOW_LINKS)) {
-      return w.filter(p -> p.toString().endsWith(".sysml")).sorted().toList();
+      return w.filter(p -> Files.isRegularFile(p) && (p.toString().endsWith(".sysml") || p.toString().endsWith(".kerml")))
+              .sorted().toList();
     }
   }
 
@@ -32,9 +35,14 @@ public class PilotCheck {
     SysMLInteractive pilot = SysMLInteractive.createInstance();
     pilot.setVerbose(false);
     pilot.loadLibrary(library.toString());
-    for (Path f : sysmlFiles(aadl)) pilot.getResource(f.toRealPath().toString());
+    for (Path f : modelFiles(aadl)) pilot.getResource(f.toRealPath().toString());
+    List<Path> files = modelFiles(model);
+    if (files.isEmpty()) {
+      System.out.println("  no .sysml or .kerml file in " + model);
+      System.exit(2);
+    }
     List<Resource> models = new ArrayList<>();
-    for (Path f : sysmlFiles(model)) models.add(pilot.getResource(f.toRealPath().toString()));
+    for (Path f : files) models.add(pilot.getResource(f.toRealPath().toString()));
     int errors = 0, warnings = 0;
     for (Resource r : models) {
       IResourceValidator v = ((XtextResource) r).getResourceServiceProvider().getResourceValidator();
