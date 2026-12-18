@@ -362,6 +362,24 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   was 44% at first: `primary` had grown past 8,000 bytes of bytecode, above which HotSpot never compiles a method.
   It is split now, and a test keeps every parser method below 7,500 bytes.
 
+## Open items (2026-12-18)
+
+Before Phase 2 closes:
+- Paired fixtures of the two forms for closures, constants, and calls, compared through `symbolAt` and the other
+  lookups too (there are pairs for function clauses and loops only).
+- The mapping of each production of inventory §4.A–§4.J to what checks it independently (exit criterion).
+- Step 11's recorded run of the corpus and the oracle, and a Codex review of everything since p5 on a fresh snapshot:
+  Codex has not seen steps 9 and 10, the fixes of Claude review p6, or the oracle.
+
+Known and accepted, unless the owner decides otherwise:
+- `VERUS_UNERASED_PROXY__<name>`, which Verus generates for every attribute-form `const fn` with `verus_spec`
+  (`attr_rewrite.rs:834-839, 1206-1225`), is not recorded among the derived names; §5.5 does not list it.
+- The Pascal case of the atomic predicate type is ASCII only (`ñandu_x` gives `ñanduX`, Verus `ÑanduX`).
+- `verus_spec` in a `cfg_attr` is read whatever the condition; Verus drops it when the condition is false.
+
+For Phase 3: `getImpl`'s matching choices (review p6 entry above); `RustDerived.uncertain` and `GumboDocId.ownerSpan`
+are what a guarded lookup needs.
+
 ## Steps
 
 1. **The design changes above.** The Phase 1 tests stay as they are. The comparisons with the oracle change
@@ -442,6 +460,32 @@ The oracle cannot see everything the exit criterion claims yet; it gains, in thi
   `proof_fn` type with a type argument and options, a named return in a `spec_fn` type). Such rules are in
   the inventory's context column; each gets a negative fixture from the cited line, because the oracle
   cannot see them.
+
+**Oracle extended (2026-12-18).** `orc5` (review archive, `phase2-tools/oracle/`) is the resolver of `orc3` (the
+reviewer's, on `syn` and `verus_syn`) with what it could not see:
+- *The attribute form*, read as Verus reads it (`attr_rewrite.rs`): `verus_spec` on functions, closures, constants,
+  and statics with `SignatureSpecAttr`, on loops with `LoopSpec`, and on calls and `let`s with `WithSpecOnExpr`, also
+  inside `cfg_attr`; `proof_with!` for the next statement, `proof!`, and `proof_decl!` (its `let`s and macros stay in the
+  block around). The inputs of a function's `with` are parameters and its outputs join the return pattern
+  (`take_sig_with_spec`); on a `let`, `Ghost(x)` and `Tracked(x)` in the results declare `x` (`rewrite_exe_pat`).
+- *The macros with Verus code*, with the parsers of `builtin_macros` copied unchanged (`CalcInput`, `AG`, `SDI` and
+  `InvariantDecl`), and the shapes of vstd's `macro_rules!` for the collections, `assert_*_equal!`,
+  `assert_by_contradiction!`, and the invariant and atomic-update macros. Names, modes, and scopes follow the expansions:
+  `let ghost` for `prev`, `next`, and `ret`, `let tracked (mut perm, mut g)`, `let (guard, mut x)` for an opened invariant,
+  and `output_invariant` for `struct_with_invariants!`, whose predicate has no `self`.
+
+The comparison is a test now (`RustParserSpikeTest`, skipped unless `parsers.oracle` names the dumps): bindings (name,
+kind, mutability, mode), clause entries with the `when` and `via` parts, and what each name use sees and resolves to. On
+the 6,958 files of the HAMR models, 3,992 of the Verus repository and its vstd copies, and the 289 small programs of steps
+8 and 9 that Verus accepts, it compares 409,408 bindings, 100,119 entries, and 927,431 name uses. All agree but in one
+rustc file whose `box` patterns `syn` keeps as tokens. What it does not compare: the names of `with`, `by`, and
+`atomically (au)`, which are entries here and bindings there; a constant's clauses other than `ensures`, which Verus
+parses and ignores; and `cfg_attr` conditions, which neither evaluates.
+
+Found by it: our `proof_decl!(…)` missed a `let` right after its parenthesis (fixed). Found in the oracle, against Verus
+at the pin: `orc3` hid a function's `with` inputs from its body, and let a closure's body see its atomic update, which
+Verus does not ("cannot find value"). Before the extension, the oracle had no view of 96 macro binders and 82 other
+bindings in the Verus repository, all inside those macros.
 
 The deletion grid (`RustParserUnitTest`) must grow with each step: each new construct is added both as a
 damaged item and as the item or statement after one. (Steps 1–5 had not done so; the review's fixes did.)

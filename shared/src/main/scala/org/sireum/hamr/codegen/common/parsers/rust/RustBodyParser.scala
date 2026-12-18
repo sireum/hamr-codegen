@@ -1597,7 +1597,8 @@ object RustBodyParser {
       var k = open + 1
       while (k < close) {
         val first = stream.attrsEnd(k, close)
-        val isLet = stream.beginsLet(first)
+        // (also right after the opening parenthesis of `proof_decl!(let ghost x = …;)`)
+        val isLet = isId(first, "let") && (first == open + 1 || stream.beginsLet(first))
         if (isLet && !((isId(first + 1, "ghost") || isId(first + 1, "tracked")) && !isP(first + 2, "::"))) {
           error(first, "A 'let' in proof_decl is 'let ghost' or 'let tracked'")
         }
