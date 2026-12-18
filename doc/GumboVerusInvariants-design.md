@@ -437,7 +437,14 @@ invariants.
   deferred until verus-lang/verus#3583 is fixed.
 - **O3 (2026-12-18): AADL output-data-port initialization is enforced.** Per-port `<p>_put` ghost
   flags, and a generated `initialize` `ensures` for every output data port (§6.3, O3). Builds on
-  O1's `Ports`.
+  O1's `Ports`. Reviewed by Codex (`codex-o3-review.md`). Also decided:
+  - C producers are held to the rule by a Frama-C proof, once the GUMBO-to-C translation (another
+    session) lands. A boot-time check in the C bridge may be added later.
+  - A startup barrier: no component enters its compute phase until every component has exited
+    its initialize phase. A fault in `initialize` is not an exit.
+  - The requirement that a consumer's first `get` on an incoming data port returns a value its
+    producer put. How to discharge parts of it is still OPEN (§6.3, O3: unconnected inputs, a
+    first read that fails to dequeue, VM producers), as are the `initialize` stubs.
 
 ### 6.2 Q5: data invariants as preconditions of GUMBO library functions (DECIDED 2026-12-18: (b), see O10)
 
@@ -604,19 +611,53 @@ hold:
   - Or drop the caller-supplied `Ghost` parameter, so the ghost/actual link is established by
     the trusted bridge, not chosen by the caller.
   - Affects today's integration assumes too.
-- **O3 (P1, W3). First received value. DECIDED 2026-12-18:** enforce AADL's rule that a
-  component initializes every **output data port** in its initialize entry point.
-  - **Why it's enough.** With the setter `requires` (D-Inv and `I_Guar`), the value each
-    producer puts during initialization satisfies the invariants. The consumer's first `get`
-    dequeues that value, so the C retained payload's zero initializer is never observed.
-  - **Phase ordering this relies on** (read from Isolette's generated Microkit code;
-    to confirm):
-    - Each component PD and its MON share a domain; `init()` calls `<comp>_initialize()`.
-    - The MON's `init()` only notifies the pacer, and compute is dispatched only when the pacer
-      notifies the MON back. That needs a pacer slot and then the component's next domain slot.
-    - So every component's first compute falls in the second hyperperiod or later. The first
-      hyperperiod serves as the initialization phase.
-    - Condition: each `init()` finishes within its domain's first slot.
+- **O3 (P1, W3). First received value. DECIDED 2026-12-18 except the stubs and parts of the
+  first-get guarantee (OPEN, below):** enforce AADL's rule that a component initializes every
+  **output data port** in its initialize entry point.
+  - **What it gives.** With the setter `requires` (D-Inv and `I_Guar`), the value each
+    producer puts during initialization satisfies the invariants.
+  - **First-get guarantee. Requirement DECIDED 2026-12-18:** a consumer's first `get` on an
+    incoming data port must return a value that port's producer put. A put alone doesn't give
+    that (Codex O3 review, `codex-o3-review.md`, P1): the data getter returns its retained
+    payload, initially zero, whenever dequeue fails (`QueueTemplate.scala` ~300). The guarantee
+    is the conjunction of these obligations; how to discharge some of them is still OPEN:
+    1. **The producer puts in `initialize`.** Verus for Rust, Frama-C for C (below). VM
+       components: OPEN (below).
+    2. **Every initialize finishes before any compute.** The startup barrier (below).
+    3. **No component gets before the barrier.** Rust already can't: the initialization
+       phase type implements the put capability but not the get one (`CRustApiPlugin` ~269).
+       C: the Frama-C contract of `initialize` must rule out calls to the getters (PROPOSED).
+    4. **Every incoming data port has a producer.** Unconnected data inputs have none. OPEN:
+       reject them in the linter, or require an initial value in the model.
+    5. **The first dequeue succeeds.** It fails when the consumer's representation check
+       rejects the value (`QueueTemplate.scala` ~760) or when the read is incoherent (~883).
+       The producer must put only valid representations: Rust's types give that, and for C the
+       Frama-C proof must cover it. Whether a first read can be incoherent under the schedules
+       (the producer can't be writing during the barrier-ordered first read) is OPEN; show it,
+       or have the getter retry.
+    6. Optional run-time backstop, not a proof: a per-in-port "received" flag in the bridge,
+       with the getter reporting a read before the first successful receive.
+
+    For D-Inv, the value must also satisfy the invariant, which the producer's setter
+    `requires` (Rust) or Frama-C contract (C) gives.
+  - **Startup barrier. DECIDED 2026-12-18:** no component enters its compute phase until every
+    component has exited its initialize phase.
+    - Each bridge signals once `<comp>_initialize()` has returned. The scheduler dispatches no
+      compute until it has every component's signal.
+    - Today (Codex checked the generators):
+      - **Domain scheduler: no barrier.** The MON's `init()` notifies the pacer without
+        waiting for its child, and compute starts in the component's next domain slot. The
+        ordering holds only if each `init()` finishes within its domain's first slot. Needs
+        the child → MON → pacer signal and a pacer that waits for all of them.
+      - **MCS: nearly there.** The scheduler already waits for each thread's "initialized"
+        signal (`SystemDescriptionProvider_MCS` ~946). But with `HAMR_MON_FAULTED_COMPLETES`,
+        which the user-land monitor variant turns on, the MON sends that signal for a thread
+        that faulted while initializing (`CComponentPlugin_MCS` ~409). A fault is not an exit:
+        the barrier must count only real returns from `initialize`.
+      - **Test scheduler:** waits for readiness and clears the MON flags; check it against the
+        rule.
+    - Consequence: a component whose `initialize` faults never exits it, so no component
+      computes. The MON's fault handler already names the thread.
   - **Enforcement in Verus (Rust components).**
     - `Ports` (O1's design) gets `pub ghost <p>_put: bool` per output data port.
     - `init_api()` sets the flags to `false`, and `put_<p>` sets `<p>_put = true`.
@@ -625,12 +666,58 @@ hold:
       GUMBO contracts.
     - Event and event data ports are exempt: they hold no value between dispatches.
     - The flags are visible through the read-only `Deref` and can't be set any other way (O1).
+    - Checked by Codex with O1 probe 4 extended by an `x_put` flag: `ensures final(api).x_put`
+      verifies, compute preservation still verifies, and setting the flag without a put is
+      rejected (proof-block write, fabricated `Ports`, second handle, `Copy`, private raw put).
+    - **Frame clauses.** Every other API method must `ensures` that it leaves each flag
+      unchanged. Without that on `put_y`, the `x_put` postcondition fails. The frame generator
+      (`CRustApiUtil` ~325) lists only the port-value fields today.
+    - The `ensures` goes on both initialize-contract paths, including the no-GUMBO placeholder
+      (`GumboRustPlugin` ~1036).
+    - Only application output data ports get flags. The synthetic state-variable output ports
+      are excluded from the application API and published by generated hooks.
+    - That a ghost flag means a real C put still rests on the trusted raw bridge.
     - This formalizes the gap the Isolette MMI developer note describes ("HAMR infrastructure
       ... requires that all output data ports are initialized. This is not currently
       formalizable in the GUMBO", `thermostat_mt_mmi_mmi_app.rs` ~39).
-  - **C/C++ producers.** Verus doesn't cover them. A generated C wrapper could check per-port
-    "written" flags after the user's initialize and report a missing one (optional, like the
-    GUMBOX checks).
+  - **C producers. DECIDED 2026-12-18: a static proof with Frama-C.** Another session is
+    translating GUMBO to C contracts. Once that lands, the generated C `initialize` contract
+    requires a put on every application output data port, and Frama-C proves it, as Verus does
+    for Rust. It also carries obligations 3 and 5 of the first-get guarantee for C (no gets in
+    `initialize`, only valid representations put). This step waits for the GUMBO-to-C work.
+    - **Possible future addition: a boot-time check in the C bridge**, e.g. for C components
+      that aren't run through Frama-C. Sketch:
+      - one `static bool <p>_written = false;` per application output data port, set by the
+        bridge's `put_<p>` after all its enqueue entries (`CComponentPlugin_DomainScheduler`,
+        `CComponentPlugin_MCS`);
+      - right after `<comp>_initialize();` and before the barrier signal, `init()` reports every
+        unset flag by thread and port, and then fails startup.
+      - Codex (`codex-o3-review.md`, P2) on where it would go: `QueueTemplate`'s `isEventPort`
+        can't tell data from event data ports, so pass the data-port kind in explicitly. The
+        state-variable ports replace `put_<p>` (`StateVarPortsPlugin` ~263), so a flag added in
+        `QueueTemplate` alone would be lost there. The user-land scheduler's own puts are not
+        application ports.
+      - It would only detect a missing put at boot, not prove the rule.
+  - **Generated `initialize` stubs. OPEN (2026-12-18).** Today the C stub only prints and the
+    Rust stub only logs, so every newly generated component with an output data port fails the
+    rule (Rust components fail Verus). Options:
+    - the stub puts a value with a TODO comment: the Q3 witness default for Rust (§4.2a), a zero
+      value for C. Visible in an editable file, unlike the rejected payload seeding below.
+    - Codex (P2) prefers no put: a TODO per port, and generated puts only where the model gives
+      explicit initial values. A default put lets a developer who never chose an initial value
+      pass O3. The witness satisfies D-Inv but not necessarily `I_Guar` or the intended initial
+      state, and a C zero not even D-Inv. Example: the C structs/arrays producer's `initialize`
+      is empty (`producer_producer_user.c` ~5).
+  - **VM components** (Codex, P2). `VmUser`'s `initialize` starts the guest and returns
+    without putting anything, so returning from it doesn't mean the guest has put its outputs.
+    They need explicit initial values put by the VMM, or a guest-ready protocol. Don't exempt
+    them silently.
+  - **System verification** (§7 step 6; Codex, P2). Report each connection as statically
+    proven, checked at run time, or assumed. Mark VM and non-Verus Rust producers as unverified
+    unless otherwise discharged, and C producers too until the Frama-C step lands. Count every
+    writer, including the test
+    controller's direct enqueues (`TestSchedulerPlugin` ~798), which skip the producer's put.
+    A boot check or a logging monitor is not a producer guarantee.
   - **Existing models break.** A scan of INSPECTA's `hamr/microkit/crates` found two Rust
     components that don't put an output data port in `initialize`:
     - `isolette/.../thermostat_rt_drf_drf`: `internal_failure`;
@@ -783,11 +870,29 @@ Part A design:
 
      The goldens change, and you need to see the diffs before they are accepted.
    - **0c. O3 output-data-port initialization** (decided design, §6.3), after 0b:
-     - the `<p>_put` ghost flags and the generated `initialize` `ensures`;
-     - confirm the phase ordering on a real run;
-     - scan all INSPECTA Rust models (`microkit`, `microkit_mcs`, `microkit_sysml`), and fix or
-       ask about the components that don't initialize their output data ports (known so far:
-       Isolette `drf`, `dmf` `internal_failure`).
+     - the `<p>_put` ghost flags on application output data ports, the frame clauses that keep
+       each flag unchanged in every other API method, and the generated `initialize` `ensures`
+       on both contract paths (with and without GUMBO);
+     - the startup barrier: each bridge signals once `<comp>_initialize()` returns, and no
+       compute is dispatched before every signal is in. New for the domain scheduler (MON and
+       pacer); for MCS, stop counting the MON's fault-completion signal as an exit; check the
+       user-land and test schedulers;
+     - confirm the ordering on a real run, under both the domain scheduler and MCS;
+     - scan all INSPECTA models (`microkit`, `microkit_mcs`, `microkit_sysml`), Rust and C
+       components alike, and fix or ask about the components that don't initialize their output
+       data ports (known so far: Isolette `drf`, `dmf` `internal_failure`; the C components
+       weren't scanned yet).
+
+     Not in 0c: C producers (a Frama-C proof, after the GUMBO-to-C translation lands; §6.3,
+     O3), and the still OPEN items: the `initialize` stubs, unconnected data inputs, a first
+     read that fails to dequeue, and VM components.
+
+     Verify:
+     - the goldens change for every Rust component with an output data port and for the
+       scheduler/MON code; show the diffs first;
+     - negative tests: a Rust component that skips one output data port in `initialize`, and an
+       API method whose frame clause drops another port's flag; Verus rejects both;
+     - a run in which one component's `initialize` is slow or faults: no component computes.
 1. Predicates: generation in `GumboRustPlugin.handle` (replacing the TODO warning), `data_inv`
    crate, spec + safe exec checkers (O6), `this` normalization (O5), composition, Option guard.
 2. Witness defaults (O8): the constant in `data`, `Default` `ensures`, lemma in `data_inv`, both
