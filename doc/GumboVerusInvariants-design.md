@@ -424,7 +424,7 @@ invariants.
   - The phase types become non-copyable.
   - The low-level functions become private, with one private seal per capability.
   - The trusted raw getter gets a precondition on its ghost argument.
-  - This also closes O1b and the O2 exploit. It ships as its own change, before the invariant
+  - This also closes O1b and O2 (§6.3). It ships as its own change, before the invariant
     work, because it hardens today's integration guarantees as well.
 - **O10 / Q5 (2026-12-18): option (b), verified exec library functions, with the common
   contract-crate layout** (§6.3, O10, "Layout for (b)"). It includes all of Codex's
@@ -607,14 +607,21 @@ hold:
       - What stays trusted is the dispatch-state correspondence: ghost state vs. real retained
         port values, the init→compute handover, input refresh and event reset. O3/O4 remain
         prerequisites for §4.5.
-- **O2 (P1, W2). Getter ghost-argument contradiction.** Level 1 of O1 already makes the
-  low-level getter unreachable from user code, which closes the exploit. What remains is the
-  bridge's own trusted assumption that the ghost value matches the real port value. Further
-  options:
-  - Make the low-level getter unreachable from user code.
-  - Or drop the caller-supplied `Ghost` parameter, so the ghost/actual link is established by
-    the trusted bridge, not chosen by the caller.
-  - Affects today's integration assumes too.
+- **O2 (P1, W2). Getter ghost-argument contradiction. CLOSED 2026-12-18 by the O1 design
+  (§6.1).**
+  - The problem: a writable ghost field, passed to the public getter, entered the trusted
+    `res == value@` equation, so user code could derive `false` (Codex O1 review, "O2 survives
+    Level 1").
+  - The O1 design removes every route:
+    - the low-level getter is module-private (Level 1);
+    - the ghost state sits behind a read-only `Deref`, so user code can't write it;
+    - no second handle and no copies;
+    - the trusted raw getter has a precondition on its ghost argument, established at the
+      public getter.
+  - Not chosen: dropping the caller-supplied `Ghost` parameter. The precondition does the same
+    job with a smaller change.
+  - What stays trusted is the bridge's own assumption that the ghost value matches the real
+    port value: the dispatch-state correspondence listed under O1's "Costs and limits".
 - **O3 (P1, W3). First received value. DECIDED 2026-12-18:** enforce AADL's rule that a
   component initializes every **output data port** in its initialize entry point.
   - **What it gives.** With the setter `requires` (D-Inv and `I_Guar`), the value each
@@ -892,14 +899,17 @@ Part A design:
 - **O11. B2 exec twin signature** (explicit port values), if B2 is wanted (§5.2).
 - **O12 (was Q4). MOOT after the O3 decision.** GUMBOX harness ghost state from D-Inv-satisfying values: moot once the
   witness is in place, unless O3 picks an explicit-absence representation.
-- **O13 (P3, was Q7). FIXED 2026-12-18 (codegen 858887bb, unpushed). Float lint typo** `BaseTypes::Float_64` → `Base_Types::Float_64`
+- **O13 (P3, was Q7). FIXED 2026-12-18 (codegen `37c9e7d5` in this checkout, `858887bb` in
+  the main checkout; same patch, unpushed). Float lint typo** `BaseTypes::Float_64` →
+  `Base_Types::Float_64`
   (`GumboRustPlugin` ~366). This is an independent one-line fix. After it, check whether
   float-typed invariants (`GumboTest/data-invariants`) need anything beyond the lint error.
 
 ## 7. Plan (tentative)
 
 0. Independent of the invariant work, each its own change:
-   - **0a. O13:** the float lint typo. DONE 2026-12-18 (codegen 858887bb, unpushed). Type-checks; no test or INSPECTA model is affected.
+   - **0a. O13:** the float lint typo. DONE 2026-12-18 (codegen `37c9e7d5`; `858887bb` in the
+     main checkout; unpushed). Type-checks; no test or INSPECTA model is affected.
    - **0b. O1 bridge encapsulation** (decided design, §6.1). Codegen changes in
      `CRustApiPlugin` / `CRustApiUtil`:
      - the `Ports` struct and private `state` field, with the verified immutable `Deref` and no
