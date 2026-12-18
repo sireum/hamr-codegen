@@ -1,0 +1,822 @@
+# GUMBO Invariants in Verus: design
+
+Status: DRAFT, started 2026-12-18. Nothing is implemented yet. Codex review round 1
+(2026-12-18, `~/devel/archive/gumbo-verus-invariants/codex-review.md`, 2 P1 + 9 P2 + 1 P3)
+folded in the same day. Open items are collected in §6.
+
+Scope: the Microkit Rust/Verus code path (`GumboRustPlugin`, `GumboXRustPlugin`,
+`CRustApiPlugin`, the sys-VC serializer). It covers:
+
+- **Part A (main work):** GUMBO data invariants (`invariants` in a data component's
+  subclause) are not translated to Verus at all today.
+- **Part B (lower priority, maybe not needed):** integration constraints expressed as
+  invariants over the API's ghost port state, the way the Slang API does it with
+  `@spec def <port>_Inv = Invariant(...)`. Today Verus gets them only as `requires`/`ensures`
+  on the port getters and setters.
+
+## 1. Current state
+
+### 1.1 Slang / Logika (reference behavior)
+
+- **Data invariants.** `GumboGen.processInvariants` (`jvm/.../arsit/gcl/GumboGen.scala`) emits one
+  `@spec def <id> = Invariant(<exp>)` per `inv` clause *inside* the `@datatype class` (via
+  `GumboDatatypeProviderPlugin`). Fixed-size arrays also get `__fixedArraySizeInvariant`. Logika
+  semantics: every value of the type satisfies the invariant. It is **proved at every
+  construction** and **assumed at every use** (parameters, fields, port reads, state vars).
+  Nested types compose automatically: a field of type `Temp_i` inside `SetPoint_i` carries
+  `Temp_i`'s invariant.
+- **Integration constraints.** `GumboGen.processIntegrationContract` gives each constrained port:
+  - a `@strictpure def <id>(port: T): B` predicate in the API's companion object;
+  - `Ensures` on the in-port getter (assume), `Requires(<id>(value))` on the out-port setter
+    (guarantee);
+  - a datatype contribution placed next to the port's `@spec var` in the API
+    (`ApiTemplate.genContracts`):
+    `@spec def <port>_Inv = Invariant(<port>.isEmpty || <id>(<port>.get))`. So the port's spec
+    state is invariantly constrained, not only the value a getter returns.
+- **GUMBOX (Slang).** `GumboXGen` emits `D_Inv_<T>` / `D_Inv_Guard_<T>` and calls them in the
+  `D-Inv-Guard` sections of IEP-Post, CEP-Pre and CEP-Post.
+
+### 1.2 C GUMBOX
+
+`common/gumboc/GumboCGen.invariants` already emits recursive `hamr_gx_D_Inv_<T>` predicates
+(per-clause predicates plus an aggregate, with an Option guard) in
+`hamr_gumbox_invariants.{h,c}` and a C++ facade. This is the closest existing model for what
+Rust needs.
+
+### 1.3 Rust / Verus (the gap)
+
+- `GumboRustPlugin` collects `datatypesWithContracts` (every touched type with a GUMBO subclause),
+  then in `handle` only **warns** `TODO: Need to handle datatype invariants for <T>` and leaves
+  `datatypeInvariants` empty. Isolette (`Temp_i`, `TempWstatus_i`, `PhysicalTemp_i`) and
+  firewall-simple (`StructuredEthernetMessage_i`) hit this warning today.
+- Generated data types (`crates/data/src/<Pkg>/<T>.rs`) are plain `#[repr(C)] pub struct`s with
+  `pub` fields, a `Default` impl and layout asserts; no invariant.
+- `GumboXRustPlugin` has `D_Inv_Guards` placeholders that `halt("Need to handle ... data
+  invariants")` if `datatypeInvariants` is non-empty. They never fire only because the map is
+  always empty.
+- Integration constraints: `GumboRustPlugin.handleIntegrationConstraints` puts `I_Assm` into the
+  in-port getter's `ensures` (wrapped as `res.is_none() || ...` for event data ports) and `I_Guar`
+  into the out-port setter's `requires`. There is no counterpart of the Slang `<port>_Inv`.
+- sys-VC: `VCGenerator.integrationExps` / `generateIntegrationVCs` already treat integration
+  assumes as premises at dispatch, discharged per connection by `vc_integration.rs`. Data
+  invariants do not appear anywhere in sys-VCs.
+- GUMBO library functions: each has a `_spec` version inside `verus!` and an exec version in
+  plain Rust outside it. The two are linked by a trusted
+  `assume_specification[f](..) ensures res == f_spec(..)`, **but only** for functions whose body
+  has no arithmetic and no calls other than to the same library's screened functions
+  (`GumboRustPlugin.libraryArithmeticOps` / `LibraryBodyScan`, ~line 186; transitive selection
+  ~274; emission ~1452). Verified code cannot call the other exec versions at all.
+- The float lint (`GumboRustPlugin`, ~line 366) spells the 64-bit classifier
+  `BaseTypes::Float_64`. The real name is `Base_Types::Float_64`, so 64-bit floats slip
+  through. This bug predates this design; it is item O13 in §6.
+
+### 1.4 Weaknesses in today's bridge that this design inherits
+
+Found in Codex review round 1 and confirmed against the Isolette output
+(`crates/thermostat_mt_mmi_mmi/src/bridge/thermostat_mt_mmi_mmi_api.rs`). They predate the
+design, but any contract this design adds at the getter/setter boundary is only as strong as
+these allow.
+
+- **W1. Setter checks can be bypassed.**
+  - `<comp>_Application_Api` has `pub api: API`, and the low-level
+    `unverified_put_<p>(&mut self, value)` methods have no `requires`.
+  - Verified component code can call `api.api.unverified_put_<p>(..)` directly. That skips the
+    integration `requires` on `put_<p>`, and would also skip the D-Inv `requires`.
+- **W2. Getter ghost-argument contradiction.**
+  - The low-level `unverified_get_<p>(&mut self, value: &Ghost<T>) -> (res: T)` ensures both
+    `res == value@` and the integration assume on `res`.
+  - A caller that passes a ghost value violating the assume can derive `false`. Codex verified
+    `assert(false)` after such a call.
+  - Adding a D-Inv `ensures` in the same place widens the hole.
+- **W3. The first received value is not the Rust default.**
+  - The C data-port getter returns a retained `last_<p>_payload`, a zero-initialized global
+    (`components/<comp>/src/<comp>.c`, e.g. line 65), whenever no fresh message has arrived.
+  - That value overwrites the Rust wrapper's temporary default
+    (`bridge/extern_c_api.rs` ~44).
+  - With `inv x >= 1`, a consumer that reads before the producer's first put gets `x == 0`.
+  - Nothing obliges a producer to put every output data port during initialization. The
+    developer note in `thermostat_mt_mmi_mmi_app.rs` ~39 says so.
+
+Consequence: in Verus, a component that reads a `Temp_i` can't use
+`-128 <= degrees <= 134`, and a component that writes one is not obliged to establish it. The
+Rust GUMBOX tests neither assume nor check it. Slang/Logika and C GUMBOX do both.
+
+## 2. Goals and non-goals
+
+Goals
+- G1. Every GUMBO data invariant becomes a Verus `spec fn` predicate, and an exec counterpart for
+  GUMBOX. They compose over nested struct fields, arrays and `Option` the same way Logika's do.
+- G2. Verus components are obliged to establish D-Inv on every value they **emit** (out ports,
+  state vars at the end of an entry point) and may **assume** it on every value they **receive**
+  (in ports, state vars at entry).
+- G3. Rust GUMBOX `D-Inv-Guard` sections are filled in. The `halt`s go away and the proptest
+  harnesses only generate or accept invariant-satisfying inputs.
+- G4. The sys-VC side stays sound: anything a component assumes about a received value is
+  discharged by someone.
+- G5. No change for models with neither data invariants nor GUMBO libraries: no new crate, no
+  new contract lines, expected outputs unchanged. (Narrowed 2026-12-18 with the O10 decision:
+  library specs live in `data_inv`, so models with GUMBO libraries get the crate even without
+  invariants.)
+
+Non-goals (for now)
+- Construction-time enforcement exactly like Logika (see §3).
+- Runtime checking of D-Inv on received messages in the production image (see §4.6; possible
+  follow-up next to the existing invalid-bit-pattern counter).
+- Invariants on GUMBO library / subclause function parameters (Logika assumes them; Verus spec fns
+  cannot take `requires`). See Q5, §6.2.
+
+## 3. Why not `#[verifier::type_invariant]`
+
+Verus has native type invariants (guide: *reference-type-invariants*). They look like the
+obvious match, but they don't fit HAMR:
+
+1. The type must have **no fields public outside its crate**. This is confirmed in the Verus
+   source: `vir/src/well_formed.rs` `check_datatype` rejects a `#[verifier::type_invariant]` type
+   whose field transparency is public. `pub(crate)` is allowed. HAMR data types live in the `data`
+   crate and every component is a separate crate, so to the components the fields are effectively
+   private. Adopting type invariants would therefore require generating, per type:
+   - a constructor `new(f1, .., fn) -> Self` with `requires <D-Inv over the args>` (a `const fn`
+     too, because `init_api()` / `compute_api()` build values in `const` context);
+   - per field, an exec getter `fn f(&self) -> (r: U) ensures r == self.f_spec()`, plus a spec
+     accessor `f_spec`. That accessor must be `pub closed spec fn`, because a `pub open` spec fn
+     can't expose a `pub(crate)` field. So outside `data`, field values are opaque except through
+     the getter `ensures`;
+   - per field, a setter `fn set_f(&mut self, v: U) requires <D-Inv of self with f := v>`. Verus
+     re-checks the invariant after every mutation, and there is no "temporarily broken" mode, so
+     multi-field updates that pass through an invalid intermediate state need a whole-value
+     `set_all`/`new`;
+   - rewritten GUMBO translation: every field selection `x.f` in contracts and GUMBOX becomes
+     `x.f_spec()` (spec) or `x.f()` (exec), struct literals become `T::new(..)`, and pattern
+     matching on struct fields stops working in user code.
+
+   That is a breaking change to the user-facing data API for every model with an invariant, and
+   to all existing user component code that touches those types.
+2. A type invariant **does not apply to spec objects**. The API's port state is `pub ghost` fields,
+   and GUMBO contracts are stated over them (`old(api).lower_alarm_tempWstatus.status`). Exactly
+   the values we reason about would be exempt.
+3. Even where it applies, it is not assumed automatically. Each use needs
+   `proof { use_type_invariant(&x); }`, which we would have to inject into developer code.
+4. Values arrive through `external_body` getters from shared memory, written by components that
+   may be C/C++ or unverified. A type invariant would claim more than the system guarantees.
+
+Points 2 and 3 matter most. Even if we paid the cost of point 1 (accessors), the GUMBO contracts
+range over ghost API fields, which are spec objects. The type invariant would not apply there, and
+we would still have to thread an explicit predicate through the contracts.
+
+**Decision: explicit predicates threaded through the generated contracts** (G2). This is also what
+GUMBOX (Slang and C) does. Consequence: unlike Logika, a developer may build a temporarily
+invalid `Temp_i` inside a function. The obligation appears only at the component boundary
+(setter call, end of entry point). That is a strictly weaker obligation, and it is sound for
+everything that crosses a port.
+
+## 4. Part A: data invariants
+
+### 4.1 Generated predicates
+
+For a type `T` with clauses `c1..cn`, and fields `f1..fm` whose types have invariants:
+
+```rust
+verus! {
+  // one per GUMBO clause: keeps the clause id for diagnostics and traceability
+  pub open spec fn Temp_i_MaxMinEarthTemperatures_spec(value: Temp_i) -> bool {
+    -128i32 <= value.degrees && value.degrees <= 134i32
+  }
+
+  // D-Inv: own clauses && the D-Inv of every field whose type has one
+  pub open spec fn D_Inv_Temp_i_spec(value: Temp_i) -> bool {
+    Temp_i_MaxMinEarthTemperatures_spec(value)
+  }
+
+  // exec versions for GUMBOX (same bodies, generated through the existing exec translation)
+  pub fn D_Inv_Temp_i(value: Temp_i) -> (r: bool) ensures r == D_Inv_Temp_i_spec(value) { ... }
+}
+```
+
+- Translation goes through the existing `GumboRustUtil.processGumboSpecH` /
+  `SlangExpUtil` path with `Context.datatype_invariant`. That context already exists and already
+  rejects subclause-function calls. **Selecting the context is not enough** (Codex P2):
+  - The resolver writes an invariant's receiver as `this`. The SysML frontend's indexed-invariant
+    test expects `(this).a(...)` (`hamr/sysml/.../TestFrontEnd_GumboResolverCrashes.scala`
+    ~85), and `SlangExpUtil` rejects `Exp.This`, also as a field receiver (~785, ~843).
+  - So add a normalization `this` → `value`, including indexed field references, as the Slang
+    GUMBOX does (`GumboXGen` ~311).
+- **Exec checkers must be safe to evaluate** (Codex P2). `D_Inv_<T>` exists precisely to inspect
+  values that may be invalid, so it must not overflow, index out of bounds or divide by zero on
+  them. The exec translation renders `&`/`|` non-short-circuit (`SlangExpUtil` ~1007), so a
+  guard such as `(d != 0) & (10 / d > 0)` does not protect the division; Verus rejects that
+  example. Needed:
+  - short-circuit `&&`/`||` in checkers;
+  - a defined set of supported expressions, with a codegen error for anything that can fail at
+    run time and isn't guarded;
+  - diagnostics that name the failing clause.
+- Composition rules (mirroring `GumboCGen.invariants`):
+  - struct field of type `U` with D-Inv: conjoin `D_Inv_U_spec(value.f)`;
+  - array of `U`: `forall|i: int| 0 <= i < N ==> D_Inv_U_spec(value.f[i])`. Check that the existing
+    quantifier translation gives a usable trigger;
+  - enums and base types: no D-Inv;
+  - a type gets an aggregate `D_Inv_T_spec` iff it, or any transitively contained type, has a
+    clause.
+- Option guard, for event data ports:
+  `D_Inv_Guard_T_spec(v: Option<T>) = v.is_none() || D_Inv_T_spec(v.unwrap())`.
+- Naming follows the Slang GUMBOX names (`D_Inv_<T>`, `D_Inv_Guard_<T>`) and the library
+  convention (`_spec` suffix for the spec version).
+- **Diagnostics:** decided as O7 (§6.1, §6.3).
+
+### 4.2 Where the predicates live
+
+The `data` crate can't host them: invariants may call GUMBO library functions, and every
+`GUMBO_Library`-style crate already depends on `data`, so this would create a cycle. There can
+also be more than one library-annex crate.
+
+**Decided (2026-12-18, Q1): a new generated crate `data_inv`**, emitted only when some touched
+type has an invariant (G5). It depends on `data` and on the library crates its invariants call,
+and it is added to the `Cargo.toml` of components whose ports or state vars use such a type.
+Layout mirrors `data`: `data_inv::<Pkg>::D_Inv_<T>_spec`. (Rejected alternative: put the
+predicates in `data` when no invariant calls a library function. That gives two code paths.)
+
+Constraint that follows from this: library crates must **not** depend on `data_inv`, or a cycle
+appears whenever an invariant calls a library function. See Q5 (§6.2) for the ways out.
+
+Codex review (agrees, with changes):
+- **Existing projects' manifests.** Component `Cargo.toml` dependency entries sit outside the
+  managed marker region (`CRustComponentPlugin` ~776/~804), and library manifests are emitted
+  with `overwrite = F` (`GumboRustPlugin` ~1507). Adding `data_inv` to the generated
+  contribution doesn't reach projects that already exist. This needs a preservation-aware
+  migration, or at least an actionable codegen diagnostic ("add `data_inv = { path = .. }`").
+- **System-proof crates** that reference the predicates need a direct dependency
+  (`VerusVCSerializer` ~2019).
+- **Which components depend on `data_inv`.** With Q5 (a)/(b), a component also needs
+  `data_inv` when it calls a library wrapper that requires an invariant, not only when its
+  ports or state vars carry one.
+- **Witness lemmas must actually be verified.** A normal verification run must check them, and
+  so must partial-verification targets.
+
+### 4.2a Default values (decided 2026-12-18, Q3)
+
+When a type has a D-Inv, its default value is built to satisfy the invariant. `Default` is used
+by `impl Default`, the ghost initializers in `init_api()` / `compute_api()`, and test harnesses.
+
+- **Witness derivation.** Walk the aggregate D-Inv (own clauses and nested fields) and pick a
+  value per field:
+  - simple bound clauses `c <= f`, `f <= c`, `f == c` (and their strict forms) over a field
+    constrain that field; keep the type's zero if it lies in the range, else take the closest
+    bound;
+  - enum equalities fix the enum field;
+  - for `a | b`, take the first disjunct that can be satisfied. Firewall's
+    `(frameProtocol == TCP & arpType == NA) | ...` gives `TCP`/`NA`;
+  - nested types use their own derived default;
+  - arrays use the element default.
+
+  This reuses the idea, and perhaps the code, of the assume-derived ranges already used for
+  Rust proptest strategies.
+  Derivation only proposes a candidate. Validity comes from the Verus proof of the complete
+  recursive invariant below.
+- **Checked, not trusted: one witness, below every consumer** (revised after Codex review).
+  - `data` holds the single literal: `pub const <T>_WITNESS: T = T { .. }`. Verus accepts this
+    for `Default`, for the spec witness and for the `const` API initializers (Codex probe).
+  - `impl Default for T` returns it and `ensures r == <T>_WITNESS`. My earlier note was wrong:
+    Verus *does* accept `ensures` on this `Default::default` impl. Codex verified it with the
+    pinned binary.
+  - `data_inv` holds the proof:
+    `pub proof fn lemma_<T>_witness_inv() ensures D_Inv_T_spec(<T>_WITNESS)`.
+  - Every use (`Default`, ghost initializers, harnesses) refers to the same constant, so proving
+    the lemma proves all of them.
+- **Both generators of initial values must switch to the witness.** Today the ghost initializers
+  in `init_api()` / `compute_api()` don't call `Default`; they come from a separate
+  literal-generation path (`CRustApiUtil.scala` ~172, `MicrokitTypeUtil.scala` ~103).
+- **Fallback.** For relational invariants the derivation can't solve (e.g.
+  `low.degrees <= high.degrees` combined with bounds), codegen warns and emits the witness
+  literal into a marker-delimited, user-editable region **in `data`** (not overwritten). The
+  lemma in `data_inv` checks it. An earlier draft put the editable values in `data_inv`, but
+  then `data::T::default()` could not see them without a reverse dependency.
+- **What this does not fix:**
+  - The initial value a consumer actually *receives* comes from the C transport (W3, item O3),
+    not from the Rust default.
+  - A valid default does not improve the distribution of proptest-generated inputs.
+- Types without a D-Inv keep today's zero/first-literal defaults, so expected outputs don't change
+  (G5).
+
+### 4.3 Where the predicates are used (Verus contracts)
+
+| Site | Generated by | Clause added | Role |
+|---|---|---|---|
+| in-port getter `get_p` (data port) | `CRustApiPlugin` + `GumboRustPlugin` | `ensures D_Inv_T_spec(res)` | assume (trusted, like `I_Assm`) |
+| in-port getter (event data port) | same | `ensures D_Inv_Guard_T_spec(res)` | assume |
+| out-port setter `put_p(value)` | same | `requires D_Inv_T_spec(value)` | prove |
+| `initialize` | `GumboRustPlugin.handleInitialize` | `ensures D_Inv_T_spec(final(self).sv)` per state var of an inv type | prove |
+| compute entry points (`timeTriggered`, handlers) | `handleCompute` | `requires D_Inv_T_spec(old(self).sv)`, `ensures D_Inv_T_spec(final(self).sv)` | assume / prove |
+| compute entry points, in-port ghost fields | `handleCompute` | `requires D_Inv_T_spec(old(api).p)` (Option-guarded for event data) | assume (added after Codex P2: contracts may mention `old(api).p` without calling the getter) |
+| out-port ghost fields | `handleInitialize` / `handleCompute` | see below | prove |
+
+**Out-port ghost fields** (Codex P2). The setter `requires` only covers values actually put. An
+entry point that never calls `put_p` leaves `api.p` at whatever it was before: initially the
+witness, later the last value put. Two parts are needed for the sys-VC (§4.5) to be able to rely
+on "out port satisfies D-Inv":
+- **Initialization:** the initial ghost value satisfies D-Inv. The witness (§4.2a) gives this.
+  The real transport value needs W3/O3.
+- **Preservation:** compute `requires D_Inv(old(api).p)` and `ensures D_Inv(final(api).p)` for
+  each out port of an invariant type.
+
+This is narrower than B3: only out-port D-Inv, only on entry points, not on every API method.
+
+Notes
+- This is precisely the Slang GUMBOX D-Inv-Guard placement (IEP-Post: state vars + out ports;
+  CEP-Pre: state vars + in ports; CEP-Post: state vars + out ports), moved into the Verus
+  contracts. The getter/setter split replaces "in ports in CEP-Pre / out ports in CEP-Post".
+- Insert inside the existing `BEGIN/END MARKER` regions, with a `// D-Inv <T>` comment line in the
+  style of the existing `// assume <id>` lines.
+- Ghost initial values in `init_api()` / `compute_api()` may violate a D-Inv today (e.g.
+  `SetPoint_i` with `low.degrees = 0` against `low.degrees >= 70`). §4.2a fixes this: they
+  become the witness.
+- The getter `ensures` and the setter `requires` are only as strong as the bridge: see W1 and W2
+  (§1.4) and items O1 and O2 (§6.3).
+
+### 4.4 Rust GUMBOX
+
+- Replace the three `halt`s in `GumboXRustPlugin` (IEP-Post, CEP-Pre, CEP-Post) with calls to the
+  exec `D_Inv_<T>` / `D_Inv_Guard_<T>`. The section text (`D-Inv-Guard: ...`) is already there.
+- `GumboRustContributions.datatypeInvariants` (today always empty) becomes the hand-off from
+  `GumboRustPlugin` to `GumboXRustPlugin`.
+- Proptest strategies: CEP-Pre already filters through `prop_assume`-style rejection, so D-Inv
+  inputs are rejected automatically once CEP-Pre checks them. Rejection rates for tight
+  invariants (e.g. a 263-value window over `i32`) are high. Optionally reuse the "assume-derived
+  ranges" machinery (Rust proptest strategies work) to derive field ranges from simple D-Inv
+  clauses.
+
+### 4.5 sys-VC / system verification
+
+- If every producer of a port is Verus-verified, D-Inv on the consumer side follows from the
+  producer's setter `requires`. Unlike integration constraints, D-Inv is a property of the
+  *type*, and both ends of a connection have the same type. So no per-connection VC is needed.
+  The sys-VC serializer carries D-Inv as premises the same way it carries integration
+  assumes (`integrationExps(..., wantAssumes = T)`), plus a guarantee on out ports.
+  - That guarantee is only justified with the out-port initialization and preservation
+    obligations of §4.3, with W1 closed (no bypassing the setter), and with W3 closed (the
+    first received value).
+  - Until then, the sys-VC must not list out-port D-Inv as a component guarantee.
+- If a producer is C/C++ or otherwise unverified, the consumer's D-Inv assumption is a trust
+  assumption. It is discharged at most by testing (C GUMBOX D-Inv already exists) or by a
+  runtime check (§4.6). The sys-VC report should mark these connections, analogous to how
+  integration VCs name the sender guarantee or `true`.
+
+### 4.6 Runtime check on receive (follow-up, not in the first cut)
+
+The getters already count invalid bit patterns (`get_<p>_num_invalid`). A D-Inv check could
+drop or count invalid values the same way, which would turn the trust assumption of §4.5 into a
+checked one. It costs cycles on every read and changes port semantics (a dropped value), so it
+should be opt-in. Deferred.
+
+## 5. Part B: integration constraints as API invariants
+
+### 5.1 What Slang has and Verus lacks
+
+Slang's `<port>_Inv` makes the constraint hold over the API's *spec state* at all times, not just
+for the value a getter returns. Verus has only the getter `ensures` / setter `requires`. Gaps:
+
+1. A compute contract or proof that mentions `old(api).in_port` without calling the getter can't
+   use `I_Assm`. Users must call the getter first.
+2. Nothing states that an out data port's ghost value satisfies `I_Guar` at entry. That value is
+   whatever was last put, possibly in an earlier dispatch.
+
+### 5.2 Options
+
+- **B1 (recommended, cheap).** Add `I_Assm` on in-port ghost fields to every compute entry point's
+  `requires` (`old(api).p`, Option-guarded for event data ports). This is sound for the same
+  reason the getter `ensures` is: the sys-VC already treats it as a dispatch premise
+  (`VCGenerator.integrationExps(..., T)`), discharged per connection by `IntegrationVC`. It
+  closes gap 1 and aligns the component contract with the sys-VC premises.
+- **B2.** Generate an aggregate predicate per component,
+  `spec fn <comp>_api_inv(api) -> bool`: `I_Assm` over in ports, `I_Guar` over out ports, D-Inv
+  over all ports. Do not thread it through the API methods. System tests, system monitors and
+  sys-VC can call one function per component state, which is where it helps system testing
+  and verification. It is cheap and does not change any existing contract.
+  - The exec twin can't take the API. All port state there is ghost and is erased at run time
+    (Codex P2).
+  - So the twin takes explicit port values (or an exec snapshot struct), the same way the
+    GUMBOX functions do.
+- **B3 (full Slang parity).** `inv(&self)` on `<comp>_Application_Api`, required and ensured by
+  every API method and entry point. This closes gap 2 but grows every getter/setter contract and
+  depends on Q3 (default ghost values must satisfy it, or `init_api` must be special-cased). It
+  is more SMT load for little gain: gap 2 is already covered by the setter `requires` at the
+  moment of writing.
+
+Recommendation (Codex agrees): do B1 together with Part A, offer B2 if a system-testing
+consumer actually wants it, and skip B3 unless a concrete proof needs gap 2 closed. The
+out-port D-Inv obligations of §4.3 cover the part of gap 2 that the sys-VC needs for data
+invariants.
+
+## 6. Decisions and open items
+
+### 6.1 Decided
+
+- **Q1 (2026-12-18): a `data_inv` crate** (§4.2). Codex agrees, with changes: manifest
+  migration, a direct system-proof dependency, and the verification policy (§4.2).
+- **Q3 (2026-12-18): defaults are built from the data invariants when present** (§4.2a). Codex
+  agrees, with changes: one witness constant in `data` that `Default` ensures equality with,
+  the proof lemma in `data_inv`, the editable fallback in `data`, and both initial-value
+  generators updated.
+- **Not `#[verifier::type_invariant]`** (§3). Codex agrees.
+- **Part B: B1 now, B2 on demand, no B3** (§5.2). Codex agrees.
+- **O1 (2026-12-18): Codex's encapsulation design** (§6.3, O1, "Recommended design").
+  - Port ghost state goes behind a private `Ports` field with an immutable verified `Deref`, so
+    contracts keep `api.p`.
+  - `init_api()` / `compute_api()` become `#[verifier::external]`.
+  - The phase types become non-copyable.
+  - The low-level functions become private, with one private seal per capability.
+  - The trusted raw getter gets a precondition on its ghost argument.
+  - This also closes O1b and the O2 exploit. It ships as its own change, before the invariant
+    work, because it hardens today's integration guarantees as well.
+- **O10 / Q5 (2026-12-18): option (b), verified exec library functions, with the common
+  contract-crate layout** (§6.3, O10, "Layout for (b)"). It includes all of Codex's
+  changes. Library functions whose result has an invariant type also `ensures` that
+  invariant on the result (`Inv(res)`), matching Logika and making nested calls `g(f(x))`
+  verify. G5 is narrowed accordingly (§2).
+- **O7 (2026-12-18): diagnostics** (§6.3, O7 table). Split clauses where the component proves
+  the invariant, plus a combined summary on split `ensures`; the combined form where it assumes
+  it; one combined `requires` per library parameter; `--expand-errors` opt-in; `proof_note`
+  deferred until verus-lang/verus#3583 is fixed.
+- **O3 (2026-12-18): AADL output-data-port initialization is enforced.** Per-port `<p>_put` ghost
+  flags, and a generated `initialize` `ensures` for every output data port (§6.3, O3). Builds on
+  O1's `Ports`.
+
+### 6.2 Q5: data invariants as preconditions of GUMBO library functions (DECIDED 2026-12-18: (b), see O10)
+
+Logika assumes D-Inv on library-function parameters. What Verus offers:
+
+- **`recommends` gives no facts and imposes no obligation.** Verus checks recommendations only
+  as diagnostics: automatically after some other failure, or when asked (`spec(checked)`).
+  They are never assumed, in the body or at call sites.
+- **Spec code needs no `requires`.**
+  - Spec arithmetic is unbounded.
+  - The translator inserts `as <machine type>` casts at spec-fn returns and arguments
+    (`SlangExpUtil.castExpToType` ~219, `GumboRustUtil` ~328). Verus models these casts as an
+    uninterpreted clip that is the identity in range.
+  - A caller that read the value from a port already has D-Inv from the getter.
+- **The exec versions are where it matters.** Verified code calls them through the trusted
+  `assume_specification`. Today the generator restricts that link to arithmetic-free,
+  call-free bodies (§1.3), so the overflow gap does **not** exist in current output.
+- **Overflow scenario (hypothetical: what would go wrong if the screening were lifted).** Demo
+  in `~/devel/archive/gumbo-verus-invariants/libinv-demo.rs`, verified with the pinned Verus.
+  - Library `tooHot(t: Temp_i) -> bool { t.degrees * 1000 > 100_000 }` with D-Inv
+    `-128 <= degrees <= 134`.
+  - A verified component builds `Temp_i { degrees: 3_000_000 }` itself and calls `tooHot`.
+  - Verus proves the result `true`. The exec version wraps and returns `false`. (The demo uses
+    `wrapping_mul` explicitly; a plain `*` would panic with overflow checks on.)
+  - Panic-freedom has the same shape: `sum / count` with D-Inv `count > 0`, or an index bounded
+    by a D-Inv.
+- **D-Inv alone does not make exec and spec agree** (Codex P2).
+  - The casts are the identity only when *each* cast sub-expression is in range, and a
+    parameter's D-Inv need not bound intermediate expressions.
+  - Spec signed `/` is Euclidean, while Rust truncates toward zero. So `sum / count` differs
+    for negative `sum` even with `count > 0` and no overflow. Codex's exec proof of that case
+    failed.
+  - A trusted link restricted by D-Inv (option (a)) still needs its own justification.
+- **Non-arithmetic scenario: firewall-simple.**
+  - `StructuredEthernetMessage_i`'s D-Inv says TCP ⇒ `arpType == NA` and ARP ⇒
+    `arpType ∈ {REQUEST, REPLY}`.
+  - The (commented-out) library's `isTCP` / `isARP` / `isARP_Reply` presume that invariant.
+  - A TX filter parses a `RawEthernetMessage` (no D-Inv) into a local `m` and routes on
+    `isARP_Reply(m)`.
+  - A parser bug leaves a stale `arpType = REPLY` on a TCP frame, so the frame takes the ARP
+    path and bypasses the whitelist.
+  - Exec and spec agree, so nothing is unsound, but the proved contract no longer means what its
+    author intended.
+  - `m` never crosses a port, so Part A never checks it. With `requires D_Inv(m)` on the exec
+    `isARP_Reply`, the bug becomes a verification error. Codex reproduced both halves.
+  - In general, the `requires` moves the check to the first library use of a component-local
+    value, and gives the caller D-Inv as a fact afterwards. Limits: it covers exec calls only,
+    and inline field reads bypass it.
+- **Options:**
+  - (a) `requires D_Inv_T_spec(arg)` on the `assume_specification`. This is still trusted.
+  - (b) Verified exec versions inside `verus!`, with `requires <D-Inv of params>` and
+    `ensures res == f_spec(..)`. This exposes overflow, division, indexing and semantic
+    mismatches.
+  - (c) Accept the difference.
+- **Codex recommendation:** (b) as the destination; restricted (a) only as an interim step, and
+  only where the restricted equality has been independently justified. Keeping unsupported
+  functions unavailable (today's screening) is fine. Restoring unrestricted trusted
+  specifications and merely documenting the gap is not.
+- **Ways out of the dependency cycle** (library crates → `data_inv` → library crates). Codex
+  suggests:
+  1. Split invariant layers. This needs a classification of transitive field and library
+     dependencies; a binary "calls no library" split doesn't cover every model.
+  2. Checked library facades above `data_inv`. Spec definitions and checker helpers stay below
+     it; invariant-requiring exec wrappers sit above it. No unrestricted trusted route may remain
+     around the wrappers.
+  3. A common contract crate above `data` holding the library specs and invariant predicates;
+     exec libraries depend on it. This is the most general, but means broader generation and
+     naming changes.
+- **Checker circularity, independent of Cargo.** If invariant `I` calls library `f`, and exec `f`
+  requires `I`, then the exec checker for `I` can't establish `f`'s precondition. Helpers used
+  *inside* invariant evaluation must be separate from the wrappers that demand the completed
+  invariant.
+
+### 6.3 Open items
+
+Bridge weaknesses (§1.4). These predate this design and must be closed for its guarantees to
+hold:
+- **O1 (P1, W1). DECIDED 2026-12-18, see §6.1. `unverified_put_*` reachable from verified code.** Affects today's
+  integration guarantees too. Proposed fix, probed with the pinned Verus 2026-12-18 (probes in
+  `~/devel/archive/gumbo-verus-invariants/o1-probe*.rs`).
+  - **Threat model.** Verified component code may bypass a contract only through Verus's
+    standard trust escapes, which can be searched for (`assume`, `admit`, `external_body`,
+    `external`, `assume_specification`). Anything else that bypasses one is a hole.
+  - **Rejected: making the `api` field private.** It blocks `api.api.unverified_*`. But any
+    private field makes `<comp>_Application_Api` opaque to Verus outside its module, and then
+    every `old(api).p` / `final(api).p` in the GUMBO contracts is rejected
+    ("field expression for an opaque datatype").
+  - **Level 1 (closes O1 and O2's exploit route; no change for user code).**
+    - Turn `<comp>_Api` / `_Put_Api` / `_Get_Api` / `_Full_Api` into *marker* capability traits
+      with no methods, sealed by a private `sealed::Sealed` supertrait.
+    - Make the low-level `unverified_put_*` / `unverified_get_*` module-private free functions
+      in the bridge module, called only by the high-level `put_*` / `get_*`.
+    - Give `<comp>_Initialization_Api` / `<comp>_Compute_Api` a private unit field, so only the
+      bridge's `init_api()` / `compute_api()` can construct them.
+    - Probed and rejected by Rust or Verus: calling the low-level function, constructing a
+      phase struct, implementing the marker trait on a user type, calling `extern_api::*` from
+      verified code (Verus refuses functions outside `verus!`), and a high-level put that
+      violates its `requires`.
+    - No INSPECTA model uses `api.api` or `unverified_*` outside the generated bridge, so user
+      code is unaffected.
+  - **O1b, a hole found while probing: ghost port fields are writable.** With `pub ghost` fields,
+    user code can write `proof { api.p = v; }` and then prove any guarantee about `api.p`. The
+    probe verified `ensures final(api).x == 9` after `put_x(3)`. Level 1 does not close this.
+  - **Level 2 (closes O1b).**
+    - Make the ghost fields private and expose them through `pub closed spec fn p(&self) -> T`
+      accessors. (An `open` spec fn can't reveal a private field.)
+    - Every contract then says `old(api).p()` instead of `old(api).p`. That affects the GUMBO
+      compute/initialize contracts, the API method frames, the sys-VC serializer, and any
+      hand-written proof that mentions `api.p`.
+    - Probed: contracts and reasoning through the accessor verify; writing the field and
+      building an `Application_Api` literal are both rejected.
+    - This is a breaking change for user proofs outside the generated markers.
+    - A cheaper but weaker alternative: a codegen/CI lint that flags assignments to API ghost
+      fields in component crates.
+  - **Codex O1 review (2026-12-18, `codex-o1-review.md`): neither level is enough.** I
+    reproduced the key results with the pinned Verus (`o1-probe4-deref-view.rs`).
+    - **Second handle (P1).** Component code can call `compute_api()` (or `init_api()`) to get
+      a second `Application_Api` that drives the same physical ports. Then `api.put_x(9)`
+      followed by `second.put_x(3)` still proves `final(api).x == 9`. This verifies even under
+      Level 2. `*api = second` and `mem::swap` do the same.
+    - **Copy (P1).** The bridge and the component are modules of one crate, so component code can
+      write `impl Copy`/`Clone` for the generated types despite their private fields. That again
+      gives two handles.
+    - **O2 survives Level 1 (P1).** With writable ghost fields, `proof { api.x = 99; }` followed
+      by the *public* getter derives `false`, because the getter passes the ghost value into the
+      trusted `res == value@` equation. So O1b is a soundness hole, not hygiene, and a lint that
+      only flags assignments is not enough (it misses reconstruction, copying, replacement).
+    - **Per-capability seals (P2).** Sealing only the base trait lets component code write
+      `impl X_Get_Api for X_Initialization_Api {}`. Use one private seal per capability
+      (`sealed::CanGet`, `sealed::CanPut`).
+    - **Soundness criterion (P2).** Restated: with the generated bridge and runtime assumptions
+      fixed, every component accepted without *additional* trust escapes satisfies its
+      generated port contracts. Every trusted bridge contract must hold for all calls the public
+      API admits, including construction, ownership and phase rules. Generated
+      `external_body` functions don't excuse an abstraction that can be misused.
+  - **Recommended design (Codex; reproduced):**
+    - Port ghost state moves into a `Ports { pub ghost p: T, .. }` struct held in a *private*
+      `state` field of `Application_Api`. A verified, immutable `Deref<Target = Ports>`
+      (`#[verifier::when_used_as_spec(deref_spec)]`, `pub closed spec fn deref_spec`) and **no
+      `DerefMut`** exposes it.
+    - **Contracts keep `old(api).p` syntax.** Writing `proof { api.x = 9; }` is rejected
+      (E0594).
+    - The phase types (`_Compute_Api`, `_Initialization_Api`) hold a non-copyable field (an
+      `external_body` zero-sized struct). `impl Copy` is then rejected (E0204).
+    - `init_api()` / `compute_api()` are `#[verifier::external]`. Verified code can't call them;
+      the outside-`verus!` `static` initializers in `lib.rs` still can. `external_body` would
+      not be enough, because it leaves them callable.
+    - Level 1 stays as part of the design: private low-level functions, per-capability seals.
+    - Defense in depth: give the trusted raw getter a precondition on its ghost argument (the
+      admissibility predicate), established at the public getter.
+    - Costs and limits:
+      - Destructuring or building `Application_Api` values in user code stops working (intended).
+      - `lib.rs`, `test_apis.rs`, `cb_apis.rs` and the GUMBOX predicates need no changes
+        (Codex checked, including under `--cfg test`).
+      - The sys-VC serializer uses its own flat `SystemState`, so its syntax is unaffected.
+      - What stays trusted is the dispatch-state correspondence: ghost state vs. real retained
+        port values, the init→compute handover, input refresh and event reset. O3/O4 remain
+        prerequisites for §4.5.
+- **O2 (P1, W2). Getter ghost-argument contradiction.** Level 1 of O1 already makes the
+  low-level getter unreachable from user code, which closes the exploit. What remains is the
+  bridge's own trusted assumption that the ghost value matches the real port value. Further
+  options:
+  - Make the low-level getter unreachable from user code.
+  - Or drop the caller-supplied `Ghost` parameter, so the ghost/actual link is established by
+    the trusted bridge, not chosen by the caller.
+  - Affects today's integration assumes too.
+- **O3 (P1, W3). First received value. DECIDED 2026-12-18:** enforce AADL's rule that a
+  component initializes every **output data port** in its initialize entry point.
+  - **Why it's enough.** With the setter `requires` (D-Inv and `I_Guar`), the value each
+    producer puts during initialization satisfies the invariants. The consumer's first `get`
+    dequeues that value, so the C retained payload's zero initializer is never observed.
+  - **Phase ordering this relies on** (read from Isolette's generated Microkit code;
+    to confirm):
+    - Each component PD and its MON share a domain; `init()` calls `<comp>_initialize()`.
+    - The MON's `init()` only notifies the pacer, and compute is dispatched only when the pacer
+      notifies the MON back. That needs a pacer slot and then the component's next domain slot.
+    - So every component's first compute falls in the second hyperperiod or later. The first
+      hyperperiod serves as the initialization phase.
+    - Condition: each `init()` finishes within its domain's first slot.
+  - **Enforcement in Verus (Rust components).**
+    - `Ports` (O1's design) gets `pub ghost <p>_put: bool` per output data port.
+    - `init_api()` sets the flags to `false`, and `put_<p>` sets `<p>_put = true`.
+    - The generated `initialize` contract (the codegen-owned INITIALIZATION ENSURES marker)
+      `ensures final(api).<p>_put` for every output data port, whether or not the component has
+      GUMBO contracts.
+    - Event and event data ports are exempt: they hold no value between dispatches.
+    - The flags are visible through the read-only `Deref` and can't be set any other way (O1).
+    - This formalizes the gap the Isolette MMI developer note describes ("HAMR infrastructure
+      ... requires that all output data ports are initialized. This is not currently
+      formalizable in the GUMBO", `thermostat_mt_mmi_mmi_app.rs` ~39).
+  - **C/C++ producers.** Verus doesn't cover them. A generated C wrapper could check per-port
+    "written" flags after the user's initialize and report a missing one (optional, like the
+    GUMBOX checks).
+  - **Existing models break.** A scan of INSPECTA's `hamr/microkit/crates` found two Rust
+    components that don't put an output data port in `initialize`:
+    - `isolette/.../thermostat_rt_drf_drf`: `internal_failure`;
+    - `isolette/.../thermostat_mt_dmf_dmf`: `internal_failure`.
+
+    Their `initialize` only logs. Both would fail Verus once this is enforced, so the model
+    owners must choose the initial values. Other output folders (`microkit_mcs`,
+    `microkit_sysml`) were not scanned yet.
+  - **Rejected alternative:** seeding the C retained payloads with the D-Inv witness. It would
+    mask missing initialization in producers that Verus doesn't check.
+
+Part A design:
+- **O4. Out-port ghost D-Inv initialization and preservation** (§4.3): exact contract shape, and
+  when sys-VC may list it as a guarantee (§4.5).
+- **O5. `this` → `value` normalization** for invariant receivers, including indexed fields
+  (§4.1). This replaces the old Q6: the SysML invariant-index model needs it.
+- **O6. Exec checker evaluation safety** (§4.1): short-circuit operators, supported-expression
+  set, diagnostics.
+- **O7 (was Q2). Diagnostics. DECIDED 2026-12-18** (Claude, reviewed by Codex,
+  `codex-o7-review.md`; probes `o7-probe-*.rs`):
+
+  | Site | Rule |
+  |---|---|
+  | Setter `requires` | the type's own clauses one per line (`// D-Inv <T>::<id>`); one combined clause per nested field/container |
+  | `initialize`/compute `ensures` (state vars, out-port preservation O4) | same split, **plus the combined `D_Inv_T_spec` summary** per value |
+  | Getter `ensures`; compute `requires` on old/input values | combined only |
+  | Library parameter `requires` (O10) | one recursive combined `Inv` per parameter |
+  | Library result `ensures Inv(res)` (O10) | split plus combined summary; keep `res == f_spec(..)` |
+  | Checker calls to checked library fns | prove the call's preconditions from facts already established on that path; a failure is a checker-generation bug |
+  | GUMBOX / runtime checks (O6) | per-clause evaluation, reporting type, clause, field path and array index |
+
+  Why:
+  - **Plain errors name the clause.** A combined `requires` reports only
+    `failed precondition: D_Inv_T_spec(value)`; a split one names the failing clause.
+  - **The combined summary on split `ensures` keeps callers' proofs working** (Codex P2,
+    reproduced). Splitting is logically equivalent but changes triggers: with
+    `ensures lower(r), upper(r)`, a caller relying on `forall|t| #[trigger] inv(t) ==> good(t)`
+    fails; adding `inv(r)` restores it. The cost is a duplicate diagnostic when the value is
+    bad.
+  - **`--expand-errors` stays opt-in and documented**, not on by default. It drills into combined,
+    nested and `Option`-guarded predicates, but it expands only one failure per function. For
+    arrays it reaches the quantified element without naming the index.
+    - It already works through the generated Makefiles:
+      `make verus SMT_OPTS='--rlimit 100 --smt-option smt.random_seed=7 --expand-errors --multiple-errors 10'`.
+      Keep the existing rlimit and seed when overriding.
+    - Use `CARGO_VERUS_OPTS='--fwd-verus-args-to roots'` to restrict it to the root crate.
+  - Keep `Option` guards on every split contribution, and keep arrays as one quantified clause
+    (not one per index).
+  - **`proof_note` stays deferred** until verus-lang/verus#3583 is fixed. A noted `ensures` is
+    still hidden from callers (reproduced again by Codex).
+    - After the fix, the note text is `<clause id>::invariant::<fully qualified declaring type>`,
+      using the resolver's canonical qualified identity (SysML namespaces too).
+    - Define the escaping, because the type itself contains `::`.
+    - Field and index location comes from source spans or runtime reports, not the note.
+    - Before enabling notes on `ensures`, add a regression test that callers can still use them.
+
+- **O8. Witness details** (§4.2a): the derivation rules, the shape of the editable fallback
+  region in `data`, and switching both initial-value generators.
+- **O9. Manifest migration** for existing projects, the system-proof crate dependency, and the
+  lemma-verification policy (§4.2).
+- **O10. Q5. DECIDED 2026-12-18 (§6.1):** option (b) with the layout below.
+  - **Layout for (b), DECIDED 2026-12-18** (Claude's proposal reviewed by Codex 2026-12-18,
+    `codex-o10-review.md`). Codex picks its option 3, a common contract crate, with `data_inv`
+    in that role. Dependencies (A → B: A depends on B):
+    ```
+    data           → (nothing generated)
+    data_inv       → data          all library spec fns (namespaced data_inv::libraries::<Lib>),
+                                   developer spec bodies (preserved files), D-Inv predicates,
+                                   witness lemmas; spec/proof only
+    <Lib> (exec)   → data, data_inv, exec callee libs
+                                   verified exec fns: requires Inv(params), ensures res == f_spec;
+                                   editable exec bodies; ghost-gated spec re-exports
+    data_inv_exec  → data, data_inv, exec libs it calls
+                                   exec checkers + private evaluators; only when a runtime
+                                   consumer (GUMBOX, monitors) needs it
+    components     → data, data_inv, exec libs used (+ data_inv_exec if runtime checks)
+    system proofs  → data, data_inv   (no longer the exec library crates)
+    ```
+    Codex's changes to the proposal:
+    - **Re-exports must be ghost-gated.** Verus erases spec items in an ordinary (non-Verus)
+      build, so `pub use data_inv::..::f_spec` fails there (E0432). Use
+      `#[cfg(verus_keep_ghost)] pub use ...`. Under Verus, re-exported `open` spec fns verify
+      and match triggers.
+    - **`when_used_as_spec` doesn't follow re-exports.** It looks for a function with the same
+      name next to the exec fn. Keep emitting explicit `_spec` names, as the translator already
+      does (`SlangExpUtil` ~412).
+    - **Move the whole spec dependency closure.** That covers spec-to-spec calls across
+      libraries, callees and developer helpers, through the resolved package mapping, including
+      SysML libraries (crate names like `GumboLib`). Moving only what invariants call directly
+      would recreate the cycle.
+    - **Recursive parameter predicate.** `Inv(T) = D_Inv_T`,
+      `Inv(Option<T>) = None or Inv(payload)`, `Inv([T; N]) = every element`; conjoin it over
+      all parameters. Also decide whether results of invariant types must satisfy D-Inv (an
+      extra `ensures`), since `res == f_spec(..)` alone doesn't give it. Without it, `g(f(x))`
+      lacks `g`'s precondition.
+    - **Developer items.** Editable developer spec bodies (`f__developer_verus`, called by the
+      generated `f_spec`) move into preserved files in `data_inv`. Editable exec bodies stay in
+      the exec library. Checker-only implementations go in a preserved, private module of
+      `data_inv_exec`.
+    - **Retire `LibraryBodyScan` as the gate for a trusted link.** Attempt verification instead;
+      keep the scan for unsupported constructs and diagnostics. Verified lowering is needed for
+      quantifiers and traversals: today's SysML `(range).all(|i| a[i] <= a[i+1])` doesn't verify
+      as is. Failures are errors, never `assume_specification`.
+    - **Checker rule replaces the self-reference rule.** A checker may call a checked library fn
+      only after proving all its preconditions from facts already established on that path,
+      never assuming the invariant being established. Otherwise it uses a *private evaluator*
+      verified against the same `f_spec` under weaker assumptions. The rule applies
+      transitively across calls, parameters, types and containers. Codex's probes:
+      - indirect calls fail;
+      - two types whose invariants each call a function requiring the other's invariant fail;
+      - `&` instead of `&&` fails.
+
+      Keep the full D-Inv contract on public library fns.
+    - **G5 conflict.** Library specs live in `data_inv`, so models *with libraries but no
+      invariants* also get the crate. DECIDED: G5 is narrowed to models with neither (§2).
+    - **Result invariants. DECIDED:** a library fn whose result type has an invariant (through
+      `Option`/arrays too) also `ensures Inv(res)`, proved like the rest of its contract.
+    - **Migration (O9) grows.** Relocate editable spec bodies preservingly, detect ambiguous
+      edits, drop obsolete `assume_specification`s, update every affected manifest.
+      Verification targets, including partial ones, must cover the witness proofs, library
+      implementations and evaluators.
+
+- **O11. B2 exec twin signature** (explicit port values), if B2 is wanted (§5.2).
+- **O12 (was Q4). MOOT after the O3 decision.** GUMBOX harness ghost state from D-Inv-satisfying values: moot once the
+  witness is in place, unless O3 picks an explicit-absence representation.
+- **O13 (P3, was Q7). FIXED 2026-12-18 (codegen 858887bb, unpushed). Float lint typo** `BaseTypes::Float_64` → `Base_Types::Float_64`
+  (`GumboRustPlugin` ~366). This is an independent one-line fix. After it, check whether
+  float-typed invariants (`GumboTest/data-invariants`) need anything beyond the lint error.
+
+## 7. Plan (tentative)
+
+0. Independent of the invariant work, each its own change:
+   - **0a. O13:** the float lint typo. DONE 2026-12-18 (codegen 858887bb, unpushed). Type-checks; no test or INSPECTA model is affected.
+   - **0b. O1 bridge encapsulation** (decided design, §6.1). Codegen changes in
+     `CRustApiPlugin` / `CRustApiUtil`:
+     - the `Ports` struct and private `state` field, with the verified immutable `Deref` and no
+       `DerefMut`;
+     - the setters' ghost updates go through `self.state.p`;
+     - marker capability traits with per-capability seals (`CanGet`, `CanPut`);
+     - module-private `unverified_*` functions;
+     - non-copyable phase types;
+     - `#[verifier::external]` on `init_api()` / `compute_api()`;
+     - a ghost-argument precondition on the raw getter.
+
+     Verify:
+     - regenerate and run Verus on every INSPECTA Rust model;
+     - add negative tests for the second-handle, `Copy`, ghost-write and phase-upgrade cases;
+     - check `lib.rs`, `test_apis.rs`, `cb_apis.rs` and the GUMBOX harnesses still build and
+       run, including `--cfg test`.
+
+     The goldens change, and you need to see the diffs before they are accepted.
+   - **0c. O3 output-data-port initialization** (decided design, §6.3), after 0b:
+     - the `<p>_put` ghost flags and the generated `initialize` `ensures`;
+     - confirm the phase ordering on a real run;
+     - scan all INSPECTA Rust models (`microkit`, `microkit_mcs`, `microkit_sysml`), and fix or
+       ask about the components that don't initialize their output data ports (known so far:
+       Isolette `drf`, `dmf` `internal_failure`).
+1. Predicates: generation in `GumboRustPlugin.handle` (replacing the TODO warning), `data_inv`
+   crate, spec + safe exec checkers (O6), `this` normalization (O5), composition, Option guard.
+2. Witness defaults (O8): the constant in `data`, `Default` `ensures`, lemma in `data_inv`, both
+   initial-value generators.
+3. Contracts: getter `ensures`, setter `requires`, state-var and in-port ghost clauses, out-port
+   init/preservation (O4) (§4.3).
+4. B1: in-port `I_Assm` in compute `requires`.
+5. Rust GUMBOX: replace the `halt`s and wire `datatypeInvariants`.
+6. sys-VC: D-Inv premises; out-port guarantees only once O1, O3 and O4 are closed; mark
+   unverified producers.
+7. Manifest migration and diagnostics (O9).
+8. O10 (decided layout, §6.3):
+   - move every library's spec closure and the developer spec bodies into `data_inv`
+     (namespaced `data_inv::libraries::<Lib>`);
+   - verified exec library fns with `requires Inv(params)` and `ensures res == f_spec(..)`,
+     plus `ensures Inv(res)` for results of invariant types;
+   - ghost-gated re-exports of the spec functions;
+   - retire `LibraryBodyScan` as a gate, add verified lowering for quantifiers and traversals,
+     and drop `assume_specification`;
+   - `data_inv_exec` with private evaluators under the per-call-site checker rule;
+   - system proofs depend on `data_inv` only;
+   - preservation-aware migration (O9).
+
+   The current SysML `structs_arrays` `GumboLib` quantifier is a known failing case to fix
+   first.
+9. Tests and models: `GumboTest/data-invariants` (floats: expect the lint error); Isolette
+   (`Temp_i` etc.; run Verus on all components); firewall-simple
+   (`StructuredEthernetMessage_i`, enum-only invariant); a SysML model with an indexed
+   invariant; a nested-type model (SetPoint-over-Temp style, integer version) to exercise
+   composition and the relational-witness fallback.
+
+Each step gets a review round before the next (Claude implements, Codex reviews).
