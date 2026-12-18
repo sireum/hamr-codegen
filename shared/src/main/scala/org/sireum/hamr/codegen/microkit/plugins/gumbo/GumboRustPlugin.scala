@@ -363,7 +363,7 @@ object GumboRustPlugin {
     var errorMsgs: ISZ[Message] = ISZ()
     for (typeName <- touchedTypes.orderedDependencies) {
       val v = types.typeMap.get(typeName).get
-      if (typeName == "Base_Types::Float" || typeName == "Base_Types::Float_32" || typeName == "BaseTypes::Float_64") {
+      if (typeName == "Base_Types::Float" || typeName == "Base_Types::Float_32" || typeName == "Base_Types::Float_64") {
         errorMsgs = errorMsgs :+ Message(Level.Error, v.container.get.identifier.pos, MicrokitCodegen.toolName, "Model contains contract and uses floats/reals that are not supported by Verus")
       }
       if (ops.ISZOps(v.container.get.annexes).exists(a => a.clause.isInstanceOf[GclSubclause])) {
