@@ -924,7 +924,10 @@ object RustBodyParser {
       if (k == subject && isP(k, ":")) {
         error(k, "Expected a type before ':' in a where clause")
       }
-      if (isP(k, ":")) {
+      if (isP(k, ":") && verus && stream.isSpecKeyword(k + 1)) {
+        // (verus_syn reads it as the name of a trait: `where T: requires …` has no contract)
+        k = k + 2
+      } else if (isP(k, ":")) {
         k = boundsEnd(k + 1, end, T)
       } else {
         error(k, s"Expected ':' after a type in a where clause, found '${shown(k)}'")
@@ -955,6 +958,12 @@ object RustBodyParser {
         val x: Z = if (isId(a, "const")) a + 1 else a
         if (!(tok(x).kind == RustTokenKind.Lifetime || stream.nameable(x)) || !(x + 1 >= r._2 || isP(x + 1, ":") || isP(x + 1, "="))) {
           error(x, s"Expected a generic parameter, found '${shown(x)}'")
+        } else if (!isId(a, "const") && tok(x).kind != RustTokenKind.Lifetime) {
+          // (that of a type parameter is a type, after its bounds)
+          val eq: Z = if (isP(x + 1, ":")) boundsEnd(x + 2, r._2, T) else x + 1
+          if (eq < r._2 && isP(eq, "=") && (eq + 1 >= r._2 || typeEnd(eq + 1, r._2, T) != r._2)) {
+            error(eq + 1, s"The default of a type parameter is a type, found '${shown(eq + 1)}'")
+          }
         }
       }
     }
@@ -2097,6 +2106,12 @@ object RustBodyParser {
     * of `forall` and the function's names, `self` among them. The predicate becomes the body of a function of a generated
     * type, without `self`: it sees the names after `with`, the bound variables, and the parameters after `is`. All of those
     * are names and distinct. */
+  /** a parameter's name in an invariant declaration: not `_`, and not `ghost` or `tracked`, which `FnArg` takes as
+    * keywords there (Verus at the pin) */
+  @pure def invariantName(x: Z): B = {
+    return stream.nameable(x) && !isId(x, "_") && !isId(x, "ghost") && !isId(x, "tracked")
+  }
+
   def invariantDecl(k0: Z, close: Z): (Z, ISZ[SyntaxNode[RustNodeKind.Type]]) = {
     val kids = Buffer.create[SyntaxNode[RustNodeKind.Type]]()
     // every declared name with its token, for the check that they are distinct
@@ -2190,7 +2205,7 @@ object RustBodyParser {
         val isTracked = isId(r._1, "tracked") && r._1 + 1 < r._2 && !isP(r._1 + 1, ":")
         val p0: Z = if (isTracked) r._1 + 1 else r._1
         val (pat, afterPat) = pattern(p0, r._2, F)
-        if (pat.kind == RustNodeKind.PatIdent && pat.children.isEmpty && stream.nameable(pat.firstToken) && !isId(pat.firstToken, "_") && afterPat == pat.firstToken + 1) {
+        if (pat.kind == RustNodeKind.PatIdent && pat.children.isEmpty && invariantName(pat.firstToken) && afterPat == pat.firstToken + 1) {
           bind(pat.firstToken, predScope, if (isTracked) "tracked" else "")
         } else {
           error(p0, "A parameter of an invariant is a name")
@@ -3528,6 +3543,9 @@ object RustBodyParser {
     }
     if (k < end && isId(k, "for")) {
       implTrait = first
+      if (!(tok(first._1).isIdentLike || isP(first._1, "::") || isP(first._1, "<") || isP(first._1, "?"))) {
+        error(first._1, s"Expected a trait after 'impl', found the type '${shown(first._1)}'")
+      }
       first = (k + 1, if (stream.beginsItem(k + 1, verus)) k + 1 else typeEnd(k + 1, end, T))
       k = first._2
       if (first._2 <= first._1) {
@@ -3854,7 +3872,7 @@ object RustBodyParser {
         val a = stream.attrsEnd(r._1, r._2)
         val p: Z = if (isId(a, "tracked")) a + 1 else a
         val x: Z = if (isId(p, "mut")) p + 1 else p
-        if ((isP(x + 1, ":") && (isId(x, "_") || (!stream.nameable(x) && !isId(x, "self")))) || isP(x, "(") || isP(x + 1, "(") || ((isP(x, "&") || isP(x, "&&")) && isP(x + 2, ":"))) {
+        if ((isP(x + 1, ":") && (isId(x, "_") || (!stream.nameable(x) && !isId(x, "self")))) || isP(x, "(") || isP(x + 1, "(") || (tok(x).kind == RustTokenKind.Punct && ops.StringOps(tok(x).text).startsWith("&"))) {
           error(x, "A parameter of assume_specification is a name, not a pattern")
         }
       }
@@ -4805,7 +4823,7 @@ object RustBodyParser {
     var kids = args
     var k = afterArgs
     val most: Z = if (w == "reveal_with_fuel") 2 else 1
-    if (args.isEmpty || args.size > most) {
+    if (args.isEmpty || args.size > most || (w == "reveal_with_fuel" && args.size == 1 && isP(afterArgs - 2, ","))) {
       error(i + 1, s"'$w' takes ${if (most == 1) "one argument" else "a function and its fuel"}")
     } else if ((w == "reveal" || w == "reveal_with_fuel" || w == "hide") && args(0).kind != RustNodeKind.PathExpr && args(0).kind != RustNodeKind.Error) {
       error(args(0).firstToken, s"'$w' takes the name of a function")
@@ -5500,7 +5518,11 @@ object RustBodyParser {
     if (isP(i, "<") && enter(i, end)) {
       var k = requiredTypeEnd(i + 1, e - 1)
       if (k < e - 1 && isId(k, "as")) {
+        val asAt = k
         k = typePath(k + 1, e - 1)
+        if (k <= asAt + 1) {
+          error(asAt + 1, s"Expected a trait after 'as', found '${shown(asAt + 1)}'")
+        }
       }
       if (k < e - 1) {
         error(k, s"Unexpected '${shown(k)}' in a qualified path")
@@ -5965,6 +5987,9 @@ object RustBodyParser {
       if (colon < close) {
         val nd = diagnostics.len
         val inner = isId(t + 1, "tracked") && t + 2 < colon
+        if (isId(t + 1, "tracked") && t + 2 == colon) {
+          error(colon, "Expected the name of the return value after 'tracked'")
+        }
         val (pat, afterPat) = pattern(if (inner) t + 2 else t + 1, colon, F)
         val patFirst: Z = if (inner) t + 2 else t + 1
         if (afterPat < colon && pat.kind != RustNodeKind.Error) {

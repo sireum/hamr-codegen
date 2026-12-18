@@ -510,11 +510,50 @@ required that, written before Verus could be run. Rules that it showed to be Ver
 `&mut` parameter needs `old` or `final` in `ensures`, how a `#[via_fn]` function is used, and that a `proof_fn` closure
 is in proof mode (left to Verus already).
 
+## Step 11: the recorded run (2026-12-18)
+
+The run of the exit criterion, with both properties given, so that the tests that read the Verus corpus and the oracle
+dumps ran (they are skipped without them): `RustParserUnitTest`, `RustParserSpikeTest`, `RustParserRecoveryTest`, and
+`CParserSpikeTest`, 109 tests, all pass, with `-Dverus.corpus=` the pin's `vstd` and `examples` and `-Dparsers.oracle=` the
+`orc5` dumps of the HAMR models, the Verus repository, and the 289 judged programs (`phase2-tools/oracle/make-dumps.sh`).
+
+| Criterion | Result |
+|---|---|
+| `vstd` and `examples` at the pin | 288 files, no lexer or parser error, none lossy; 6,665 clause entries; what is not parsed is 375 macro invocations, each a recorded region |
+| Fixtures per production | the mapping above: every production has a check; the unit test has the programs Verus judged |
+| Paired fixtures | 10 pairs, every view equal but the recorded form |
+| Oracle | 11,239 files: 409,408 bindings, 100,119 clause entries, 927,457 name uses, and 2,623,441 tree nodes agree; 1,511 nodes have the three shapes our trees keep otherwise; the one file with `box` patterns is skipped |
+| No silence | the Verus corpus test fails on anything unparsed that is not a recorded region; recovery: 1,200 mutations of 60 files, no crash, nothing lossy; 284 damaged envelopes, all reported |
+| Criterion 4 on contracts | deletion grid 35,880 cases and edit grid 1,226,820, no failure; contract grids (macro and attribute form, 2,399 each) and the Phase 2 grid (5,928 edits) lose no id silently |
+| Damaged inputs | below |
+| Corpus without false errors | 62,578 files: no error that syn accepts but in rustc's nightly syntax and the 15 Verus test snippets that expect it |
+
+*Damaged inputs that Verus rejects and we accept.* The edits judged by the pinned Verus were rerun with the final parser
+(`phase2-tools/step11/`): contracts 13,987, items 14,331, the attribute form 8,323 and 17,768, and the step 9 macros 13,883,
+68,292 in all. We accept 295 that Verus rejects (1,221 of 23,540 at the start of Phase 2, by the parser of Verus alone):
+- 262 are checks of Verus beyond syntax: 222 field types of `struct_with_invariants!`, 25 entries that are not `bool`, 7
+  `proof_fn` closures outside proof mode, 6 builtin headers (`requires(…)`, `invariant(…)`) called in `proof!`, a `Ghost`
+  parameter typed `Tracked`, and a destructuring assignment.
+- 33 are syntax that is recorded here and not modeled: a type path with parenthesized arguments outside the `Fn` traits
+  (`id (A, B)`, 8), `let` followed by a Verus macro (5), Verus operators in a `via` expression (4), an operator after
+  `reveal_with_fuel(…)` that joins the next statement (4), `ensures` inside the triggers of `ensures` (3), `ghost!{…}` as an
+  item in Verus code, which Verus takes or not by what is in it (3), a leading `|` inside `Ghost(…)` (2), `<<T> as A>`,
+  where the lexer's `<<` is one token (1), `#[cfg_attr= (…)]` (1), a Verus panic on `for | k` (1), and the `==` form of
+  `assert_maps_equal!` with an index, which only vstd's own uses match (1).
+We reject 563 that Verus accepts, nearly all for the clause-keyword rule (a clause keyword used as a name or a type).
+
+The rerun pointed at rules, each confirmed by a judged program and now enforced: `reveal_with_fuel` with its fuel; names
+as the parameters of `assume_specification` (also `&x`) and of invariant declarations (not `ghost` or `tracked`); a name in
+`-> (tracked x: T)`; a trait after `impl` and after `as` in a qualified path; a type as the default of a type parameter; and a
+clause keyword after `T:` in a where clause, which Verus reads as a bound. Contracts went from 16 to 14, items from 12 to 5,
+and the step 9 macros from 232 to 230. Two candidate rules were dropped because Verus's verdicts depend on more than
+syntax (`ghost` as a `forall` binder of an invariant, and `ghost!` items).
+
 ## Open items (2026-12-18)
 
 Before Phase 2 closes:
-- Step 11's recorded run of the corpus and the oracle, and a Codex review of everything since p5 on a fresh snapshot:
-  Codex has not seen steps 9 and 10, the fixes of Claude review p6, or the oracle.
+- A Codex review of everything since p5 on a fresh snapshot: Codex has not seen steps 9 and 10, the fixes of Claude review
+  p6, the oracle, the paired fixtures, the mapping, or step 11. Then Phase 2 closes.
 
 Known and accepted, unless the owner decides otherwise:
 - `VERUS_UNERASED_PROXY__<name>`, which Verus generates for every attribute-form `const fn` with `verus_spec`
