@@ -229,13 +229,15 @@ import org.sireum.message.Reporter
                             val uncertain: B)
 
 /** A source declaration (§5.5 `allSymbols`): its qualified name, what it is (an item, a field, a variant, or a binding,
-  * which includes parameters), the kind of item or binding, and the spans of its name and of the item it is in. */
+  * which includes parameters), the kind of item or binding, and the spans of its name and of the item it is in.
+  * `uncertain` is that item's (§4): the declaration may not be what the source means. */
 @datatype class RustSymbol(val name: String,
                            val artifact: RustArtifactKind.Type,
                            val itemKind: RustItemKind.Type,
                            val bindingKindOpt: Option[BindingKind.Type],
                            val nameSpan: Span,
-                           val itemSpan: Span)
+                           val itemSpan: Span,
+                           val uncertain: B)
 
 /** A GUMBOX / contracts.rs doc-comment id (§5.4). `section` is the doc comment's title class
   * (`I-Assm`, `I-Guar`, `Initialize`, `Compute`, `Case`, or the contracts.rs leading words). */
@@ -268,6 +270,54 @@ import org.sireum.message.Reporter
                              val entryOpt: Option[ClauseEntry],
                              val bindingOpt: Option[Binding],
                              val scopeOpt: Option[Scope])
+
+/** An index of spans for "the innermost span that contains an offset" in logarithmic time plus the nesting depth:
+  * `order` lists the positions of the spans by start (a longer one first, and the earlier position first when both
+  * are equal), `starts` their starts in that order, and `parents` for each the nearest one before it in that order
+  * that is still open at its start (-1 for none). Among spans that contain the offset, the result is the one that starts
+  * last, of equal spans the later position; for nested spans that is the innermost. */
+@datatype class SpanTree(val order: ISZ[Z], val starts: ISZ[Z], val ends: ISZ[Z], val parents: ISZ[Z]) {
+  /** the position of the innermost span that contains `offset`, or -1 */
+  @pure def innermost(offset: Z): Z = {
+    var lo: Z = 0
+    var hi: Z = starts.size
+    while (lo < hi) {
+      val mid = (lo + hi) / 2
+      if (starts(mid) <= offset) {
+        lo = mid + 1
+      } else {
+        hi = mid
+      }
+    }
+    var k = lo - 1
+    while (k >= 0 && !(starts(k) <= offset && offset < ends(k))) {
+      k = parents(k)
+    }
+    return if (k < 0) -1 else order(k)
+  }
+}
+
+object SpanTree {
+  @pure def create(spans: ISZ[Span]): SpanTree = {
+    val idx: ISZ[Z] = for (i <- spans.indices) yield i
+    val order = ops.ISZOps(idx).sortWith((x: Z, y: Z) => spans(x).offset < spans(y).offset ||
+      (spans(x).offset == spans(y).offset && (spans(x).length > spans(y).length || (spans(x).length == spans(y).length && x < y))))
+    val parents = MSZ.create[Z](order.size, -1)
+    // the spans still open, innermost last
+    val open = MSZ.create[Z](order.size, 0)
+    var n: Z = 0
+    for (k <- order.indices) {
+      val sp = spans(order(k))
+      while (n > 0 && spans(order(open(n - 1))).end <= sp.offset) {
+        n = n - 1
+      }
+      parents(k) = if (n > 0) open(n - 1) else -1
+      open(n) = k
+      n = n + 1
+    }
+    return SpanTree(order = order, starts = for (o <- order) yield spans(o).offset, ends = for (o <- order) yield spans(o).end, parents = parents.toIS)
+  }
+}
 
 /** A chained hash index over the positions `0 until n` of some sequence, built in place in linear
   * time (the persistent library maps copy their table on every insertion). `heads` maps a hash
@@ -363,13 +413,14 @@ object RustIndex {
   }
 
   /** the owners of fields, by path: structs and unions, and enum variants as `E::V` */
-  @memoize def fieldOwners: ISZ[(String, ISZ[RustField])] = {
-    val r = Buffer.create[(String, ISZ[RustField])]()
+  /** the path of each struct, union, and enum variant, with its item (the enum's for a variant) and its fields */
+  @memoize def fieldOwners: ISZ[(String, RustItem, ISZ[RustField])] = {
+    val r = Buffer.create[(String, RustItem, ISZ[RustField])]()
     for (s <- structs) {
-      r.append((s.pathString, s.fields))
+      r.append((s.pathString, s, s.fields))
     }
     for (e <- enums; v <- e.variants) {
-      r.append((st"${e.pathString}::${v.name}".render, v.fields))
+      r.append((st"${e.pathString}::${v.name}".render, e, v.fields))
     }
     return r.toIS
   }
@@ -482,23 +533,24 @@ object RustIndex {
     return r.toIS
   }
 
-  /** the fields of the structs and unions with the path `owner`, or of the enum variants `E::V` with that path */
-  @pure def fields(owner: String): ISZ[RustField] = {
-    val r = Buffer.create[RustField]()
+  /** The structs and unions with the path `owner`, or the enum variants `E::V` with that path, each with its item (the
+    * enum's for a variant) and its fields, in source order. More than one (`cfg`-gated alternatives) is an ambiguity
+    * that the caller resolves, and the fields of an uncertain item are uncertain (§4). */
+  @pure def fields(owner: String): ISZ[(RustItem, ISZ[RustField])] = {
+    val r = Buffer.create[(RustItem, ISZ[RustField])]()
     var i = fieldOwnersByPath.first(owner.hash)
     while (i >= 0) {
       if (fieldOwners(i)._1 == owner) {
-        for (f <- fieldOwners(i)._2) {
-          r.append(f)
-        }
+        r.append((fieldOwners(i)._2, fieldOwners(i)._3))
       }
       i = fieldOwnersByPath.nexts(i)
     }
-    return r.toIS
+    return ops.ISZOps(r.toIS).sortWith((x: (RustItem, ISZ[RustField]), y: (RustItem, ISZ[RustField])) => x._1.span.offset < y._1.span.offset)
   }
 
-  @pure def field(owner: String, name: String): ISZ[RustField] = {
-    return for (f <- fields(owner) if f.name == name) yield f
+  /** the field `name` of each candidate of `fields(owner)` that has one, with that candidate's item */
+  @pure def field(owner: String, name: String): ISZ[(RustItem, RustField)] = {
+    return for (o <- fields(owner); f <- o._2 if f.name == name) yield (o._1, f)
   }
 
   /** the markers with the id `id` */
@@ -582,25 +634,25 @@ object RustIndex {
       // (the target of an `assume_specification` is its name, but not declared there)
       if (i.name != "" && i.kind != RustItemKind.MacroCall && i.kind != RustItemKind.Error && i.kind != RustItemKind.AssumeSpecification) {
         r.append(RustSymbol(name = p, artifact = RustArtifactKind.Item, itemKind = i.kind, bindingKindOpt = None(), nameSpan = i.nameSpanOpt.getOrElse(i.span),
-          itemSpan = i.span))
+          itemSpan = i.span, uncertain = i.uncertain))
       }
       for (f <- i.fields) {
         r.append(RustSymbol(name = st"$p::${f.name}".render, artifact = RustArtifactKind.Field, itemKind = i.kind, bindingKindOpt = None(), nameSpan = f.nameSpan,
-          itemSpan = i.span))
+          itemSpan = i.span, uncertain = i.uncertain))
       }
       for (v <- i.variants) {
         r.append(RustSymbol(name = st"$p::${v.name}".render, artifact = RustArtifactKind.Variant, itemKind = i.kind, bindingKindOpt = None(), nameSpan = v.nameSpan,
-          itemSpan = i.span))
+          itemSpan = i.span, uncertain = i.uncertain))
         for (f <- v.fields) {
           r.append(RustSymbol(name = st"$p::${v.name}::${f.name}".render, artifact = RustArtifactKind.Field, itemKind = i.kind, bindingKindOpt = None(),
-            nameSpan = f.nameSpan, itemSpan = i.span))
+            nameSpan = f.nameSpan, itemSpan = i.span, uncertain = i.uncertain))
         }
       }
       i.body match {
         case Some(b) =>
           for (x <- b.bindings) {
             r.append(RustSymbol(name = st"$p::${x.name}".render, artifact = RustArtifactKind.Binding, itemKind = i.kind, bindingKindOpt = Some(x.kind),
-              nameSpan = x.nameSpan, itemSpan = i.span))
+              nameSpan = x.nameSpan, itemSpan = i.span, uncertain = i.uncertain))
           }
         case _ =>
       }
@@ -823,42 +875,42 @@ object RustIndex {
     * body block can coincide). A clause entry that no scope contains, a name in an attribute, is in the scope
     * it records. */
   @pure def symbolAt(offset: Z): Option[RustArtifact] = {
-    var itemOpt: Option[RustItem] = None()
-    for (i <- allItems if i.span.contains(offset)) {
-      itemOpt match {
-        case Some(cur) if cur.span.length < i.span.length =>
-        case _ => itemOpt = Some(i)
-      }
+    val k = itemTree.innermost(offset)
+    if (k < 0) {
+      return None()
     }
-    itemOpt match {
-      case Some(item) =>
-        var scopeOpt: Option[Scope] = None()
-        item.body match {
-          case Some(b) =>
-            for (sc <- b.scopes if sc.span.contains(offset)) {
-              scopeOpt match {
-                case Some(cur) if cur.span.length < sc.span.length =>
-                case _ => scopeOpt = Some(sc)
-              }
-            }
-          case _ =>
-        }
-        return Some(artifactIn(item, offset, scopeOpt))
-      case _ => return None()
+    val item = allItems(k)
+    val scopeOpt: Option[Scope] = item.body match {
+      case Some(b) =>
+        val s = bodyTrees(k)._1.innermost(offset)
+        if (s >= 0) Some(b.scopes(s)) else None()
+      case _ => None()
+    }
+    return Some(artifactIn(k, offset, scopeOpt))
+  }
+
+  /** `allItems` by span, for `symbolAt` */
+  @memoize def itemTree: SpanTree = {
+    return SpanTree.create(for (i <- allItems) yield i.span)
+  }
+
+  /** the scopes and the binding names of the item at position `k` of `allItems` by span (built when first asked for) */
+  @memoize def bodyTrees(k: Z): (SpanTree, SpanTree) = {
+    allItems(k).body match {
+      case Some(b) => return (SpanTree.create(for (sc <- b.scopes) yield sc.span), SpanTree.create(for (x <- b.bindings) yield x.nameSpan))
+      case _ => return (SpanTree.create(ISZ()), SpanTree.create(ISZ()))
     }
   }
 
-  @pure def artifactIn(item: RustItem, offset: Z, scopeOpt: Option[Scope]): RustArtifact = {
+  @pure def artifactIn(k: Z, offset: Z, scopeOpt: Option[Scope]): RustArtifact = {
+    val item = allItems(k)
     val base = RustArtifact(kind = RustArtifactKind.Item, item = item, fieldOpt = None(), variantOpt = None(), paramOpt = None(),
       clauseOpt = None(), entryOpt = None(), bindingOpt = None(), scopeOpt = scopeOpt)
     item.body match {
       case Some(b) =>
-        var j: Z = 0
-        while (j < b.bindings.size) {
-          if (b.bindings(j).nameSpan.contains(offset)) {
-            return base(kind = RustArtifactKind.Binding, bindingOpt = Some(b.bindings(j)))
-          }
-          j = j + 1
+        val j = bodyTrees(k)._2.innermost(offset)
+        if (j >= 0) {
+          return base(kind = RustArtifactKind.Binding, bindingOpt = Some(b.bindings(j)))
         }
       case _ =>
     }

@@ -337,10 +337,11 @@ fought the Phase 1 structure. Step 1 therefore changes it, with no change in wha
   - *Binders*: `prev`, `next`, and `ret` of `atomic_with_ghost!` are `ghost`, and `g` and the opened invariant are mutable,
     as vstd declares them.
   - *Derived*: the atomic predicate type is at the top of the `verus!` invocation, also for a function in a module or nested
-    in a function; every record has `uncertain`, from its source item and from damage in the part that gives its name.
+    in a function; every record has `uncertain`, from its source item and from damage in the part that gives its name
+    (not yet when the item was found uncertain after its records were made: review p7).
     Verus's Pascal case of non-ASCII names (`ñandu_x` to `ÑanduX`) is not done: Slang's `C` changes case of ASCII only.
   - *Lookups* go through indexes built once (`ChainIndex` by self type, owner path, trait, id, and offset), and an impl
-    keeps its generics as normalized text, so nothing is rescanned or lexed again. `gumboDocOwners` gives the item that
+    keeps its generics as normalized text, so nothing is rescanned or lexed again (but `symbolAt`, indexed in review p7). `gumboDocOwners` gives the item that
     carries the comment (`GumboDocId.ownerSpan`), not another with its path under `cfg`. `allSymbols` leaves out the target of
     `assume_specification`. What `getImpl` matches, for Phase 3's adapter: the self type with its arguments (the legacy
     `getImplH(GenericParam("API", "X_Get_Api"), "X_Application_Api")` is `getImpl("X_Application_Api<API>", None(),
@@ -549,11 +550,63 @@ clause keyword after `T:` in a where clause, which Verus reads as a bound. Contr
 and the step 9 macros from 232 to 230. Two candidate rules were dropped because Verus's verdicts depend on more than
 syntax (`ghost` as a `forall` binder of an invariant, and `ghost!` items).
 
+## Claude review p7 (2026-12-18)
+
+The review of everything since p5 (steps 9 and 10, the p6 fixes, the oracle, the paired fixtures, the mapping, and step
+11) was given to Codex, which ran out of credits before reporting (`codex-p7-run-out-of-credits.log`, five unverified
+leads); a fresh Claude subagent did it instead (`claude-review-p7.md`, on `codex-p7-snapshot/`): 0 P1, 4 P2, 4 P3, each
+reproduced by running it, and Codex's leads 1, 2, and 5 confirmed among them. All are fixed, each reproduced first:
+1. *Derived records of an uncertain item were exact* when the item became uncertain by starting in or running into damage:
+   that was decided after `itemOf` had made its records (954 of 5,000 random edits). It is decided before now, so the item,
+   its children, and its records get it; a `struct_with_invariants!` that is not a struct and a function makes everything in
+   it uncertain; and the index marks any record whose source item is uncertain. A test makes 1,000 single-token edits of a
+   source with every kind of derived record and finds none exact with an uncertain source.
+2. *Ghost code* is now one flag that follows Verus's `inside_ghost` (`syntax.rs`): the bodies of `spec`, `proof`, and
+   `axiom` functions, every clause entry, `assert`, `assume`, `reveal`, `hide`, and `assert forall`, the argument of
+   `Ghost(…)` and `Tracked(…)` (also with a turbofish), the value of an exec `let ghost` or `let tracked`, `proof { }`,
+   `proof!`, a call-site `atomically` block, and the blocks of the macros that expand into a proof. The credit rule and the
+   `tracked` closure argument rule use it; before, a credit in `let tracked y = { open_local_invariant!(credit => …); … }`
+   or in `Ghost({ … })` was a false error. 29 programs judged by Verus agree.
+3. *Attributes with no item after them* at the end of a file, module, impl, trait, or `verus!` body were dropped without a
+   word, with the GUMBO ids of a `verus_spec` among them. They are an error now ("Expected an item after attributes", as
+   rustc), a recovered region, and a warning for each id; an outer doc comment there is an error too (rustc E0585). Verus
+   rejects each of the 10 judged cases; in an impl it gives a coded error (E0584), which we report as well.
+4. *Fields and symbols carry certainty.* `fields(owner)` gives each candidate (a struct, union, or variant with that path)
+   with its item, in source order, so `cfg`-gated alternatives are no longer merged into one list, and `field(owner, name)`
+   gives the item with the field; `RustSymbol.uncertain` is its item's.
+5. *The element type of `assert_*_equal!`*: a `<` is reported only outside a macro's arguments and the leading `<…>` of a
+   qualified path; `k: tk!(Option<u8>)` and `k: <S as T>::A` are accepted, as by Verus (9 judged).
+6. *`symbolAt`* is a binary search plus a walk up the nesting (`SpanTree`, built once for the items and per item for its
+   scopes and bindings): 1,000, 4,000, and 16,000 functions take 7, 30, and 97 ms for one query each (14 and 178 ms before
+   for the first two). On the 11,245 oracle files and 421 damaged inputs, 32 million queries give what the scan gave.
+7. *The damage check of derived records* looks only at the item's own errors and, by binary search, at those found
+   before the items were parsed: 10,000 functions with an error and 20,000 with `atomically` parse in 861 ms (2,019 before;
+   799 without the errors).
+8. *The oracle comparison.* `orc5` prints each entry's keyword (`K lo:hi keyword`, `phase2-tools/oracle/orc5/kw.py` after
+   `patch.py`), and the test compares it and the entry's owner (the nearest scope around it that a contract does not add,
+   by kind and start). The files left out for an error of ours must be among six recorded ones (4 rustc files with nightly
+   syntax, and the `cfg_attr(any(), …)` probes `pr/5` and `pr/7`). `pr/518` and `pr/519` are no longer in `pr`: qualified,
+   Verus rejects them, and they were judged accepted only because the judge dropped "cannot find macro". The judge
+   (`rv/many.py`) now gives `UNRES` for a program whose only errors are a macro or attribute not found, and `cmp.py` leaves
+   those out. The reviewer's other doubt, that the import list left `assert_*_equal!` and `calc!` unexpanded, does not hold
+   at the pin: inside `verus!` they resolve with the list used, invalid programs are rejected with or without
+   `use vstd::assert_maps_equal;` and `use vstd::calc;`, and 150 programs sampled from each edit set show no macro or
+   attribute unresolved but those an edit renamed (`veruson!`, `#[ensures]`), so no earlier verdict changes. Four `l3`
+   files (smallvec 1.16.5 in the cargo cache) are gone from the machine, so the oracle has 11,245 files now.
+
+Not changed: the reviewer's minor accepted-but-rejected cases (`assume_specification[ S::f ](self)`, `impl for<'a> Tr<'a>
+for S`, and `reveal_with_fuel(f, 2 + 1)`, a Verus internal error) are left to Verus, as are doc comments at the end of a
+block.
+
+Rerun after the fixes: unit tests 92 pass (grids unchanged, no failure); the corpus of 62,578 files has no new error; the
+five edit sets give the same counts as step 11 (295 accepted that Verus rejects, 563 the other way); the recorded run
+of the four classes with both properties, 110 tests, all pass: the Verus corpus as in step 11, and the oracle on 11,235
+files (6 left out for a recorded error of ours, 4 that syn rejects) with 408,752 bindings, 100,119 entries with their
+keywords and owners, 926,256 uses, and 2,619,274 nodes, no difference.
+
 ## Open items (2026-12-18)
 
-Before Phase 2 closes:
-- A Codex review of everything since p5 on a fresh snapshot: Codex has not seen steps 9 and 10, the fixes of Claude review
-  p6, the oracle, the paired fixtures, the mapping, or step 11. Then Phase 2 closes.
+Before Phase 2 closes: committing the fixes of Claude review p7. Then Phase 2 closes.
 
 Known and accepted, unless the owner decides otherwise:
 - `VERUS_UNERASED_PROXY__<name>`, which Verus generates for every attribute-form `const fn` with `verus_spec`
@@ -561,8 +614,8 @@ Known and accepted, unless the owner decides otherwise:
 - The Pascal case of the atomic predicate type is ASCII only (`ñandu_x` gives `ñanduX`, Verus `ÑanduX`).
 - `verus_spec` in a `cfg_attr` is read whatever the condition; Verus drops it when the condition is false.
 
-For Phase 3: `getImpl`'s matching choices (review p6 entry above); `RustDerived.uncertain` and `GumboDocId.ownerSpan`
-are what a guarded lookup needs.
+For Phase 3: `getImpl`'s matching choices (review p6 entry above); `RustDerived.uncertain`, `GumboDocId.ownerSpan`, the
+candidates of `fields`, and `RustSymbol.uncertain` are what a guarded lookup needs.
 
 ## Steps
 

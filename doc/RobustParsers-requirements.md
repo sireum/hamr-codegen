@@ -1,6 +1,6 @@
 # Robust Parsers for HAMR Inputs and Outputs — Requirements
 
-Status (2026-12-18): in progress. Phase 0 (spike and inventories) and Phase 1 (Rust) are done; Phase 2 (Verus) is at its last step, the closing review and recorded runs. Its progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
+Status (2026-12-18): in progress. Phase 0 (spike and inventories) and Phase 1 (Rust) are done; Phase 2 (Verus) is at its last step: the closing review (Claude review p7) is done and its findings are fixed. Its progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
 
 ## 1. Background
 

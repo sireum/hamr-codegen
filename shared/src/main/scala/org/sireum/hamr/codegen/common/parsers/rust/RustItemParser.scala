@@ -298,7 +298,14 @@ object RustItemParser {
     val unclosedSorted = ops.ISZOps(unclosed).sortWith((x: (Z, Z), y: (Z, Z)) => x._1 < y._1)
     val p = RustItemParser(stream = RustStream.create(toks, m, unclosedSorted), markerIndex = MarkerIndex.create(markers), reporter = reporter,
       limits = limits, covered = covered.toIS, unclosed = unclosedSorted, errors = 0, warnings = 0, opaque = 0, docIds = Buffer.create[GumboDocId](),
-      fileAttrs = Buffer.create[RustAttr](), regions = regions, scopeCount = 0, derived = Buffer.create[RustDerived](), verusTop = ISZ())
+      fileAttrs = Buffer.create[RustAttr](), regions = regions, scopeCount = 0, derived = Buffer.create[RustDerived](), verusTop = ISZ(),
+      errorOffsets = Buffer.create[Z](), earlyErrors = ISZ())
+    for (m <- reporter.messages if m.isError) {
+      m.posOpt match {
+        case Some(pos) => p.errorOffsets.append(pos.offset)
+        case _ =>
+      }
+    }
     // unmatched delimiters: reported once each
     for (u <- unclosed) {
       val t = toks.tokens(u._1)
@@ -313,15 +320,33 @@ object RustItemParser {
       val from = toks.tokens(u._2).span.offset
       p.regions.append(Region(RegionKind.Uncertain, Span(from, t.span.end - from), st"unmatched '${t.text}'".render))
     }
+    p.earlyErrors = ops.ISZOps(p.errorOffsets.toIS).sortWith((x: Z, y: Z) => x < y)
     p.innerAttrs(0, n - 1, p.fileAttrs)
     val items = p.parseItems(start = 0, end = n - 1, modPath = ISZ(), container = RustItemKind.Module, verus = F, uncertain = F, isOpen = F, inSpec = F, depth = 0)
     // the record holds a copy of `reporter` when Slang code calls this (a mutable object stored in a field is copied)
     reporter.setMessages(p.reporter.messages)
+    // §4: a record derived from an uncertain item is never exact. Each record gets its item's certainty when it is
+    // made; this also covers an item found uncertain only afterwards (in a `struct_with_invariants!` that is not a
+    // struct and a function).
+    var uncSources = HashSSet.empty[(ISZ[String], Span)]
+    def collectUncertain(xs: ISZ[RustItem]): Unit = {
+      for (x <- xs) {
+        if (x.uncertain) {
+          uncSources = uncSources + ((x.path, x.span))
+        }
+        collectUncertain(x.children)
+      }
+    }
+    collectUncertain(items)
+    val derived: ISZ[RustDerived] = for (d <- p.derived.toIS) yield if (!d.uncertain && uncSources.contains((d.sourcePath, d.sourceSpan))) d(uncertain = T) else d
     return RustIndex(source = toks.source, tokens = toks, attrs = p.fileAttrs.toIS, items = items, markers = markers, placeholders = meta.placeholders,
       headers = meta.headers,
       docIds = p.docIds.toIS, lexErrors = toks.errorCount, parseErrors = p.errors, opaqueMacroCalls = p.opaque,
-      regions = p.regions.toIS, derived = p.derived.toIS)
+      regions = p.regions.toIS, derived = derived)
   }
+
+  /** `x` and everything in it, uncertain (§4) */
+  @strictpure def allUncertain(x: RustItem): RustItem = x(uncertain = T, children = for (c <- x.children) yield allUncertain(c))
 
   /** `s` in Pascal case as Verus's `convert_case` writes it: words split at `_`, `-`, spaces, a lower case letter before
     * an upper case one, letters next to digits, and before the last capital of an acronym (`HTTPCode`), each then
@@ -449,7 +474,12 @@ object MarkerIndex {
                              /** what Verus generates from the items (`RustIndex.derived`) */
                              val derived: Buffer[RustDerived],
                              /** the module path at the `verus!` invocation being parsed, where Verus puts the items it generates */
-                             var verusTop: ISZ[String]) {
+                             var verusTop: ISZ[String],
+                             /** the offset of each error, reported or only counted, in the order of reporting (`damagedIn`) */
+                             val errorOffsets: Buffer[Z],
+                             /** the offsets of the errors found before the items are parsed (the lexer's and the unmatched
+                               * delimiters'), sorted */
+                             var earlyErrors: ISZ[Z]) {
 
   /** Whether the item spanning tokens `[a, b)` is uncertain (§4): it starts inside an uncertain
     * region, or its own extent runs into one (an unclosed opener in it whose enclosing group ends
@@ -512,6 +542,7 @@ object MarkerIndex {
     * report, so reporting all of them in a hopeless file would take quadratic time. */
   def report(span: Span, kind: String, msg: String): Unit = {
     errors = errors + 1
+    errorOffsets.append(span.offset)
     if (errors <= limits.maxReported) {
       reporter.error(Some(stream.toks.source.pos(span)), kind, msg)
     } else if (errors == limits.maxReported + 1) {
@@ -1029,9 +1060,30 @@ object MarkerIndex {
         regions.append(Region(RegionKind.Recovered, spanOf(i, i + 1), "item"))
         i = i + 1
       } else if (attrsEnd >= end || tok(attrsEnd).kind == RustTokenKind.Eof) {
-        // only (inner) attributes are left
+        // attributes with no item after them (the container's inner attributes are skipped above): rustc and Verus reject
+        // them, and the GUMBO ids in a contract among them label nothing
+        if (attrsEnd > i) {
+          error(i, "Expected an item after attributes")
+          regions.append(Region(RegionKind.Recovered, spanOf(i, attrsEnd), "attributes without an item"))
+          var a = i
+          while (a < attrsEnd) {
+            val b = stream.attrEnd(a, attrsEnd)
+            if (b <= a) {
+              a = attrsEnd
+            } else {
+              if (RustStream.attrMacros(stream, a, b, "verus_spec").nonEmpty) {
+                for (l <- labelsIn(tok(a + 1).triviaStart, tok(b - 1).triviaEnd)) {
+                  warnLabel(l, "labels no clause entry")
+                }
+              }
+              a = b
+            }
+          }
+        }
         i = end
       } else {
+        // (the errors from here on are this item's until its nested items are parsed)
+        val errStart = errorOffsets.size
         val (h, br) = RustBodyParser.itemAt(stream = stream, i = i, end = end, verus = verus, inSpec = inSpec, invariantBody = container == RustItemKind.MacroCall,
           scopeBase = scopeCount, depth0 = depth, limits = limits)
         scopeCount = scopeCount + br.scopes.size
@@ -1055,8 +1107,10 @@ object MarkerIndex {
           // §4: an item overlapping an uncertain region (an unclosed delimiter's enclosing group) is
           // never presented as exact
           checkItem(h = h, br = br, container = container, verus = verus, isOpen = open || canRewrite(h.attrs))
-          val item = itemOf(h = h, br = br, start = i, end = end, modPath = path, verus = verus, uncertain = uncertain || afterDamage, isOpen = open || canRewrite(h.attrs), inSpec = inSpec, depth = depth)
-          items.append(if (!item.uncertain && itemUncertain(i, h.end)) item(uncertain = T) else item)
+          // (decided before `itemOf`, so that the item's children and the records derived from it get it too)
+          val item = itemOf(h = h, br = br, start = i, end = end, modPath = path, verus = verus, uncertain = uncertain || afterDamage || itemUncertain(i, h.end),
+            isOpen = open || canRewrite(h.attrs), inSpec = inSpec, depth = depth, errStart = errStart)
+          items.append(item)
           if (container == RustItemKind.MacroCall && item.kind == RustItemKind.Struct && path.size == modPath.size) {
             // in `struct_with_invariants!` the function after the struct is a method of it
             val gs: ISZ[String] = for (g <- item.generics) yield g.name
@@ -1067,6 +1121,22 @@ object MarkerIndex {
           afterDamage = h.kind == RustItemKind.Error && h.end > i && !isP(h.end - 1, ";") && !isP(h.end - 1, "}") && holdsQualifier(i, h.end, verus)
         }
         i = h.end
+      }
+    }
+    // an outer doc comment with no item after it documents nothing (rustc E0585), and its GUMBO ids are lost
+    val last: Z = if (i < end) i else end
+    if (container != RustItemKind.Fn && (isP(last, "}") || tok(last).kind == RustTokenKind.Eof)) {
+      var k = tok(last).triviaStart
+      while (k < tok(last).triviaEnd) {
+        val tr = stream.toks.trivia(k)
+        if ((tr.kind == TriviaKind.DocLineComment || tr.kind == TriviaKind.DocBlockComment) && !ops.StringOps(stream.toks.source.text(tr.span)).startsWith("//!") &&
+          !ops.StringOps(stream.toks.source.text(tr.span)).startsWith("/*!")) {
+          report(tr.span, RustItemParser.kind, "A doc comment with no item after it documents nothing")
+          regions.append(Region(RegionKind.Recovered, tr.span, "doc comment without an item"))
+          k = tok(last).triviaEnd
+        } else {
+          k = k + 1
+        }
       }
     }
     return items.toIS
@@ -1134,7 +1204,7 @@ object MarkerIndex {
 
   /** The item with header `h`, starting at token `start`, its members and nested items included.
     * `br` is what `itemAt` found in it: scopes, bindings, clauses, and its body or initializer. */
-  def itemOf(h: ItemHead, br: BodyResult, start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, isOpen: B, inSpec: B, depth: Z): RustItem = {
+  def itemOf(h: ItemHead, br: BodyResult, start: Z, end: Z, modPath: ISZ[String], verus: B, uncertain: B, isOpen: B, inSpec: B, depth: Z, errStart: Z): RustItem = {
     val attrs = Buffer.create[RustAttr]()
     for (a <- h.attrs) {
       attrs.append(attrAt(a))
@@ -1184,7 +1254,7 @@ object MarkerIndex {
       warnOrphans(h = h, verus = verus, heads = br.clauses, items = br.itemRanges, envelopes = br.envelopes, done = labels.toIS)
     }
     if (h.kind == RustItemKind.Fn && named) {
-      derivedOfFn(h = h, br = br, name = name, modPath = modPath, span = spanOf(start, h.end), unc = unc)
+      derivedOfFn(h = h, br = br, name = name, modPath = modPath, span = spanOf(start, h.end), unc = unc, errStart = errStart)
     }
     val headStart: Z = if (h.vis._2 > h.vis._1) h.vis._1 else if (h.quals.nonEmpty) h.quals(0)._1 else h.keyword
     // a constant without an initializer, or an item of another kind, has a body only for its clauses
@@ -1227,7 +1297,7 @@ object MarkerIndex {
         val open = h.name + 2
         // (unlike `seq!`, the name is no other crate's, and the macro wraps what it makes in `verus!` itself)
         if (isId(h.name, "struct_with_invariants") && open < h.end && stream.isOpener(open)) {
-          return base(children = withInvariants(h = h, open = open, modPath = modPath, unc = uncertain, isOpen = isOpen, inSpec = inSpec, depth = depth))
+          return base(children = withInvariants(h = h, open = open, modPath = modPath, unc = unc, isOpen = isOpen, inSpec = inSpec, depth = depth))
         }
         opaque = opaque + 1
         regions.append(Region(RegionKind.Opaque, spanOf(h.keyword, h.end), "macro invocation"))
@@ -1239,23 +1309,34 @@ object MarkerIndex {
   /** What Verus generates from the function `name` with header `h` (§5.5 `Derived`): the spec function of `dual_spec`, the
     * verified function of an attribute-form `with` (in a function with a body), and the predicate type of an atomic spec,
     * which is at the module level also for a method. */
-  def derivedOfFn(h: ItemHead, br: BodyResult, name: String, modPath: ISZ[String], span: Span, unc: B): Unit = {
+  def derivedOfFn(h: ItemHead, br: BodyResult, name: String, modPath: ISZ[String], span: Span, unc: B, errStart: Z): Unit = {
     val source = modPath :+ name
-    // a diagnostic in the tokens `[a, b)`: the part that gives a name is damaged
+    // a diagnostic in the tokens `[a, b)`: the part that gives a name is damaged. It is the item's own (its body's, or
+    // one reported since `errStart`), or one found before the items were parsed; the rest are other items'.
     def damaged(a: Z, b: Z): B = {
       val sp = spanOf(a, b)
       for (d <- br.diagnostics if sp.offset <= d._1.offset && d._1.offset < sp.end) {
         return T
       }
-      for (d <- reporter.messages if d.isError) {
-        d.posOpt match {
-          case Some(p) => if (sp.offset <= p.offset && p.offset < sp.end) {
-            return T
-          }
-          case _ =>
+      var k = errStart
+      while (k < errorOffsets.size) {
+        if (sp.offset <= errorOffsets.data(k) && errorOffsets.data(k) < sp.end) {
+          return T
+        }
+        k = k + 1
+      }
+      // the first early error at or after the span's start
+      var lo: Z = 0
+      var hi: Z = earlyErrors.size
+      while (lo < hi) {
+        val mid = (lo + hi) / 2
+        if (earlyErrors(mid) < sp.offset) {
+          lo = mid + 1
+        } else {
+          hi = mid
         }
       }
-      return F
+      return lo < earlyErrors.size && earlyErrors(lo) < sp.end
     }
     for (a <- h.attrs; v <- RustStream.attrMacros(stream, a._1, a._2, "verus_verify") if v.open >= 0) {
       for (r <- stream.splitTop(v.open + 1, stream.closeOf(v.open, v.limit), ",") if r._2 > r._1 && isId(r._1, "dual_spec")) {
@@ -1298,7 +1379,7 @@ object MarkerIndex {
     if (!shaped) {
       error(h.name, "struct_with_invariants holds a struct and then a spec function")
       // (what is there cannot be told for sure: the function's path, for one, depends on the struct)
-      return for (x <- r) yield x(uncertain = T)
+      return for (x <- r) yield RustItemParser.allUncertain(x)
     } else if (r(0).shapeOpt != Some(RustShape.Struct)) {
       error(h.name, "The struct of struct_with_invariants has named fields")
     } else if (r(1).mode != "spec") {
