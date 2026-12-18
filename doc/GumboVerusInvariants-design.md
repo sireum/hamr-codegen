@@ -443,8 +443,12 @@ invariants.
   - A startup barrier: no component enters its compute phase until every component has exited
     its initialize phase. A fault in `initialize` is not an exit.
   - The requirement that a consumer's first `get` on an incoming data port returns a value its
-    producer put. How to discharge parts of it is still OPEN (§6.3, O3: unconnected inputs, a
-    first read that fails to dequeue, VM producers), as are the `initialize` stubs.
+    producer put. Unconnected incoming data ports are rejected by the linter, for now. An
+    incoherent first read of a data port is ruled out by the schedule's timing assumption (one
+    core, no overruns). C `initialize` must not call getters (Frama-C). Generated
+    `initialize` stubs put the initial values that GUMBO `initialize` guarantees fix, and a TODO
+    otherwise. A VM component's VMM is held to the rule like a C component; until then, VM
+    components with output data ports are rejected.
 
 ### 6.2 Q5: data invariants as preconditions of GUMBO library functions (DECIDED 2026-12-18: (b), see O10)
 
@@ -611,30 +615,45 @@ hold:
   - Or drop the caller-supplied `Ghost` parameter, so the ghost/actual link is established by
     the trusted bridge, not chosen by the caller.
   - Affects today's integration assumes too.
-- **O3 (P1, W3). First received value. DECIDED 2026-12-18 except the stubs and parts of the
-  first-get guarantee (OPEN, below):** enforce AADL's rule that a component initializes every
-  **output data port** in its initialize entry point.
+- **O3 (P1, W3). First received value. DECIDED 2026-12-18:** enforce AADL's rule that a
+  component initializes every **output data port** in its initialize entry point.
   - **What it gives.** With the setter `requires` (D-Inv and `I_Guar`), the value each
     producer puts during initialization satisfies the invariants.
   - **First-get guarantee. Requirement DECIDED 2026-12-18:** a consumer's first `get` on an
     incoming data port must return a value that port's producer put. A put alone doesn't give
     that (Codex O3 review, `codex-o3-review.md`, P1): the data getter returns its retained
     payload, initially zero, whenever dequeue fails (`QueueTemplate.scala` ~300). The guarantee
-    is the conjunction of these obligations; how to discharge some of them is still OPEN:
-    1. **The producer puts in `initialize`.** Verus for Rust, Frama-C for C (below). VM
-       components: OPEN (below).
+    is the conjunction of these obligations:
+    1. **The producer puts in `initialize`.** Verus for Rust, Frama-C for C and for the VMM
+       of a VM component (below).
     2. **Every initialize finishes before any compute.** The startup barrier (below).
     3. **No component gets before the barrier.** Rust already can't: the initialization
        phase type implements the put capability but not the get one (`CRustApiPlugin` ~269).
-       C: the Frama-C contract of `initialize` must rule out calls to the getters (PROPOSED).
-    4. **Every incoming data port has a producer.** Unconnected data inputs have none. OPEN:
-       reject them in the linter, or require an initial value in the model.
-    5. **The first dequeue succeeds.** It fails when the consumer's representation check
-       rejects the value (`QueueTemplate.scala` ~760) or when the read is incoherent (~883).
-       The producer must put only valid representations: Rust's types give that, and for C the
-       Frama-C proof must cover it. Whether a first read can be incoherent under the schedules
-       (the producer can't be writing during the barrier-ordered first read) is OPEN; show it,
-       or have the getter retry.
+       C: the Frama-C contract of `initialize` must rule out calls to the getters (DECIDED
+       2026-12-18).
+    4. **Every incoming data port has a producer. DECIDED 2026-12-18:** the linter rejects
+       unconnected incoming data ports, for now. This is about data ports only; event and
+       event data inputs hold no value.
+    5. **The first dequeue succeeds.** This concerns data ports, and only their first `get`.
+       - A data port is a one-element queue. Its getter (`getClientDataGetter_C_Method`
+         ~278) dequeues, and on failure returns the retained `last_<p>_payload`, a global
+         that starts at zero. After one successful read the fallback is the last valid value,
+         which is AADL's data-port semantics. Before it, the fallback is zero.
+       - Event data ports aren't affected: they keep no value, and a failed dequeue just means
+         "no message" (the getter returns false / `None`).
+       - The first dequeue fails if the queue is empty, if the consumer's representation check
+         rejects the value (~760), or if the read is incoherent (~883).
+         - Empty: ruled out by obligations 1, 2 and 4.
+         - Rejected representation: the producer must put only valid representations. Rust's
+           types give that; for C the Frama-C proof must cover it.
+         - Incoherent: the producer wrote the element while the consumer was copying it.
+           DECIDED 2026-12-18: covered by the schedule's timing assumption, with no retry.
+           On one core under a static schedule, the producer can't run while the consumer
+           runs. So an incoherent read needs the consumer to be preempted mid-copy (its domain
+           slot or MCS budget ends), and the producer's next dispatch to put meanwhile. The
+           static schedule already assumes every compute finishes within its slot or budget.
+           The first-get guarantee states that assumption as a premise: one core (the
+           generated systems place no PD on another core) and no overruns.
     6. Optional run-time backstop, not a proof: a per-in-port "received" flag in the bridge,
        with the getter reporting a read before the first successful receive.
 
@@ -698,23 +717,53 @@ hold:
         `QueueTemplate` alone would be lost there. The user-land scheduler's own puts are not
         application ports.
       - It would only detect a missing put at boot, not prove the rule.
-  - **Generated `initialize` stubs. OPEN (2026-12-18).** Today the C stub only prints and the
-    Rust stub only logs, so every newly generated component with an output data port fails the
-    rule (Rust components fail Verus). Options:
-    - the stub puts a value with a TODO comment: the Q3 witness default for Rust (§4.2a), a zero
-      value for C. Visible in an editable file, unlike the rejected payload seeding below.
-    - Codex (P2) prefers no put: a TODO per port, and generated puts only where the model gives
-      explicit initial values. A default put lets a developer who never chose an initial value
-      pass O3. The witness satisfies D-Inv but not necessarily `I_Guar` or the intended initial
-      state, and a C zero not even D-Inv. Example: the C structs/arrays producer's `initialize`
-      is empty (`producer_producer_user.c` ~5).
-  - **VM components** (Codex, P2). `VmUser`'s `initialize` starts the guest and returns
-    without putting anything, so returning from it doesn't mean the guest has put its outputs.
-    They need explicit initial values put by the VMM, or a guest-ready protocol. Don't exempt
-    them silently.
+  - **Generated `initialize` stubs. DECIDED 2026-12-18: puts from GUMBO initial values, a TODO
+    otherwise.** Today the C stub only prints and the Rust stub only logs, so every newly
+    generated component with an output data port fails the rule (Rust components fail Verus).
+    - Rejected: a default put in every stub (the Q3 witness for Rust, zero for C, with a TODO).
+      Codex (P2): it lets a developer who never chose an initial value pass O3; the witness
+      satisfies D-Inv but not necessarily `I_Guar` or the intended initial state, and a C zero
+      not even D-Inv. Example: the C structs/arrays producer's `initialize` is empty
+      (`producer_producer_user.c` ~5).
+    - **Where the initial values come from.** HAMR has
+      no initial-value property for ports today (no `Initial_Value` in the AADL, SysML or codegen
+      sources). The model already states initial values in GUMBO `initialize` guarantees,
+      e.g. Isolette's `REQ_MMM_1`: `monitor_mode == Monitor_Mode.Init_Monitor_Mode`, and
+      `REQ_MA_1`: `alarm_control == On_Off.Off & lastCmd == On_Off.Off`.
+      - Split each `initialize` guarantee at `&`. A conjunct of the form
+        `<out data port> == <expression without ports or state variables>` gives that port's
+        initial value, and the stub gets `api.put_<p>(<expression>)`, translated the way GUMBO
+        expressions already are for Rust (and later C).
+      - A port whose guarantees only constrain it (e.g. `x >= 0`), or that has none, gets a TODO
+        and no put, so Verus (later Frama-C) reports it until the developer picks a value.
+      - The generated put satisfies the guarantee by construction. If it breaks a data
+        invariant, the model is inconsistent, and Verus says so.
+      - Alternatives not supported today: an AADL property on the port (the Data Model annex's
+        `Data_Model::Initial_Value`; not checked whether it may apply to ports) with a SysML
+        equivalent, or a new GUMBO construct (it would repeat the guarantee).
+      - Stubs are written once, into editable files, so this helps only newly generated
+        components.
+  - **VM components. DECIDED 2026-12-18: the VMM is held to the rule like a C component;
+    until then, VM components with output data ports are rejected.** (Codex, P2.)
+    - A VM component is one protection domain running the VMM (generated C, `VmUser`, in an
+      editable file) and a guest. The VMM has the usual C bridge with `put_<p>`; nothing
+      generated connects the guest to the ports (the developer's VMM code would copy between
+      guest memory and the ports).
+    - The VMM's `initialize` starts the guest and returns without putting anything. The guest
+      is still booting, so neither puts the output data ports before the barrier.
+    - Decided: the VMM's `initialize` puts every output data port, like a C component's. The
+      same Frama-C proof applies, and the `VmUser` stub gets the puts from GUMBO initial values
+      (TODO otherwise). libvmm calls get simple trusted contracts; only the puts need proving.
+      The guest's outputs replace these values once it runs, as AADL expects.
+    - Until the Frama-C step lands, the linter rejects VM components with output data ports. No
+      INSPECTA model has one today: every VM there only receives (e.g. `vmR_data`).
+    - Rejected: a guest-ready protocol (the VMM signals the barrier only once the guest has
+      booted and sent its first outputs). Every component's compute would wait for a guest
+      boot, it needs a driver in the guest, and the guest isn't verified anyway.
   - **System verification** (§7 step 6; Codex, P2). Report each connection as statically
-    proven, checked at run time, or assumed. Mark VM and non-Verus Rust producers as unverified
-    unless otherwise discharged, and C producers too until the Frama-C step lands. Count every
+    proven, checked at run time, or assumed. Mark non-Verus Rust producers as unverified unless
+    otherwise discharged, and C and VMM producers too until the Frama-C step lands. Values a
+    guest produces later rest on trust. Count every
     writer, including the test
     controller's direct enqueues (`TestSchedulerPlugin` ~798), which skip the producer's put.
     A boot check or a logging monitor is not a producer guarantee.
@@ -881,11 +930,17 @@ Part A design:
      - scan all INSPECTA models (`microkit`, `microkit_mcs`, `microkit_sysml`), Rust and C
        components alike, and fix or ask about the components that don't initialize their output
        data ports (known so far: Isolette `drf`, `dmf` `internal_failure`; the C components
-       weren't scanned yet).
+       weren't scanned yet);
+     - linter errors for unconnected incoming data ports and for VM components with output
+       data ports (`MicrokitLinterPlugin`), and fix or ask about the INSPECTA models they
+       reject;
+     - Rust `initialize` stubs: a put for each output data port whose value a GUMBO
+       `initialize` guarantee fixes (`<port> == <expression without ports or state>`), and a
+       TODO for the others. The C stubs follow with the Frama-C step.
 
      Not in 0c: C producers (a Frama-C proof, after the GUMBO-to-C translation lands; §6.3,
-     O3), and the still OPEN items: the `initialize` stubs, unconnected data inputs, a first
-     read that fails to dequeue, and VM components.
+     O3; with it the C and `VmUser` stubs, the no-getter rule, and lifting the VM output-port
+     rejection).
 
      Verify:
      - the goldens change for every Rust component with an output data port and for the
