@@ -378,10 +378,141 @@ It found two things, both fixed: `symbolAt` gave no scope for an entry that is o
 `by(…)`, the `type P` of an atomic spec), which lies outside every scope of its item, so it now gives the scope the entry
 records; and the clauses inside an atomic spec in an attribute were recorded with the macro form.
 
+## Production mapping (2026-12-18)
+
+What checks each production of inventory §4.A–§4.J independently (exit criterion). The evidence was counted, not
+recalled (`phase2-tools/mapping/`): a pattern for each production, matched against the inputs of each check.
+- *oracle*: the comparison of `RustParserSpikeTest` with `orc5` (bindings, clause entries, name uses, and trees), with
+  the number of files of the Verus repository and of the HAMR models that have the production.
+- *item comparison*: step 7's comparison of item data with `verus_syn` on 16,264 files (qualifiers, modes, publish,
+  returns, fields, variants, paths).
+- *verdicts*: small programs that the pinned Verus judged and we agree with (the archived sets of steps 4 to 9, the
+  reviews, and those added here), in `RustParserUnitTest`.
+- *edits*: one-token edits of a source that has the production, judged by Verus (steps 5 to 9).
+- *Verus's parser*: the parsers of `builtin_macros`, copied into the oracle.
+- *pairs*: the paired fixtures above. *derived names*: names Verus generates, each compiled by it (step 10).
+- *recorded region*: recognized and not parsed, by design; the Verus corpus test fails on anything unparsed that is not
+  recorded.
+
+| # | Production | Checked by | Note |
+|---|---|---|---|
+| 1 | Function modifier order | oracle (294 Verus files, 1116 HAMR files); item comparison; 38 verdicts; edits |  |
+| 2 | Fn mode | oracle (306 Verus files, 1122 HAMR files); item comparison; 273 verdicts; edits |  |
+| 3 | Publish (openness) | oracle (286 Verus files, 386 HAMR files); item comparison; 35 verdicts; edits |  |
+| 4 | broadcast fn | oracle (148 Verus files); item comparison; 5 verdicts; edits |  |
+| 5 | Bodiless fn | oracle (146 Verus files, 29 HAMR files); item comparison; 15 verdicts; edits | Which modes may lack a body is checked by fixtures from the cited lines (`syntax.rs:1384-1446`). |
+| 6 | broadcast group | oracle (132 Verus files); item comparison; 14 verdicts; edits |  |
+| 7 | broadcast use (item) | oracle (138 Verus files); item comparison; 19 verdicts; edits |  |
+| 8 | assume_specification | oracle (123 Verus files, 14 HAMR files); item comparison; 29 verdicts; edits |  |
+| 9 | global size_of | oracle (1 Verus files); item comparison; 17 verdicts; edits |  |
+| 10 | global layout | item comparison; 11 verdicts |  |
+| 11 | Mode on const | oracle (2 Verus files, 4 HAMR files); item comparison; 20 verdicts; edits |  |
+| 12 | const with ensures | oracle (4 Verus files); item comparison; 9 verdicts; edits | That only `exec const` takes `ensures` is a VIR rule, left to Verus. |
+| 13 | Mode / ensures on static | oracle (4 HAMR files); item comparison; 7 verdicts; edits |  |
+| 14 | Trait / impl const modes | oracle (2 Verus files, 4 HAMR files); item comparison; 20 verdicts; edits | Trait consts take no `ensures`: fixture from `item.rs:2664-2700`. |
+| 15 | Data mode on struct / enum | oracle (64 Verus files); item comparison; 5 verdicts; edits |  |
+| 16 | Data mode on field | oracle (96 Verus files, 327 HAMR files); item comparison; 9 verdicts; edits |  |
+| 17 | Nested Verus items in blocks | oracle (120 Verus files, 4 HAMR files); item comparison; 174 verdicts; edits | Which words start a nested item: fixtures from the cited lines; the oracle compares the nested items it finds. |
+| 18 | verus! container | oracle (302 Verus files, 2355 HAMR files); item comparison; 608 verdicts; edits |  |
+| 19 | verus_impl! / verus_trait_impl! | oracle (8 Verus files); item comparison; 1 verdict |  |
+| 20 | SignatureSpec (order) | oracle (286 Verus files, 1296 HAMR files); 35 verdicts; edits; pairs |  |
+| 21 | Prover | oracle (40 Verus files); 8 verdicts; edits; pairs |  |
+| 22 | requires | oracle (371 Verus files, 999 HAMR files); 65 verdicts; edits; pairs |  |
+| 23 | recommends … via | oracle (139 Verus files, 2 HAMR files); 8 verdicts; edits; pairs |  |
+| 24 | ensures | oracle (350 Verus files, 1344 HAMR files); 88 verdicts; edits; pairs |  |
+| 25 | default_ensures | oracle (32 Verus files); 3 verdicts; pairs |  |
+| 26 | returns | oracle (83 Verus files); 5 verdicts; pairs |  |
+| 27 | decreases … when … via | oracle (94 Verus files, 3 HAMR files); 22 verdicts; edits; pairs |  |
+| 28 | opens_invariants | oracle (70 Verus files); 14 verdicts; edits; pairs |  |
+| 29 | no_unwind | oracle (74 Verus files); 3 verdicts; edits; pairs |  |
+| 30 | Fn-level with | oracle (59 Verus files, 152 HAMR files); 33 verdicts; edits; derived names (`_VERUS_VERIFIED_<f>`) |  |
+| 31 | Atomic spec | 10 verdicts; edits; pairs; derived names (the predicate type) |  |
+| 32 | Named / mode return | oracle (234 Verus files, 316 HAMR files); item comparison; 19 verdicts; edits; pairs |  |
+| 33 | tracked param | oracle (96 Verus files); item comparison; 9 verdicts; edits |  |
+| 34 | Ghost(x) / Tracked(x) param pattern | oracle (33 Verus files); 8 verdicts; edits |  |
+| 35 | Spec-list grammar (Spec) | oracle (456 Verus files, 1348 HAMR files); 205 verdicts; edits | The list grammar is that of every clause, compared entry by entry by the oracle. |
+| 36 | Per-entry attributes | oracle (3 Verus files); 3 verdicts | Not at the start of an entry, an inner attribute is rejected (found by the mapping, fixed). |
+| 37 | Struct-literal restriction in clause heads | oracle (10 Verus files, 1 HAMR files); 3 verdicts | No fixture before the mapping; 6 judged programs now. |
+| 38 | Closure contract | oracle (4 Verus files); 2 verdicts; edits; pairs |  |
+| 39 | Closure arg mode | 4 verdicts; edits | In ghost code only `proof_fn` closures take `tracked` arguments (found by the mapping, fixed); exec closures do. |
+| 40 | proof_fn closure | 3 verdicts; edits | Whether a `proof_fn` closure is in proof mode is left to Verus. |
+| 41 | spec_fn type | oracle (69 Verus files); 3 verdicts |  |
+| 42 | FnSpec type (deprecated) | oracle (23 Verus files); 1 verdict |  |
+| 43 | proof_fn type | 7 verdicts |  |
+| 44 | Ghost<T> / Tracked<T> | oracle (65 Verus files, 277 HAMR files); 24 verdicts; edits | Ordinary types; the oracle sees them only through the bindings of their names. |
+| 45 | Ghost(e) / Tracked(e) expressions | oracle (59 Verus files, 277 HAMR files); 156 verdicts; edits | Ordinary calls; their trees are compared. |
+| 46 | while specs | oracle (7 Verus files, 3 HAMR files); 3 verdicts; pairs |  |
+| 47 | loop specs | oracle (7 Verus files); 2 verdicts; pairs |  |
+| 48 | for specs and iterator name | oracle (7 Verus files); 1 verdict; edits; pairs |  |
+| 49 | Call-site atomically | 1 verdict; edits |  |
+| 50 | let ghost / let tracked | oracle (77 Verus files); 23 verdicts; edits |  |
+| 51 | Exec let with Ghost(x)/Tracked(x) | oracle (24 Verus files); 2 verdicts |  |
+| 52 | proof block | oracle (33 Verus files, 157 HAMR files); 5 verdicts; edits |  |
+| 53 | assert | oracle (174 Verus files, 13 HAMR files); 65 verdicts; edits |  |
+| 54 | assert forall | oracle (82 Verus files); edits |  |
+| 55 | assume | oracle (12 Verus files, 1 HAMR files); 4 verdicts |  |
+| 56 | reveal / reveal_with_fuel / hide | oracle (67 Verus files); 4 verdicts; edits |  |
+| 57 | broadcast use (statement) | oracle (126 Verus files); 17 verdicts |  |
+| 58 | &&& / \|\|\| | oracle (120 Verus files, 4 HAMR files); 5 verdicts |  |
+| 59 | Implication / equivalence | oracle (225 Verus files, 295 HAMR files); 11 verdicts; edits |  |
+| 60 | Extended equality | oracle (126 Verus files, 2 HAMR files); 2 verdicts |  |
+| 61 | Chained comparison | oracle (38 Verus files, 3 HAMR files); 1 verdict |  |
+| 62 | is / isnt | oracle (44 Verus files, 414 HAMR files); 1 verdict; edits |  |
+| 63 | has / hasnt | oracle (103 Verus files, 274 HAMR files); 1 verdict |  |
+| 64 | matches | oracle (18 Verus files, 4 HAMR files); 1 verdict; edits |  |
+| 65 | View @ | oracle (142 Verus files, 286 HAMR files); 1 verdict |  |
+| 66 | Arrow field | oracle (22 Verus files); 1 verdict |  |
+| 67 | final(e) | oracle (92 Verus files, 402 HAMR files); 2 verdicts |  |
+| 68 | old(e) | oracle (118 Verus files, 425 HAMR files); 1 verdict | An ordinary call; that a `&mut` parameter needs `old` or `final` in `ensures` is a VIR rule, left to Verus. |
+| 69 | int/nat casts | oracle (117 Verus files, 6 HAMR files); 1 verdict |  |
+| 70 | forall / exists | oracle (168 Verus files, 21 HAMR files); 17 verdicts; edits |  |
+| 71 | choose | oracle (56 Verus files); 2 verdicts |  |
+| 72 | Outer #[trigger] | oracle (191 Verus files, 20 HAMR files); 1 verdict; edits |  |
+| 73 | Inner #![trigger …] | oracle (92 Verus files); 10 verdicts; edits |  |
+| 74 | #![auto], #![all_triggers] | oracle (46 Verus files); 3 verdicts |  |
+| 75 | Ensures-group triggers | oracle (58 Verus files); 6 verdicts; edits |  |
+| 76 | Pattern grammar | oracle (1750 Verus files, 911 HAMR files); 9 verdicts | Patterns are compared as bindings (name, kind, mutability, mode) and what each use resolves to. |
+| 77 | Ghost(x) / Tracked(x) destructuring | oracle (37 Verus files); 11 verdicts; edits |  |
+| 78 | Return pattern | oracle (537 Verus files, 338 HAMR files); 20 verdicts; edits |  |
+| 79 | Owner dispatch | oracle (8 Verus files, 52 HAMR files); 398 verdicts; edits; pairs |  |
+| 80 | Fn: SignatureSpecAttr | oracle (52 HAMR files); 41 verdicts; edits; pairs; derived names (`_VERUS_VERIFIED_<f>`) |  |
+| 81 | Fn-level with (attribute) | 16 verdicts; edits |  |
+| 82 | by(prover) / atomically in attribute form | 9 verdicts; pairs |  |
+| 83 | Closure owner | 43 verdicts; edits; pairs |  |
+| 84 | Loop owners: LoopSpec | 53 verdicts; edits; pairs |  |
+| 85 | const / static owner | 12 verdicts; edits; pairs |  |
+| 86 | Call / expression owner: WithSpecOnExpr | 91 verdicts; edits; pairs |  |
+| 87 | let owner | 29 verdicts; edits; pairs |  |
+| 88 | proof! | oracle (4 Verus files, 1 HAMR files); 48 verdicts; edits |  |
+| 89 | proof_decl! | oracle (2 Verus files); 28 verdicts; edits |  |
+| 90 | proof_with! | oracle (5 Verus files); 79 verdicts; edits; pairs |  |
+| 91 | #[verus_verify(…)] | oracle (5 Verus files, 52 HAMR files); 34 verdicts; edits; derived names (`dual_spec`) |  |
+| 92 | cfg_attr-gated verus_spec | 10 verdicts; edits | The condition is not evaluated (open item); Verus drops a false one. |
+| 93 | #[verifier::name] | oracle (301 Verus files, 529 HAMR files); 6 verdicts | Which names Verus knows is not checked: any `verifier::name` is accepted. |
+| 94 | Legacy #[verifier(name)] | oracle (12 Verus files); 5 verdicts |  |
+| 95 | #[via_fn] | oracle (3 Verus files); 2 verdicts | That the function is used by `decreases … via` is left to Verus. |
+| 96 | #[verus::internal(...)] | oracle (32 Verus files) | Produced by expansion, not written: the oracle compares the vstd files that have it. |
+| 98 | calc! | oracle (20 Verus files); Verus's parser `CalcInput` in the oracle; 31 verdicts; edits |  |
+| 99 | seq!, set!, map!, imap!, iset! | oracle (59 Verus files, 5 HAMR files); 28 verdicts; edits |  |
+| 100 | assert_by_contradiction!, assert_*_equal! | oracle (16 Verus files); 46 verdicts; edits |  |
+| 101 | open_*_invariant!, *_atomic_update! | oracle (11 Verus files); 40 verdicts; edits |  |
+| 102 | atomic_with_ghost! | oracle (8 Verus files); Verus's parser `AG` in the oracle; 28 verdicts |  |
+| 103 | struct_with_invariants! | oracle (4 Verus files); Verus's parser `SDI`/`InvariantDecl` in the oracle; 24 verdicts; edits; derived names (`FieldType_…`, `InvariantPredicate_auto_…`) |  |
+| 104 | state_machine!, tokenized_state_machine!, case_on_*! | recorded region (4 Verus files) | Recognized, not parsed: a recorded opaque region (the Verus corpus test fails on an unrecorded one). |
+| 105 | verus_enum_synthesize, is_variant, Structural | recorded region (4 Verus files, 156 HAMR files) | Attributes and derives with no syntax of their own: the item they are on is parsed as usual. |
+| 106 | contrib macros | recorded region (1 Verus files) | Recognized, not parsed: a recorded opaque region. |
+| 107 | Internal expansion macros | recorded region (61 Verus files) | Expansion plumbing, not written by users: a recorded opaque region where it occurs (vstd). |
+
+The mapping found three things, all fixed: an inner attribute in the middle of an entry
+(`r > #![verifier::proof_note("n")] 0`) was accepted; so was a `tracked` argument of a closure that is not `proof_fn` in
+ghost code (proof code or a spec function), which the macro leaves for rustc to reject; and a fixture of step 4 had
+required that, written before Verus could be run. Rules that it showed to be Verus's own and not syntax: that a
+`&mut` parameter needs `old` or `final` in `ensures`, how a `#[via_fn]` function is used, and that a `proof_fn` closure
+is in proof mode (left to Verus already).
+
 ## Open items (2026-12-18)
 
 Before Phase 2 closes:
-- The mapping of each production of inventory §4.A–§4.J to what checks it independently (exit criterion).
 - Step 11's recorded run of the corpus and the oracle, and a Codex review of everything since p5 on a fresh snapshot:
   Codex has not seen steps 9 and 10, the fixes of Claude review p6, or the oracle.
 
@@ -489,7 +620,10 @@ reviewer's, on `syn` and `verus_syn`) with what it could not see:
   and `output_invariant` for `struct_with_invariants!`, whose predicate has no `self`.
 
 The comparison is a test now (`RustParserSpikeTest`, skipped unless `parsers.oracle` names the dumps): bindings (name,
-kind, mutability, mode), clause entries with the `when` and `via` parts, and what each name use sees and resolves to. On
+kind, mutability, mode), clause entries with the `when` and `via` parts, what each name use sees and resolves to, and the
+trees, node kinds and spans but of patterns (compared as bindings): 2,623,441 nodes agree. Our trees keep three shapes
+otherwise, 1,511 nodes in all: `&&x` is one reference and `x.0.0` one field access (the lexer's `&&` and `0.0` are one
+token), and the generic arguments of a turbofish are types; and syn gives a bodiless function a block. On
 the 6,958 files of the HAMR models, 3,992 of the Verus repository and its vstd copies, and the 289 small programs of steps
 8 and 9 that Verus accepts, it compares 409,408 bindings, 100,119 entries, and 927,431 name uses. All agree but in one
 rustc file whose `box` patterns `syn` keeps as tokens. What it does not compare: the names of `with`, `by`, and

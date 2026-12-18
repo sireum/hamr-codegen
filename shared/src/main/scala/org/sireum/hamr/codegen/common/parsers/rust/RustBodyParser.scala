@@ -310,7 +310,7 @@ object RustBodyParser {
       diagnostics = Buffer.create[(Span, String)](), scopes = Buffer.create[Scope](), bindings = Buffer.create[Binding](),
       scopeStack = Buffer.create[Z](), openLets = Buffer.create[Z](), itemRanges = Buffer.create[(Z, Z, Z, B, B)](), regions = Buffer.create[Region](),
       clauses = Buffer.create[ClauseHead](), scopeBase = scopeBase, brokenList = F, bodyNode = None(), ownerSpecs = ISZ(), inSpec = F,
-      envelopes = Buffer.create[(Z, Z)](), stmtMacro = -1, invariantBody = F, invariantFields = Buffer.create[Z](), inProof = F, damagedItems = Buffer.create[Z]())
+      envelopes = Buffer.create[(Z, Z)](), stmtMacro = -1, invariantBody = F, invariantFields = Buffer.create[Z](), inProof = F, damagedItems = Buffer.create[Z](), inSpecFn = F)
   }
 
   /** Parse the item starting at `i`, a function's parameters, clauses, and body included; members of
@@ -388,7 +388,9 @@ object RustBodyParser {
                                * block of a macro that expands into a proof. `open_atomic_invariant!` needs a credit there. */
                              var inProof: B,
                              /** `BodyResult.damagedItems` */
-                             val damagedItems: Buffer[Z]) {
+                             val damagedItems: Buffer[Z],
+                             /** The code here is the body of a `spec` function, which is ghost code as proof code is */
+                             var inSpecFn: B) {
 
   // ------------------------------------------------------------------ tokens
 
@@ -3442,13 +3444,16 @@ object RustBodyParser {
     val itemEnd = pastBlockOrSemi(k, end)
     if (full && hasBody) {
       val ix = scopes.len
-      val inProof0 = inProof
+      val (inProof0, inSpecFn0) = (inProof, inSpecFn)
       inProof = F
+      inSpecFn = F
       for (q <- h.quals) {
         inProof = inProof || isId(q._1, "proof") || isId(q._1, "axiom")
+        inSpecFn = inSpecFn || isId(q._1, "spec")
       }
       val (body, _): (SyntaxNode[RustNodeKind.Type], Z) = if (invariantBody) invariantDecls(k, itemEnd) else block(k, itemEnd)
       inProof = inProof0
+      inSpecFn = inSpecFn0
       bodyNode = Some(body)
       if (bodySees.nonEmpty && ix < scopes.len) {
         val sc = scopes.data(ix)
@@ -4373,6 +4378,10 @@ object RustBodyParser {
     var marked = F
     var n0 = stream.attrEnd(i, end)
     while (n0 > i) {
+      // (an entry or a block takes its inner attributes before its first expression or statement)
+      if (isP(i + 1, "!")) {
+        error(i, "An inner attribute '#![…]' is only at the start of a clause entry or a block")
+      }
       if (verus && isP(i + 1, "[") && isId(i + 2, "trigger")) {
         marked = T
         if (i + 4 < n0) {
@@ -5314,10 +5323,20 @@ object RustBodyParser {
     if (!isP(bar, "|")) {
       return k
     }
+    // (in ghost code only `proof_fn` closures have `tracked` arguments: the macro rewrites them there, and in exec code, and
+    // leaves the word elsewhere, where rustc rejects it, Verus at the pin; ghost code is known here as proof code or the body
+    // of a spec function, and the rest is left to Verus)
+    var proofFn = F
+    for (j <- start until bar) {
+      proofFn = proofFn || isId(j, "proof_fn")
+    }
     // a missing `|` ends the parameters at whatever cannot be one
     while (k < end && !isP(k, "|") && !endsClosureParams(k)) {
       // Verus `tracked` comes before the attributes (syn `closure_arg`); `assert forall` does not take it
       val isTracked = verus && !isId(start, "assert") && isId(k, "tracked") && !isP(k + 1, "::")
+      if (isTracked && bk == BindingKind.ClosureParam && !proofFn && (inProof || inSpecFn)) {
+        error(k, "In ghost code only a proof_fn closure has 'tracked' arguments")
+      }
       val ps = stream.attrsEnd(if (isTracked) k + 1 else k, end)
       val (pat, afterPat) = pattern(ps, end, F)
       bindNode(pat, bk, if (isTracked) "tracked" else "")
