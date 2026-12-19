@@ -187,7 +187,8 @@ verus! {
     Temp_i_MaxMinEarthTemperatures_spec(value)
   }
 
-  // exec versions for GUMBOX (same bodies, generated through the existing exec translation)
+  // exec versions for GUMBOX (same bodies, generated through the existing exec translation);
+  // under the decided O10 layout they live in `data_inv_exec`, and come with GUMBOX (step 5)
   pub fn D_Inv_Temp_i(value: Temp_i) -> (r: bool) ensures r == D_Inv_Temp_i_spec(value) { ... }
 }
 ```
@@ -231,6 +232,8 @@ also be more than one library-annex crate.
 **Decided (2026-12-18, Q1): a new generated crate `data_inv`**, emitted only when some touched
 type has an invariant (G5). It depends on `data` and on the library crates its invariants call,
 and it is added to the `Cargo.toml` of components whose ports or state vars use such a type.
+(Superseded by the O10 layout: `data_inv` depends on `data` only, and library-calling
+invariants wait for step 8; see §7 step 1.)
 Layout mirrors `data`: `data_inv::<Pkg>::D_Inv_<T>_spec`. (Rejected alternative: put the
 predicates in `data` when no invariant calls a library function. That gives two code paths.)
 
@@ -825,9 +828,13 @@ Part A design:
 - **O4. Out-port ghost D-Inv initialization and preservation** (§4.3): exact contract shape, and
   when sys-VC may list it as a guarantee (§4.5).
 - **O5. `this` → `value` normalization** for invariant receivers, including indexed fields
-  (§4.1). This replaces the old Q6: the SysML invariant-index model needs it.
+  (§4.1). This replaces the old Q6: the SysML invariant-index model needs it. DONE in step 1:
+  a field-name → `<param>.<field>` substitution plus `this` → `<param>` in the invariant
+  context, with a parameter name fresh against the clause's identifiers (no binder capture).
+  The indexed form `(this).a(i)` is handled but not tested: the sireum.jar used to make the
+  test model's AIR rejects indexing inside a data invariant.
 - **O6. Exec checker evaluation safety** (§4.1): short-circuit operators, supported-expression
-  set, diagnostics.
+  set, diagnostics. Moved to step 5, with the exec checkers (`data_inv_exec`).
 - **O7 (was Q2). Diagnostics. DECIDED 2026-12-18** (Claude, reviewed by Codex,
   `codex-o7-review.md`; probes `o7-probe-*.rs`):
 
@@ -1000,13 +1007,26 @@ Part A design:
      - a run in which one component's `initialize` is slow or faults: no component computes.
 1. Predicates: generation in `GumboRustPlugin.handle` (replacing the TODO warning), `data_inv`
    crate, spec + safe exec checkers (O6), `this` normalization (O5), composition, Option guard.
+   **DONE 2026-12-19, as revised after Codex's review of the plan (`codex-step1-review.md`):**
+   - `data_inv` (`GumboRustDataInv`): spec functions only, depends on `data` only, one module per
+     package; per-clause predicates, `D_Inv_<T>_spec` (own clauses, struct fields' D-Invs,
+     array elements via `forall|i: int| 0 <= i < N ==> D_Inv_U_spec(#[trigger] value[i])`, the
+     trigger on the element so callers get its clauses), `D_Inv_Guard_<T>_spec`; its own
+     Makefile (`verus`, `check`) and toolchain, verified by the system `verus` target; generated
+     whenever a touched type has an invariant, with or without GUMBO libraries.
+   - What was generated is recorded (`GumboRustDataInv.DataInvStore`) apart from GUMBOX's
+     `datatypeInvariants`, for steps 2, 3 and 5.
+   - An invariant that calls a GUMBO library function is a positioned codegen error until step 8.
+   - Exec checkers and O6 move to step 5 (`data_inv_exec`).
+   - Tests: `DataInvariantTests` (models `DataInvariants/sysml`, `sysml-libcall`).
 2. Witness defaults (O8): the constant in `data`, `Default` `ensures`, lemma in `data_inv`, both
    initial-value generators.
 3. Contracts: getter `ensures`, setter `requires`, state-var and in-port ghost clauses, out-port
    init/preservation (O4) (§4.3).
 4. B1: in-port `I_Assm` in compute `requires`. Reconsider here the precondition on the raw
    getter's ghost argument (§6.3, O1, "Defense in depth").
-5. Rust GUMBOX: replace the `halt`s and wire `datatypeInvariants`.
+5. Rust GUMBOX: replace the `halt`s and wire `datatypeInvariants`. With them, the exec
+   checkers in `data_inv_exec` under the O6 safety rules (moved here from step 1).
 6. sys-VC: D-Inv premises; out-port guarantees only once O1, O3 and O4 are closed; mark
    unverified producers.
 7. Manifest migration and diagnostics (O9).

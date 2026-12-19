@@ -782,7 +782,12 @@ object SlangExpUtil {
         case exp: Exp.Labeled => halt(s"$exp : ${exp.posOpt}")
         case exp: Exp.InfoFlowInvariant => halt(s"$exp : ${exp.posOpt}")
         case exp: Exp.StateSeq => halt(s"$exp : ${exp.posOpt}")
-        case exp: Exp.This => halt(s"$exp : ${exp.posOpt}")
+        case exp: Exp.This =>
+          // a data invariant's receiver: its predicate's parameter (GumboRustDataInv)
+          substitutions.get("this") match {
+            case Some(recv) if context == Context.datatype_invariant => return st"$recv"
+            case _ => halt(s"$exp : ${exp.posOpt}")
+          }
         case exp: Exp.Eta => halt(s"$exp : ${exp.posOpt}")
         case exp: Exp.Sym => halt(s"$exp : ${exp.posOpt}")
         case exp: Exp.StrictPureBlock => halt(s"$exp : ${exp.posOpt}")
@@ -845,7 +850,12 @@ object SlangExpUtil {
         return None()
       }
       receiverOpt.get match {
-        case exp: Exp.This => halt("Not expecting 'this' in a gumbo contract")
+        case exp: Exp.This =>
+          // a data invariant's receiver, e.g. the SysML frontend's indexed `(this).a(i)`
+          substitutions.get("this") match {
+            case Some(recv) if context == Context.datatype_invariant => return Some(st"$recv$sep")
+            case _ => halt("Not expecting 'this' in a gumbo contract")
+          }
         case exp =>
           return (
             if (Exp.shouldParenthesize(exp)) Some(st"(${nestedRewriteExp(exp, Some(sep))})$sep")

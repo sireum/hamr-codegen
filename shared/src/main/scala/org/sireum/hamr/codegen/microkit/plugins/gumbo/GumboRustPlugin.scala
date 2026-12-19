@@ -432,17 +432,25 @@ object GumboRustPlugin {
                             reporter: Reporter): (Store, ISZ[Resource]) = {
     var localStore = store
 
+    // GUMBOX's executable datatype invariants: none yet (plan step 5).  The spec predicates are
+    // in the data_inv crate (GumboRustDataInv) and recorded apart from this map.
     var datatypeInvariants: Map[DataIdPath, ISZ[RAST.Fn]] = Map.empty
-    val datatypesWithContracts = GumboRustPlugin.getDatatypesWithContracts(localStore)
-    if (datatypesWithContracts.nonEmpty) {
-      for (d <- datatypesWithContracts) {
-        val aadlType = types.getTypeByPath(d)
-        reporter.warn(aadlType.container.get.identifier.pos, MicrokitCodegen.toolName,
-          s"TODO: Need to handle datatype invariants for ${aadlType.name}")
-      }
-    }
 
-    var makefileVerusItems: ISZ[ST] = ISZ()
+    val (dataInvStore, dataInvResources, hasDataInv): (Store, ISZ[Resource], B) =
+      GumboRustDataInv.generate(
+        touchedTypes = MicrokitLinterPlugin.getTouchedTypes(localStore).orderedDependencies,
+        libraryCrates = for (l <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) yield l.name(0),
+        types = types,
+        symbolTable = symbolTable,
+        tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
+        options = options,
+        store = localStore,
+        reporter = reporter)
+    localStore = dataInvStore
+
+    var makefileVerusItems: ISZ[ST] =
+      if (hasDataInv) ISZ(st"make -C $${CRATES_DIR}/${GumboRustDataInv.crateName} verus")
+      else ISZ()
 
     var libraryAnnexes: Map[String, GumboRustPlugin.LibraryAnnex] = Map.empty
     for(gclLib <-  GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) {
@@ -872,7 +880,7 @@ object GumboRustPlugin {
     localStore = MakefileUtil.addMakefileTargets(ISZ("Makefile"), ISZ(MakefileTarget(name = "verus", allowMultiple = F, dependencies = ISZ(st"$${TOP_BUILD_DIR}/Makefile"), body = ISZ(st"$${MAKE} -C $${TOP_BUILD_DIR} verus"))), localStore)
 
     return (GumboRustPlugin.putGumboRustContributions(
-      DefaultGumboRustContributions(datatypeInvariants, libraryAnnexes), localStore), ISZ())
+      DefaultGumboRustContributions(datatypeInvariants, libraryAnnexes), localStore), dataInvResources)
   }
 
   @pure def handleGclLibrary(gclLib: GclAnnexLibInfo,

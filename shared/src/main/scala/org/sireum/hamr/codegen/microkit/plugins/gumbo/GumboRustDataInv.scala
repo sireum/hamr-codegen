@@ -1,0 +1,367 @@
+// #Sireum
+package org.sireum.hamr.codegen.microkit.plugins.gumbo
+
+import org.sireum._
+import org.sireum.hamr.codegen.common.CommonUtil.{Store, StoreValue}
+import org.sireum.hamr.codegen.common.containers.Resource
+import org.sireum.hamr.codegen.common.symbols._
+import org.sireum.hamr.codegen.common.templates.CommentTemplate
+import org.sireum.hamr.codegen.common.types._
+import org.sireum.hamr.codegen.common.util.{HamrCli, ResourceUtil}
+import org.sireum.hamr.codegen.microkit.MicrokitCodegen
+import org.sireum.hamr.codegen.microkit.plugins.gumbo.SlangExpUtil.{Context, TargetLanguage}
+import org.sireum.hamr.codegen.microkit.plugins.rust.types.CRustTypeProvider
+import org.sireum.hamr.codegen.microkit.util.MicrokitUtil.TAB
+import org.sireum.hamr.codegen.microkit.util.RustUtil
+import org.sireum.hamr.ir.GclInvariant
+import org.sireum.message.Reporter
+
+// The data-invariant predicates of GUMBO data types, as Verus spec functions in a generated
+// `data_inv` crate (GumboVerusInvariants-design.md §4.1, §4.2, §7 step 1).
+//
+// For a type T with clauses c1..cn: one predicate per clause, `<T>_<ci>_spec(value: T)`, and
+// `D_Inv_<T>_spec(value: T)`, the conjunction of T's own clauses and of the D-Inv of every field
+// (or array element) whose type has one.  A type gets D_Inv iff it, or a type it contains, has a
+// clause.  `D_Inv_Guard_<T>_spec(value: Option<T>)` lifts it to event data ports.
+//
+// `data_inv` depends on `data` only and holds spec functions only.  Invariants that call GUMBO
+// library functions are rejected until the library specs move into `data_inv` (plan step 8), so
+// `data_inv` never depends on a library crate.  Exec checkers come with GUMBOX (plan step 5), in a
+// separate `data_inv_exec` crate.  Nothing consumes the predicates until the contracts (step 3).
+object GumboRustDataInv {
+
+  val crateName: String = "data_inv"
+
+  val KEY_DataInv: String = "KEY_GumboRustDataInv"
+
+  // What was generated for a type, for the later steps (witness defaults, contracts, GUMBOX)
+  // to build on.  Kept apart from GumboRustContributions.datatypeInvariants, which GUMBOX
+  // consumes today.
+  @datatype class TypeInv(// the AADL type's name
+                          val aadlTypeName: String,
+                          // the data_inv (and data) module holding T, i.e. its package
+                          val module: String,
+                          // T's Rust name in `data`, e.g. Isolette_Data_Model::Temp_i
+                          val rustTypeName: String,
+                          // T's own clause predicates, in clause order
+                          val clausePredicates: ISZ[String],
+                          // whether D_Inv_<T>_spec (and D_Inv_Guard_<T>_spec) exist
+                          val hasDInv: B)
+
+  @datatype class DataInvStore(val types: HashSMap[String, TypeInv]) extends StoreValue
+
+  @strictpure def getDataInv(store: Store): Option[DataInvStore] =
+    store.get(KEY_DataInv).asInstanceOf[Option[DataInvStore]]
+
+  @strictpure def dInvName(simpleTypeName: String): String = s"D_Inv_${simpleTypeName}_spec"
+
+  @strictpure def dInvGuardName(simpleTypeName: String): String = s"D_Inv_Guard_${simpleTypeName}_spec"
+
+  @strictpure def clausePredicateName(simpleTypeName: String, clauseId: String): String =
+    s"${simpleTypeName}_${clauseId}_spec"
+
+  @pure def gclInfo(t: AadlType, symbolTable: SymbolTable): Option[GclAnnexClauseInfo] = {
+    symbolTable.annexClauseInfos.get(ISZ(t.name)) match {
+      case Some(ais) =>
+        for (ai <- ais) {
+          ai match {
+            case g: GclAnnexClauseInfo => return Some(g)
+            case _ =>
+          }
+        }
+        return None()
+      case _ => return None()
+    }
+  }
+
+  // A name for the predicate's parameter that no identifier in the clause uses, so the field
+  // substitutions (`f` -> `<param>.f`) can't capture a quantifier's binder.  Conservative: any
+  // occurrence of the candidate in the clause's text rules it out.
+  @pure def freshReceiver(clauseText: String): String = {
+    var r: String = "value"
+    while (ops.StringOps(clauseText).stringIndexOf(r) >= 0) {
+      r = s"${r}_"
+    }
+    return r
+  }
+
+  // The GUMBO library functions a rendered clause calls: the translator always qualifies them
+  // with their library crate (`<Lib>::<f>_spec(`)
+  @pure def libraryCalls(rendered: String, libraryCrates: ISZ[String]): ISZ[String] = {
+    var r: ISZ[String] = ISZ()
+    val cis = conversions.String.toCis(rendered)
+    for (lib <- libraryCrates) {
+      val prefix = s"$lib::"
+      var from: Z = 0
+      var i = ops.StringOps(rendered).stringIndexOfFrom(prefix, from)
+      while (i >= 0) {
+        var j = i + prefix.size
+        while (j < cis.size && cis(j) != '(' && cis(j) != ' ' && cis(j) != ',' && cis(j) != ')') {
+          j = j + 1
+        }
+        r = r :+ ops.StringOps(rendered).substring(i, j)
+        from = j
+        i = ops.StringOps(rendered).stringIndexOfFrom(prefix, from)
+      }
+    }
+    return r
+  }
+
+  // Generates the data_inv crate for the touched types (in dependency order), if any of them
+  // has a D-Inv.  Returns the updated store, the crate's resources, and whether it was generated.
+  @pure def generate(touchedTypes: ISZ[String],
+                     libraryCrates: ISZ[String],
+                     types: AadlTypes,
+                     symbolTable: SymbolTable,
+                     tp: CRustTypeProvider,
+                     options: HamrCli.CodegenOption,
+                     store: Store,
+                     reporter: Reporter): (Store, ISZ[Resource], B) = {
+
+    var infos: HashSMap[String, TypeInv] = HashSMap.empty
+    // the predicates of each data_inv module, in generation order (dependencies first)
+    var moduleItems: HashSMap[String, ISZ[ST]] = HashSMap.empty
+
+    @pure def addItems(module: String, items: ISZ[ST]): Unit = {
+      val existing: ISZ[ST] = moduleItems.get(module) match {
+        case Some(e) => e
+        case _ => ISZ()
+      }
+      moduleItems = moduleItems + module ~> (existing ++ items)
+    }
+
+    @strictpure def qualified(info: TypeInv, fnName: String): String = s"crate::${info.module}::$fnName"
+
+    @pure def simpleName(info: TypeInv): String = {
+      val segs = ops.StringOps(info.rustTypeName).split((c: C) => c == ':')
+      return segs(segs.lastIndex)
+    }
+
+    // the predicates of t, after those of the types it contains
+    @pure def process(aadlType: AadlType): TypeInv = {
+      val t = tp.getRepresentativeType(aadlType)
+      infos.get(t.name) match {
+        case Some(i) => return i
+        case _ =>
+      }
+      val np = tp.getTypeNameProvider(t)
+      val module: String = if (np.qualifiedRustNameS.size >= 2) np.qualifiedRustNameS(0) else ""
+      var info = TypeInv(
+        aadlTypeName = t.name, module = module, rustTypeName = np.qualifiedRustName,
+        clausePredicates = ISZ(), hasDInv = F)
+
+      t match {
+        case r: RecordType =>
+          // contributions of the fields whose types have a D-Inv
+          var fieldConjuncts: ISZ[ST] = ISZ()
+          for (f <- r.fields.entries) {
+            val fi = process(f._2)
+            if (fi.hasDInv) {
+              fieldConjuncts = fieldConjuncts :+ st"${qualified(fi, dInvName(simpleName(fi)))}(value.${f._1})"
+            }
+          }
+          val clauses = clausePredicates(t, info, r.fields.keys)
+          info = info(clausePredicates = for (c <- clauses) yield c._1,
+            hasDInv = clauses.nonEmpty || fieldConjuncts.nonEmpty)
+          if (info.hasDInv) {
+            val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
+            addItems(module, (for (c <- clauses) yield c._2) :+ dInvItems(info, ownConjuncts ++ fieldConjuncts))
+          }
+
+        case a: ArrayType =>
+          val bi = process(a.baseType)
+          var conjuncts: ISZ[ST] = ISZ()
+          if (bi.hasDInv) {
+            if (a.dimensions.size != 1) {
+              reporter.error(t.container.get.identifier.pos, MicrokitCodegen.toolName,
+                s"Data invariants of the elements of multi-dimensional array ${t.name} are not supported yet")
+            } else {
+              // trigger on the element, so callers get its individual clauses (Codex step 1 review)
+              conjuncts = conjuncts :+
+                st"forall|i: int| 0 <= i < ${a.dimensions(0)} ==> ${qualified(bi, dInvName(simpleName(bi)))}(#[trigger] value[i])"
+            }
+          }
+          val clauses = clausePredicates(t, info, ISZ())
+          info = info(clausePredicates = for (c <- clauses) yield c._1,
+            hasDInv = clauses.nonEmpty || conjuncts.nonEmpty)
+          if (info.hasDInv) {
+            val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
+            addItems(module, (for (c <- clauses) yield c._2) :+ dInvItems(info, ownConjuncts ++ conjuncts))
+          }
+
+        case _ =>
+          // enums and base types have no D-Inv
+      }
+      infos = infos + t.name ~> info
+      return info
+    }
+
+    // one spec fn per GUMBO invariant clause of t: (predicate name, item)
+    @pure def clausePredicates(t: AadlType, info: TypeInv, fieldNames: ISZ[String]): ISZ[(String, ST)] = {
+      var ret: ISZ[(String, ST)] = ISZ()
+      val gclOpt = gclInfo(t, symbolTable)
+      val compOpt = symbolTable.componentMap.get(ISZ(t.name))
+      if (gclOpt.isEmpty || compOpt.isEmpty) {
+        return ret
+      }
+      val gcl = gclOpt.get
+      val comp = compOpt.get
+      for (inv <- gcl.annex.invariants) {
+        val name = clausePredicateName(simpleName(info), inv.id)
+        val recv = freshReceiver(inv.exp.prettyST.render)
+        var substitutions: Map[String, String] = Map.empty[String, String] + "this" ~> recv
+        for (f <- fieldNames) {
+          substitutions = substitutions + f ~> s"$recv.$f"
+        }
+        val rendered = SlangExpUtil.rewriteExpH(
+          rexp = inv.exp,
+          owner = comp.classifier,
+          optComponent = Some(comp),
+          context = Context.datatype_invariant,
+          substitutions = substitutions,
+          inRequires = F,
+          inEnsures = F,
+          target = TargetLanguage.verus,
+          tp = tp,
+          aadlTypes = types,
+          store = store,
+          reporter = reporter)
+        val calls = libraryCalls(rendered.render, libraryCrates)
+        if (calls.nonEmpty) {
+          reporter.error(inv.exp.fullPosOpt, MicrokitCodegen.toolName,
+            st"Data invariant ${inv.id} of ${t.name} calls GUMBO library function(s) ${(calls, ", ")}: not supported yet for Verus (GumboVerusInvariants-design.md, plan step 8)".render)
+        }
+        ret = ret :+ ((name,
+          st"""// invariant ${inv.id}
+              |${GumboRustUtil.processDescriptor(inv.descriptor, "//   ")}
+              |pub open spec fn $name($recv: data::${info.rustTypeName}) -> bool {
+              |  $rendered
+              |}"""))
+      }
+      return ret
+    }
+
+    @pure def dInvItems(info: TypeInv, conjuncts: ISZ[ST]): ST = {
+      val simple = simpleName(info)
+      return (
+        st"""// D-Inv of ${info.aadlTypeName}: its own clauses and those of the types it contains
+            |pub open spec fn ${dInvName(simple)}(value: data::${info.rustTypeName}) -> bool {
+            |  ${(conjuncts, " &&\n")}
+            |}
+            |
+            |// for an event data port: no value, or a value that satisfies D-Inv
+            |pub open spec fn ${dInvGuardName(simple)}(value: Option<data::${info.rustTypeName}>) -> bool {
+            |  value.is_none() || ${dInvName(simple)}(value.unwrap())
+            |}""")
+    }
+
+    for (typeName <- touchedTypes) {
+      types.typeMap.get(typeName) match {
+        case Some(t) => process(t)
+        case _ =>
+      }
+    }
+
+    val localStore = store + KEY_DataInv ~> DataInvStore(infos)
+
+    if (moduleItems.isEmpty) {
+      return (localStore, ISZ(), F)
+    }
+
+    val rootDir = s"${options.sel4OutputDir.get}/crates/$crateName"
+    var resources: ISZ[Resource] = ISZ()
+
+    for (m <- moduleItems.entries) {
+      val content =
+        st"""${CommentTemplate.doNotEditComment_slash}
+            |
+            |use vstd::prelude::*;
+            |use data::*;
+            |
+            |verus! {
+            |
+            |  ${(m._2, "\n\n")}
+            |
+            |}
+            |"""
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/${m._1}.rs", content, T)
+    }
+
+    { // src/lib.rs
+      val content =
+        st"""#![cfg_attr(not(test), no_std)]
+            |
+            |${RustUtil.defaultCrateLevelAttributes}
+            |
+            |${CommentTemplate.doNotEditComment_slash}
+            |
+            |// The data-invariant predicates of the GUMBO data types (spec functions only), one module
+            |// per AADL package, mirroring the `data` crate
+            |
+            |${(for (m <- moduleItems.keys) yield st"pub mod $m;", "\n")}
+            |"""
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/lib.rs", content, T)
+    }
+
+    { // Cargo.toml
+      val content =
+        st"""${CommentTemplate.safeToEditComment_hash}
+            |
+            |[package]
+            |name = "$crateName"
+            |version = "0.1.0"
+            |edition = "2021"
+            |
+            |[dependencies]
+            |data = { path="../data" }
+            |
+            |${RustUtil.verusCargoDependencies(store)}
+            |
+            |${RustUtil.commonCargoTomlEntries}
+            |"""
+      resources = resources :+ ResourceUtil.createResourceH(path = s"$rootDir/Cargo.toml", content = content, overwrite = F, isDatatype = T)
+    }
+
+    { // rust-toolchain.toml
+      resources = resources :+ ResourceUtil.createResourceH(path = s"$rootDir/rust-toolchain.toml",
+        content = RustUtil.defaultRustToolChainToml(store), overwrite = F, isDatatype = T)
+    }
+
+    { // Makefile: the system `verus` target runs `make -C crates/data_inv verus`
+      val content =
+        st"""${CommentTemplate.doNotEditComment_hash}
+            |
+            |# `make verus` verifies the data-invariant predicates; `make check` builds them with
+            |# plain cargo (spec functions are erased there).
+            |
+            |ENV_VARS = RUSTC_BOOTSTRAP=1
+            |
+            |CARGO_FLAGS = -Z build-std=core,alloc,compiler_builtins \
+            |              -Z build-std-features=compiler-builtins-mem \
+            |              --target aarch64-unknown-none
+            |
+            |${RustUtil.cargoVerusOptsMakeVar}
+            |
+            |${RustUtil.smtOptsMakeVar}
+            |
+            |${RustUtil.verusFreshMakeVar(crateName)}
+            |
+            |.PHONY: verus
+            |verus:
+            |${TAB}$$(VERUS_FRESH)
+            |${TAB}$$(ENV_VARS) cargo-verus verify $$(CARGO_VERUS_OPTS) $$(CARGO_FLAGS) -- $$(SMT_OPTS)
+            |
+            |.PHONY: check
+            |check:
+            |${TAB}$$(ENV_VARS) cargo check $$(CARGO_FLAGS)
+            |
+            |.PHONY: clean
+            |clean:
+            |${TAB}cargo clean
+            |"""
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/Makefile", content, T)
+    }
+
+    return (localStore, resources, T)
+  }
+}
