@@ -439,7 +439,7 @@ object GumboRustPlugin {
     val (dataInvStore, dataInvResources, hasDataInv): (Store, ISZ[Resource], B) =
       GumboRustDataInv.generate(
         touchedTypes = MicrokitLinterPlugin.getTouchedTypes(localStore).orderedDependencies,
-        libraryCrates = for (l <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) yield l.name(0),
+        libraryCrates = for (l <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) yield (l.name(0), l.annex.posOpt),
         types = types,
         symbolTable = symbolTable,
         tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,

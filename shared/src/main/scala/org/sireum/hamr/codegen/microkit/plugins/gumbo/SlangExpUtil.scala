@@ -801,6 +801,13 @@ object SlangExpUtil {
 
 
     @pure def convertSlangMethodsToRust(receiverOpt: Option[SAST.Exp], id: SAST.Id, attr: SAST.ResolvedAttr, separator: String): ST = {
+      attr.resOpt match {
+        case Some(_: SAST.ResolvedInfo.Var) =>
+          // a record field, even one named like a collection or Option method (`size`, `get`,
+          // `isEmpty`, `nonEmpty`): a selection, not a method call (Codex step 1 review)
+          return st"${receiverOptST(receiverOpt = receiverOpt, sep = separator)}${id.value}"
+        case _ =>
+      }
       // TOOD: should be using the resolved attr info of the expression rather than string matching
       id.value match {
         case "get" =>

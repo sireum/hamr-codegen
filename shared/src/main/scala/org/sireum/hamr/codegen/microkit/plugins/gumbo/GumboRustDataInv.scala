@@ -14,7 +14,8 @@ import org.sireum.hamr.codegen.microkit.plugins.rust.types.CRustTypeProvider
 import org.sireum.hamr.codegen.microkit.util.MicrokitUtil.TAB
 import org.sireum.hamr.codegen.microkit.util.RustUtil
 import org.sireum.hamr.ir.GclInvariant
-import org.sireum.message.Reporter
+import org.sireum.lang.{ast => SAST}
+import org.sireum.message.{Position, Reporter}
 
 // The data-invariant predicates of GUMBO data types, as Verus spec functions in a generated
 // `data_inv` crate (GumboVerusInvariants-design.md §4.1, §4.2, §7 step 1).
@@ -85,32 +86,27 @@ object GumboRustDataInv {
     return r
   }
 
-  // The GUMBO library functions a rendered clause calls: the translator always qualifies them
-  // with their library crate (`<Lib>::<f>_spec(`)
-  @pure def libraryCalls(rendered: String, libraryCrates: ISZ[String]): ISZ[String] = {
-    var r: ISZ[String] = ISZ()
-    val cis = conversions.String.toCis(rendered)
-    for (lib <- libraryCrates) {
-      val prefix = s"$lib::"
-      var from: Z = 0
-      var i = ops.StringOps(rendered).stringIndexOfFrom(prefix, from)
-      while (i >= 0) {
-        var j = i + prefix.size
-        while (j < cis.size && cis(j) != '(' && cis(j) != ' ' && cis(j) != ',' && cis(j) != ')') {
-          j = j + 1
-        }
-        r = r :+ ops.StringOps(rendered).substring(i, j)
-        from = j
-        i = ops.StringOps(rendered).stringIndexOfFrom(prefix, from)
+  // The GUMBO library functions a clause calls, from its resolved AST (not its rendering, where an
+  // enum path such as `SharedLib::Kind::Good` would look like one; Codex step 1 review): each
+  // call's qualified name and position
+  @record class LibraryCallScan() extends org.sireum.hamr.ir.MTransformer {
+    var calls: ISZ[(String, Option[Position])] = ISZ()
+
+    override def pre_langastExpInvoke(o: SAST.Exp.Invoke): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
+      o.attr.resOpt match {
+        case Some(m: SAST.ResolvedInfo.Method) if m.owner.size == 2 && m.owner(1) == "GUMBO__Library" =>
+          calls = calls :+ ((s"${m.owner(0)}::${m.id}", o.posOpt))
+        case _ =>
       }
+      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[SAST.Exp]())
     }
-    return r
   }
 
   // Generates the data_inv crate for the touched types (in dependency order), if any of them
   // has a D-Inv.  Returns the updated store, the crate's resources, and whether it was generated.
+  // libraryCrates: the GUMBO library crates' names and positions, to keep `data_inv` free
   @pure def generate(touchedTypes: ISZ[String],
-                     libraryCrates: ISZ[String],
+                     libraryCrates: ISZ[(String, Option[Position])],
                      types: AadlTypes,
                      symbolTable: SymbolTable,
                      tp: CRustTypeProvider,
@@ -121,6 +117,21 @@ object GumboRustDataInv {
     var infos: HashSMap[String, TypeInv] = HashSMap.empty
     // the predicates of each data_inv module, in generation order (dependencies first)
     var moduleItems: HashSMap[String, ISZ[ST]] = HashSMap.empty
+
+    // the generated function names of each module, and what each one is for: the names follow
+    // the design (`<T>_<clause>_spec`, `D_Inv_<T>_spec`, `D_Inv_Guard_<T>_spec`), and valid type
+    // and clause names can collide (e.g. a type `Guard_T` next to `T`; Codex step 1 review)
+    var claimed: HashSMap[String, String] = HashSMap.empty
+
+    @pure def claim(module: String, fnName: String, what: String, posOpt: Option[Position]): Unit = {
+      val key = s"$module::$fnName"
+      claimed.get(key) match {
+        case Some(other) =>
+          reporter.error(posOpt, MicrokitCodegen.toolName,
+            s"The data-invariant predicate name $fnName is generated both for $other and for $what; rename the type or the clause")
+        case _ => claimed = claimed + key ~> what
+      }
+    }
 
     @pure def addItems(module: String, items: ISZ[ST]): Unit = {
       val existing: ISZ[ST] = moduleItems.get(module) match {
@@ -165,6 +176,7 @@ object GumboRustDataInv {
             hasDInv = clauses.nonEmpty || fieldConjuncts.nonEmpty)
           if (info.hasDInv) {
             val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
+            claimAggregates(t, info)
             addItems(module, (for (c <- clauses) yield c._2) :+ dInvItems(info, ownConjuncts ++ fieldConjuncts))
           }
 
@@ -186,6 +198,7 @@ object GumboRustDataInv {
             hasDInv = clauses.nonEmpty || conjuncts.nonEmpty)
           if (info.hasDInv) {
             val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
+            claimAggregates(t, info)
             addItems(module, (for (c <- clauses) yield c._2) :+ dInvItems(info, ownConjuncts ++ conjuncts))
           }
 
@@ -194,6 +207,16 @@ object GumboRustDataInv {
       }
       infos = infos + t.name ~> info
       return info
+    }
+
+    @pure def claimAggregates(t: AadlType, info: TypeInv): Unit = {
+      val simple = simpleName(info)
+      val pos: Option[Position] = t.container match {
+        case Some(c) => c.identifier.pos
+        case _ => None()
+      }
+      claim(info.module, dInvName(simple), s"the D-Inv of ${t.name}", pos)
+      claim(info.module, dInvGuardName(simple), s"the D-Inv guard of ${t.name}", pos)
     }
 
     // one spec fn per GUMBO invariant clause of t: (predicate name, item)
@@ -208,6 +231,7 @@ object GumboRustDataInv {
       val comp = compOpt.get
       for (inv <- gcl.annex.invariants) {
         val name = clausePredicateName(simpleName(info), inv.id)
+        claim(info.module, name, s"invariant ${inv.id} of ${t.name}", inv.exp.fullPosOpt)
         val recv = freshReceiver(inv.exp.prettyST.render)
         var substitutions: Map[String, String] = Map.empty[String, String] + "this" ~> recv
         for (f <- fieldNames) {
@@ -226,10 +250,11 @@ object GumboRustDataInv {
           aadlTypes = types,
           store = store,
           reporter = reporter)
-        val calls = libraryCalls(rendered.render, libraryCrates)
-        if (calls.nonEmpty) {
-          reporter.error(inv.exp.fullPosOpt, MicrokitCodegen.toolName,
-            st"Data invariant ${inv.id} of ${t.name} calls GUMBO library function(s) ${(calls, ", ")}: not supported yet for Verus (GumboVerusInvariants-design.md, plan step 8)".render)
+        val scan = LibraryCallScan()
+        scan.transform_langastExp(inv.exp)
+        for (c <- scan.calls) {
+          reporter.error(if (c._2.nonEmpty) c._2 else inv.exp.fullPosOpt, MicrokitCodegen.toolName,
+            s"Data invariant ${inv.id} of ${t.name} calls GUMBO library function ${c._1}: not supported yet for Verus (GumboVerusInvariants-design.md, plan step 8)")
         }
         ret = ret :+ ((name,
           st"""// invariant ${inv.id}
@@ -266,6 +291,12 @@ object GumboRustDataInv {
 
     if (moduleItems.isEmpty) {
       return (localStore, ISZ(), F)
+    }
+
+    // the generated crate's name is reserved: a GUMBO library crate of that name would collide
+    for (l <- libraryCrates if l._1 == crateName) {
+      reporter.error(l._2, MicrokitCodegen.toolName,
+        s"A GUMBO library named $crateName collides with the generated crate of data-invariant predicates; rename the library's package")
     }
 
     val rootDir = s"${options.sel4OutputDir.get}/crates/$crateName"

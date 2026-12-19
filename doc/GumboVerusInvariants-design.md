@@ -1018,7 +1018,15 @@ Part A design:
      `datatypeInvariants`, for steps 2, 3 and 5.
    - An invariant that calls a GUMBO library function is a positioned codegen error until step 8.
    - Exec checkers and O6 move to step 5 (`data_inv_exec`).
-   - Tests: `DataInvariantTests` (models `DataInvariants/sysml`, `sysml-libcall`).
+   - Tests: `DataInvariantTests` (models `DataInvariants/sysml`, `sysml-libcall`, `sysml-names`,
+     `sysml-clash`).
+   - Codex's review of the implementation (`codex-step1-impl-review.md`), fixed: library calls are
+     found in the resolved AST (a method owned by `<Pkg>::GUMBO__Library`), not in the rendered
+     text, where an enum path such as `Shared::Kind::Good` looked like one; a record field named
+     `size`, `get`, `isEmpty` or `nonEmpty` is rendered as a field, not a collection or `Option`
+     method (`SlangExpUtil.convertSlangMethodsToRust`); colliding predicate names (e.g. a type
+     `Guard_T` next to `T`, or `T` + clause `a_b` vs `T_a` + clause `b`) and a GUMBO library named
+     `data_inv` are positioned codegen errors.
 2. Witness defaults (O8): the constant in `data`, `Default` `ensures`, lemma in `data_inv`, both
    initial-value generators.
 3. Contracts: getter `ensures`, setter `requires`, state-var and in-port ghost clauses, out-port
