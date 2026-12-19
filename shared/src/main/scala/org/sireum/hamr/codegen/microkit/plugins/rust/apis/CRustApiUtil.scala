@@ -136,13 +136,15 @@ object CRustApiUtil {
       body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(st"return 0;")))))
   }
 
+  // A module-private free function of the bridge API module, like the other low-level
+  // functions (O1, GumboVerusInvariants-design.md): only the high-level API can call it.
   @pure def getBridgeNumInvalidApi(port: AadlPort): RAST.FnImpl = {
     return RAST.FnImpl(
       attributes = ISZ(RAST.AttributeST(F, st"verifier::external_body")),
       sig = RAST.FnSig(
         ident = RAST.IdentString(s"unverified_${numInvalidMethodName(port)}"),
         fnDecl = RAST.FnDecl(
-          inputs = ISZ(RAST.ParamFixMe(st"&self")),
+          inputs = ISZ(),
           outputs = RAST.FnRetTyImpl(numInvalidRustType)),
         verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
       verusAttributeSyntax = WRAPPED_IN_VERUS_MACRO, contract = None(),
@@ -166,7 +168,7 @@ object CRustApiUtil {
         st"string with no terminating NUL)"))),
       attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
       body = Some(RAST.MethodBody(ISZ(
-        RAST.BodyItemST(st"self.api.unverified_${numInvalidMethodName(port)}()")))))
+        RAST.BodyItemST(st"unverified_${numInvalidMethodName(port)}()")))))
   }
 
   @pure def getGhostInitializations(port: AadlPort, a: AadlType, crustTypeProvider: CRustTypeProvider): RAST.Item = {
@@ -357,12 +359,15 @@ object CRustApiUtil {
     val portTypeNP = crustTypeProvider.getTypeNameProvider(aadlType)
     val ensures = getApiContract(srcPort, apiPorts)
     // The tracking field is `ghost`, so the update has to happen in ghost code --
-    // Verus rejects assigning a spec-mode place from an executable context.
+    // Verus rejects assigning a spec-mode place from an executable context.  It is a field of
+    // the private port state (CRustApiPlugin.apiStateFieldName): component code sees the port
+    // state only through the read-only `Deref` and can't assign it (O1,
+    // GumboVerusInvariants-design.md).
     val bodyGhost: RAST.BodyItem =
       srcPort match {
-        case i: AadlEventPort => RAST.BodyItemST(st"proof { self.${ghostName} = Some(${MicrokitTypeUtil.eventPortRustValue}); }")
-        case i: AadlDataPort => RAST.BodyItemST(st"proof { self.${ghostName} = ${CRustApiPlugin.apiParameterName}; }")
-        case i: AadlEventDataPort => RAST.BodyItemST(st"proof { self.${ghostName} = Some(${CRustApiPlugin.apiParameterName}); }")
+        case i: AadlEventPort => RAST.BodyItemST(st"proof { self.${CRustApiPlugin.apiStateFieldName}.${ghostName} = Some(${MicrokitTypeUtil.eventPortRustValue}); }")
+        case i: AadlDataPort => RAST.BodyItemST(st"proof { self.${CRustApiPlugin.apiStateFieldName}.${ghostName} = ${CRustApiPlugin.apiParameterName}; }")
+        case i: AadlEventDataPort => RAST.BodyItemST(st"proof { self.${CRustApiPlugin.apiStateFieldName}.${ghostName} = Some(${CRustApiPlugin.apiParameterName}); }")
       }
 
     var inputs: ISZ[RAST.Param] = ISZ(RAST.ParamFixMe(st"&mut self"))
@@ -386,7 +391,7 @@ object CRustApiUtil {
       comments = ISZ(), attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
       body = Some(RAST.MethodBody(
         ISZ(
-          RAST.BodyItemST(st"self.api.${unverifiedMethodName}($arg);"),
+          RAST.BodyItemST(st"${unverifiedMethodName}($arg);"),
           bodyGhost))))
   }
 
@@ -421,7 +426,7 @@ object CRustApiUtil {
         requires = ISZ())),
       comments = ISZ(), attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
       body = Some(RAST.MethodBody(
-        ISZ(RAST.BodyItemST(st"self.api.${unverifiedMethodName}(&Ghost(self.${ghostName}))")))))
+        ISZ(RAST.BodyItemST(st"${unverifiedMethodName}(&Ghost(self.${CRustApiPlugin.apiStateFieldName}.${ghostName}))")))))
   }
 
   @pure def getApiDefaultPeek(port: AadlPort,
@@ -458,15 +463,19 @@ object CRustApiUtil {
         requires = ISZ())),
       comments = ISZ(), attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
       body = Some(RAST.MethodBody(
-        ISZ(RAST.BodyItemST(st"self.api.$unverifiedMethodName(&Ghost(self.$ghostName))")))))
+        ISZ(RAST.BodyItemST(st"$unverifiedMethodName(&Ghost(self.${CRustApiPlugin.apiStateFieldName}.$ghostName))")))))
   }
 
+  // The low-level bridge functions (put, get, peek, num_invalid) are module-private free
+  // functions of the bridge API module, called only by the high-level `put_*` / `get_*` /
+  // `peek_*` methods, so verified component code can't reach them (O1,
+  // GumboVerusInvariants-design.md).
   @pure def getBridgePutApi(port: AadlPort, aadlType: AadlType, crustTypeProvider: CRustTypeProvider): RAST.Item = {
     val methodName = s"unverified_put_${port.identifier}"
     val unsafeMethodName = s"unsafe_put_${port.identifier}"
     val isEventPort = port.isInstanceOf[AadlEventPort]
     val portTypeNP = crustTypeProvider.getTypeNameProvider(aadlType)
-    var args: ISZ[RAST.Param] = ISZ(RAST.ParamFixMe(st"&mut self"))
+    var args: ISZ[RAST.Param] = ISZ()
     if (!isEventPort) {
       args = args :+ RAST.ParamImpl(
         ident = RAST.IdentString(CRustApiPlugin.apiParameterName),
@@ -496,7 +505,6 @@ object CRustApiUtil {
       else  RAST.TyPath(ISZ(ISZ("Ghost"), portTypeNP.qualifiedRustNameS), Some(aadlType.classifier))
     val args: ISZ[RAST.Param] =
         ISZ(
-          RAST.ParamFixMe(st"&mut self"),
           RAST.ParamImpl(
             ident = RAST.IdentString(CRustApiPlugin.apiParameterName),
             kind = RAST.TyRef(
@@ -549,7 +557,6 @@ object CRustApiUtil {
       if (port.isEvent) RAST.TyPath(ISZ(ISZ("Ghost"), ISZ("Option"), portTypeNP.qualifiedRustNameS), Some(aadlType.classifier))
       else RAST.TyPath(ISZ(ISZ("Ghost"), portTypeNP.qualifiedRustNameS), Some(aadlType.classifier))
     val args: ISZ[RAST.Param] = ISZ(
-      RAST.ParamFixMe(st"&self"),
       RAST.ParamImpl(
         ident = RAST.IdentString(CRustApiPlugin.apiParameterName),
         kind = RAST.TyRef(

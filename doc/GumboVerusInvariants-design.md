@@ -423,7 +423,9 @@ invariants.
   - `init_api()` / `compute_api()` become `#[verifier::external]`.
   - The phase types become non-copyable.
   - The low-level functions become private, with one private seal per capability.
-  - The trusted raw getter gets a precondition on its ghost argument.
+  - Not in 0b (decided 2026-12-18): a precondition on the trusted raw getter's ghost argument.
+    The rest of the design already keeps component code from choosing the ghost value;
+    reconsider it with B1 (§7 step 4).
   - This also closes O1b and O2 (§6.3). It ships as its own change, before the invariant
     work, because it hardens today's integration guarantees as well.
 - **O10 / Q5 (2026-12-18): option (b), verified exec library functions, with the common
@@ -598,7 +600,17 @@ hold:
       not be enough, because it leaves them callable.
     - Level 1 stays as part of the design: private low-level functions, per-capability seals.
     - Defense in depth: give the trusted raw getter a precondition on its ghost argument (the
-      admissibility predicate), established at the public getter.
+      admissibility predicate, i.e. the port's integration assumption), established at the
+      public getter. DEFERRED 2026-12-18 to B1 (§7 step 4), not in 0b:
+      - The raw getter's `ensures res == value@, I_Assm(res)` is a trusted claim about the
+        caller's ghost argument; `requires I_Assm(value@)` would make it conditional.
+      - The public getter could then only call it with a generated `requires I_Assm(old(self).p)`
+        of its own, which every caller inherits: the compute entry point (from B1's `requires`)
+        and any helper that takes `api` and calls the getter. This is generated plumbing, not a
+        GUMBO clause: in-port integration constraints stay assumptions that become `ensures`.
+      - Without it the rest of the design still closes O2: component code can't write, build or
+        copy the ghost state, or obtain a second handle, so the public getter always passes the
+        bridge-maintained `self._hamr_state.p`.
     - Costs and limits:
       - Destructuring or building `Application_Api` values in user code stops working (intended).
       - `lib.rs`, `test_apis.rs`, `cb_apis.rs` and the GUMBOX predicates need no changes
@@ -615,11 +627,15 @@ hold:
   - The O1 design removes every route:
     - the low-level getter is module-private (Level 1);
     - the ghost state sits behind a read-only `Deref`, so user code can't write it;
-    - no second handle and no copies;
-    - the trusted raw getter has a precondition on its ghost argument, established at the
-      public getter.
-  - Not chosen: dropping the caller-supplied `Ghost` parameter. The precondition does the same
-    job with a smaller change.
+    - no way to obtain a second handle, and no copies;
+    - so the public getter always passes `self._hamr_state.p`, which only the bridge sets.
+  - Whole-object moves stay legal (Codex 0b review, `codex-0b-review.md`, P3): a function given
+    two handles can `core::mem::swap` them, or assign one from an owned handle it was given
+    (both verify). That doesn't create authority: the component can't get a second handle in
+    the first place. It is the dispatcher's obligation to hand each entry point the single
+    handle for its phase (`lib.rs`'s `init_api` / `compute_api` statics).
+  - Not chosen: dropping the caller-supplied `Ghost` parameter. Deferred to B1 (§7 step 4): a
+    precondition on the raw getter's ghost argument, as defense in depth.
   - What stays trusted is the bridge's own assumption that the ghost value matches the real
     port value: the dispatch-state correspondence listed under O1's "Costs and limits".
 - **O3 (P1, W3). First received value. DECIDED 2026-12-18:** enforce AADL's rule that a
@@ -914,12 +930,14 @@ Part A design:
      `CRustApiPlugin` / `CRustApiUtil`:
      - the `Ports` struct and private `state` field, with the verified immutable `Deref` and no
        `DerefMut`;
-     - the setters' ghost updates go through `self.state.p`;
+     - the setters' ghost updates go through `self._hamr_state.p` (the private fields are
+       `_hamr_state` / `_hamr_phase`, names no AADL port can have; Codex 0b review, P2);
      - marker capability traits with per-capability seals (`CanGet`, `CanPut`);
      - module-private `unverified_*` functions;
      - non-copyable phase types;
-     - `#[verifier::external]` on `init_api()` / `compute_api()`;
-     - a ghost-argument precondition on the raw getter.
+     - `#[verifier::external]` on `init_api()` / `compute_api()`.
+
+     The ghost-argument precondition on the raw getter is deferred to step 4 (B1).
 
      Verify:
      - regenerate and run Verus on every INSPECTA Rust model;
@@ -964,7 +982,8 @@ Part A design:
    initial-value generators.
 3. Contracts: getter `ensures`, setter `requires`, state-var and in-port ghost clauses, out-port
    init/preservation (O4) (§4.3).
-4. B1: in-port `I_Assm` in compute `requires`.
+4. B1: in-port `I_Assm` in compute `requires`. Reconsider here the precondition on the raw
+   getter's ghost argument (§6.3, O1, "Defense in depth").
 5. Rust GUMBOX: replace the `halt`s and wire `datatypeInvariants`.
 6. sys-VC: D-Inv premises; out-port guarantees only once O1, O3 and O4 are closed; mark
    unverified producers.

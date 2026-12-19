@@ -34,9 +34,19 @@ object CRustApiPlugin {
 
   val apiResultName: String = "res"
 
+  // The application API's private fields.  Their names must not be valid port identifiers:
+  // field access resolves them before the `Deref` to the port state, so a port named like
+  // one of them would be shadowed in every contract (AADL identifiers can't start with `_`).
+  val apiStateFieldName: String = "_hamr_state"
+
+  val apiPhaseFieldName: String = "_hamr_phase"
+
   @strictpure def apiModuleName(thread: AadlThread): String = s"${MicrokitUtil.getComponentIdPath(thread)}_api"
 
   @strictpure def applicationApiType(thread: AadlThread): String = s"${MicrokitUtil.getComponentIdPath(thread)}_Application_Api"
+
+  // The ghost port state behind the application API's read-only Deref
+  @strictpure def portsType(thread: AadlThread): String = s"${MicrokitUtil.getComponentIdPath(thread)}_Ports"
 
   @strictpure def initializationApiType(thread: AadlThread): String = s"${MicrokitUtil.getComponentIdPath(thread)}_Initialization_Api"
 
@@ -236,25 +246,61 @@ object ComponentApiContributions {
         val initApiTypeName = CRustApiPlugin.initializationApiType(thread)
         val computeApiTypeName = CRustApiPlugin.computeApiType(thread)
 
+        val portsTypeName = CRustApiPlugin.portsType(thread)
+
+        // The port API is encapsulated so that a verified component can't break the ghost/real
+        // port correspondence the trusted bridge assumes (O1, GumboVerusInvariants-design.md):
+        // - the capability traits are markers, each sealed by its own private trait, so a
+        //   component can't grant a phase another capability;
+        // - the low-level unverified_* functions are module-private free functions;
+        // - the ghost port state is a private field (CRustApiPlugin.apiStateFieldName), readable
+        //   through a verified `Deref` (so contracts keep writing old(api).p / final(api).p) but
+        //   with no `DerefMut`;
+        // - the phase types hold a non-copyable token, and init_api() / compute_api() are
+        //   `external`, so verified code can't get a second handle on the ports.
         // TODO: switch to verus attribute syntax once ghost struct fields and (res : Type)
         //   return-value naming have attribute-syntax equivalents
         val macCall = RAST.MacCall(macName = "verus", items = ISZ(RAST.ItemST(
-          st"""pub trait $apiTraitName {}
-              |
-              |pub trait $apiPutTraitName: $apiTraitName {
-              |  ${(for (f <- c._2.unverifiedPutApis) yield f.prettyST, "\n\n")}
+          st"""mod sealed {
+              |  pub trait Sealed {}
+              |  pub trait CanPut {}
+              |  pub trait CanGet {}
               |}
               |
-              |pub trait $apiGetTraitName: $apiTraitName {
-              |  ${(for (f <- c._2.unverifiedGetApis) yield f.prettyST, "\n\n")}
-              |}
+              |pub trait $apiTraitName: sealed::Sealed {}
+              |
+              |pub trait $apiPutTraitName: $apiTraitName + sealed::CanPut {}
+              |
+              |pub trait $apiGetTraitName: $apiTraitName + sealed::CanGet {}
               |
               |pub trait $apiFullTraitName: $apiPutTraitName + $apiGetTraitName {}
               |
-              |pub struct $appInterfaceName<API: $apiTraitName> {
-              |  pub api: API,
+              |${(for (f <- c._2.unverifiedPutApis ++ c._2.unverifiedGetApis) yield f.prettyST, "\n\n")}
               |
+              |pub struct $portsTypeName {
               |  ${(for (g <- c._2.ghostVariables) yield g.prettyST, "\n")}
+              |}
+              |
+              |pub struct $appInterfaceName<API: $apiTraitName> {
+              |  ${CRustApiPlugin.apiPhaseFieldName}: API,
+              |  ${CRustApiPlugin.apiStateFieldName}: $portsTypeName,
+              |}
+              |
+              |pub closed spec fn deref_spec<API: $apiTraitName>(api: &$appInterfaceName<API>) -> &$portsTypeName {
+              |  &api.${CRustApiPlugin.apiStateFieldName}
+              |}
+              |
+              |// Read-only view of the port state: contracts keep writing old(api).p / final(api).p,
+              |// but there is no DerefMut, so component code can't assign the ghost port fields.
+              |impl<API: $apiTraitName> core::ops::Deref for $appInterfaceName<API> {
+              |  type Target = $portsTypeName;
+              |
+              |  #[verifier::when_used_as_spec(deref_spec)]
+              |  fn deref(&self) -> (res: &$portsTypeName)
+              |    ensures res == deref_spec(self),
+              |  {
+              |    &self.${CRustApiPlugin.apiStateFieldName}
+              |  }
               |}
               |
               |impl<API: $apiPutTraitName> $appInterfaceName<API> {
@@ -265,29 +311,43 @@ object ComponentApiContributions {
               |  ${(for (f <- c._2.appApiDefaultGetters) yield f.prettyST)}
               |}
               |
-              |pub struct $initApiTypeName;
+              |// Neither Copy nor Clone, and only this module can build one: a component can't get a
+              |// second handle on its ports.
+              |#[verifier::external_body]
+              |struct NoCopy { _p: () }
+              |
+              |pub struct $initApiTypeName { _nc: NoCopy }
+              |impl sealed::Sealed for $initApiTypeName {}
+              |impl sealed::CanPut for $initApiTypeName {}
               |impl $apiTraitName for $initApiTypeName {}
               |impl $apiPutTraitName for $initApiTypeName {}
               |
+              |#[verifier::external]
               |pub const fn init_api() -> $appInterfaceName<$initApiTypeName> {
               |  return $appInterfaceName {
-              |    api: $initApiTypeName {},
-              |
-              |    ${(for (g <- c._2.ghostInitializations) yield g.prettyST, ",\n")}
+              |    ${CRustApiPlugin.apiPhaseFieldName}: $initApiTypeName { _nc: NoCopy { _p: () } },
+              |    ${CRustApiPlugin.apiStateFieldName}: $portsTypeName {
+              |      ${(for (g <- c._2.ghostInitializations) yield g.prettyST, ",\n")}
+              |    }
               |  }
               |}
               |
-              |pub struct $computeApiTypeName;
+              |pub struct $computeApiTypeName { _nc: NoCopy }
+              |impl sealed::Sealed for $computeApiTypeName {}
+              |impl sealed::CanPut for $computeApiTypeName {}
+              |impl sealed::CanGet for $computeApiTypeName {}
               |impl $apiTraitName for $computeApiTypeName {}
               |impl $apiPutTraitName for $computeApiTypeName {}
               |impl $apiGetTraitName for $computeApiTypeName {}
               |impl $apiFullTraitName for $computeApiTypeName {}
               |
+              |#[verifier::external]
               |pub const fn compute_api() -> $appInterfaceName<$computeApiTypeName> {
               |  return $appInterfaceName {
-              |    api: $computeApiTypeName {},
-              |
-              |    ${(for (g <- c._2.ghostInitializations) yield g.prettyST, ",\n")}
+              |    ${CRustApiPlugin.apiPhaseFieldName}: $computeApiTypeName { _nc: NoCopy { _p: () } },
+              |    ${CRustApiPlugin.apiStateFieldName}: $portsTypeName {
+              |      ${(for (g <- c._2.ghostInitializations) yield g.prettyST, ",\n")}
+              |    }
               |  }
               |}""")))
 

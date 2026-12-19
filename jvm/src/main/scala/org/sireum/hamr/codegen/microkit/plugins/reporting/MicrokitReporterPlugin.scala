@@ -383,8 +383,9 @@ object MicrokitReporterPlugin {
             }
           }
 
-          @pure def addPath(pports: ISZ[AadlPort], rustImplOpt: Option[RustContainers.RustImpl], implKey: String,
-                            rustTraitOpt: Option[RustContainers.RustTrait], traitKey: String): Unit = {
+          // The low-level unverified_* functions are module-private free functions of the API
+          // module (O1, GumboVerusInvariants-design.md), not trait methods
+          @pure def addPath(pports: ISZ[AadlPort], rustImplOpt: Option[RustContainers.RustImpl], implKey: String): Unit = {
             for (p <- pports if !StoreUtil.isSynthetic(p.path, localStore)) {
               val typ: String = if (p.direction == Direction.In) "get" else "put"
 
@@ -403,16 +404,12 @@ object MicrokitReporterPlugin {
                 case _ =>
               }
 
-              rustTraitOpt match {
-                case Some(rustTrait) =>
-                  ReportLookup.guard(componentApi, componentApiPath, s"$traitKey::unverified_${typ}_${p.identifier}", rustTrait.methods.get(s"unverified_${typ}_${p.identifier}"), reporter) match {
-                    case Some(fn2) =>
-                      langRs = langRs :+ PortLanguageArtifact(
-                        name = "Unverified Rust Interface",
-                        title = "Unverified Rust Interface",
-                        pos = fn2.pos)
-                    case _ =>
-                  }
+              ReportLookup.guard(componentApi, componentApiPath, s"fn unverified_${typ}_${p.identifier}", componentApi.file.functions.get(s"unverified_${typ}_${p.identifier}"), reporter) match {
+                case Some(fn2) =>
+                  langRs = langRs :+ PortLanguageArtifact(
+                    name = "Unverified Rust Interface",
+                    title = "Unverified Rust Interface",
+                    pos = fn2.pos)
                 case _ =>
               }
 
@@ -446,15 +443,11 @@ object MicrokitReporterPlugin {
           }
 
           if (inPorts.nonEmpty) {
-            val getTraitKey = s"trait ${threadid}_Get_Api"
-            val getTrait = ReportLookup.guard(componentApi, componentApiPath, getTraitKey, componentApi.file.traits.get(s"${threadid}_Get_Api"), reporter)
-            addPath(inPorts, getApiImpl(), getApiKey, getTrait, getTraitKey)
+            addPath(inPorts, getApiImpl(), getApiKey)
           }
 
           if (outPorts.nonEmpty) {
-            val putTraitKey = s"trait ${threadid}_Put_Api"
-            val putTrait = ReportLookup.guard(componentApi, componentApiPath, putTraitKey, componentApi.file.traits.get(s"${threadid}_Put_Api"), reporter)
-            addPath(outPorts, putApiImpl(), putApiKey, putTrait, putTraitKey)
+            addPath(outPorts, putApiImpl(), putApiKey)
           }
         }
 
