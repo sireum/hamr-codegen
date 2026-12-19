@@ -61,6 +61,22 @@ object RustContainers {
     }
   }
 
+  /** A file for the reporter: the legacy containers, and the keys of the artifacts in them (`struct T`, `impl T`, `impl
+    * T<P: B>`, `trait T`, `fn f`, `extern`, a member `<container key>::m`, a field `struct T::f`) that are uncertain after
+    * damage or ambiguous (several candidates, of which the containers keep the last). The old scanner gives none of
+    * either; `RustLegacyProjection` gives both from the robust index (`doc/RobustParsers-phase3-plan.md`). */
+  @datatype class RustReportFile(val file: RustFile,
+                                 val uncertain: ISZ[String],
+                                 val ambiguous: ISZ[String]) {
+    @pure def isUncertain(key: String): B = {
+      return ops.ISZOps(uncertain).contains(key)
+    }
+
+    @pure def isAmbiguous(key: String): B = {
+      return ops.ISZOps(ambiguous).contains(key)
+    }
+  }
+
   @datatype class Marker(val id: String,
                          val isBegin: B,
                          val pos: Position) extends PosElement

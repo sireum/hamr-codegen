@@ -210,12 +210,26 @@ object ReportUtil {
     return None()
   }
 
+  /** a table cell linking to `posOpt` labelled `label`, or an empty cell when the artifact was not found */
+  @pure def linkCell(posOpt: Option[Position], label: String): ST = {
+    posOpt match {
+      case Some(pos) => return st"<td><a href=${createLink(pos)}>$label</a></td>"
+      case _ => return st"<td></td>"
+    }
+  }
+
+  /** the GUMBOX function `name`, guarded (`ReportLookup`) */
+  @pure def gumboxFn(gumboXReport: GumboXReport, name: String, component: AadlThread, reporter: Reporter): Option[Position] = {
+    return ReportLookup.named(gumboXReport.gumboxMethods.get(name), s"the GUMBOX function $name of ${component.identifier}", reporter)
+  }
+
   @pure def generateGumboReport(gumboReport: GumboReport,
                                 gumboXReport: GumboXReport,
                                 component: AadlThread,
                                 gumboOpt: Option[GclAnnexClauseInfo],
                                 workspaceDir: Os.Path,
-                                rootDir: Os.Path): ST = {
+                                rootDir: Os.Path,
+                                reporter: Reporter): ST = {
     val stateReport: Option[ST] =
       if (gumboReport.stateReport.nonEmpty) {
         var s = st"""<table>
@@ -244,13 +258,13 @@ object ReportUtil {
           assert (modelCand.size == 1, m.string)
           val modelPos = buildPosA(modelCand(0).posOpt.get, workspaceDir, rootDir)
 
-          val gumbox = gumboXReport.gumboxMethods.get(m._1).get
+          val gumbox = gumboxFn(gumboXReport, m._1, component, reporter)
           s =
             st"""$s
                 |<tr><td>${m._1}</td>
                 |<td><a href=${createLink(modelPos)}>GUMBO</a></td>
                 |<td><a href=${createLink(m._2)}>Verus</a></td>
-                |<td><a href=${createLink(gumbox)}>GUMBOX</a></td>
+                |${linkCell(gumbox, "GUMBOX")}
                 |</tr>"""
         }
         Some(st"$s</table>")
@@ -272,36 +286,36 @@ object ReportUtil {
 
         for(port <- threadsPortSpecs if port._1.direction == Direction.Out) {
           val specName = port._2.id
-          val codegenLoc = gumboReport.integrationReport.get.guaranteesReport.get(specName).get
+          val codegenLoc = gumboReport.integrationReport.get.guaranteesReport.get(specName)
           val modelCand = threadsPortSpecs.filter(p => p._2.id == specName)
           assert (modelCand.size == 1, specName.string)
           val modelPos = buildPosA(modelCand(0)._2.posOpt.get, workspaceDir, rootDir)
 
-          val gumbox = gumboXReport.gumboxMethods.get(s"I_Guar_${port._1.identifier}").get
+          val gumbox = gumboxFn(gumboXReport, s"I_Guar_${port._1.identifier}", component, reporter)
 
           s = st"""$s
                   |<tr><td>guarantee ${specName}</td>
                   |<td><a href=${createLink(modelPos)}>GUMBO</a></td>
-                  |<td><a href=${createLink(codegenLoc)}>Verus</a></td>
-                  |<td><a href=${createLink(gumbox)}>GUMBOX</a></td>
+                  |${linkCell(codegenLoc, "Verus")}
+                  |${linkCell(gumbox, "GUMBOX")}
                   |</tr>"""
         }
 
         for(port <- threadsPortSpecs if port._1.direction == Direction.In) {
           val specName = port._2.id
-          val codegenLoc = gumboReport.integrationReport.get.assumesReport.get(specName).get
+          val codegenLoc = gumboReport.integrationReport.get.assumesReport.get(specName)
 
           val modelCand = threadsPortSpecs.filter(p => p._2.id == specName)
           assert (modelCand.size == 1, specName.string)
           val modelPos = buildPosA(modelCand(0)._2.posOpt.get, workspaceDir, rootDir)
 
-          val gumbox = gumboXReport.gumboxMethods.get(s"I_Assm_${port._1.identifier}").get
+          val gumbox = gumboxFn(gumboXReport, s"I_Assm_${port._1.identifier}", component, reporter)
 
           s = st"""$s
                   |<tr><td>assume ${specName}</td>
                   |<td><a href=${createLink(modelPos)}>GUMBO</a></td>
-                  |<td><a href=${createLink(codegenLoc)}>Verus</a></td>
-                  |<td><a href=${createLink(gumbox)}>GUMBOX</a></td>
+                  |${linkCell(codegenLoc, "Verus")}
+                  |${linkCell(gumbox, "GUMBOX")}
                   |</tr>"""
         }
         Some(st"$s</table>")
@@ -320,13 +334,13 @@ object ReportUtil {
           assert (modelCand.size == 1, i._1)
           val modelPos = buildPosA(modelCand(0).posOpt.get, workspaceDir, rootDir)
 
-          val gumbox = gumboXReport.gumboxMethods.get(s"initialize_${i._1}").get
+          val gumbox = gumboxFn(gumboXReport, s"initialize_${i._1}", component, reporter)
           s =
             st"""$s
                 |<tr><td>guarantee ${i._1}</td>
                 |<td><a href=${createLink(modelPos)}>GUMBO</a></td>
                 |<td><a href=${createLink(i._2)}>Verus</a></td>
-                |<td><a href=${createLink(gumbox)}>GUMBOX</a></td>
+                |${linkCell(gumbox, "GUMBOX")}
                 |</tr>"""
         }
         Some(st"$s</table>")
@@ -344,13 +358,13 @@ object ReportUtil {
           assert(modelCand.size == 1)
           val modelPos = buildPosA(modelCand(0).posOpt.get, workspaceDir, rootDir)
 
-          val gumbox = gumboXReport.gumboxMethods.get(s"compute_spec_${a._1}_assume").get
+          val gumbox = gumboxFn(gumboXReport, s"compute_spec_${a._1}_assume", component, reporter)
           s =
             st"""$s
                 |<tr><td>assume ${a._1}</td>
                 |<td><a href=${createLink(modelPos)}>GUMBO</a></td>
                 |<td><a href=${createLink(a._2)}>Verus</a></td>
-                |<td><a href=${createLink(gumbox)}>GUMBOX</a></td>
+                |${linkCell(gumbox, "GUMBOX")}
                 |</tr>"""
         }
       }
@@ -360,13 +374,13 @@ object ReportUtil {
           assert(modelCand.size == 1)
           val modelPos = buildPosA(modelCand(0).posOpt.get, workspaceDir, rootDir)
 
-          val gumbox = gumboXReport.gumboxMethods.get(s"compute_spec_${a._1}_guarantee").get
+          val gumbox = gumboxFn(gumboXReport, s"compute_spec_${a._1}_guarantee", component, reporter)
           s =
             st"""$s
                 |<tr><td>guarantee ${a._1}</td>
                 |<td><a href=${createLink(modelPos)}>GUMBO</a></td>
                 |<td><a href=${createLink(a._2)}>Verus</a></td>
-                |<td><a href=${createLink(gumbox)}>GUMBOX</a></td>
+                |${linkCell(gumbox, "GUMBOX")}
                 |</tr>"""
         }
       }
@@ -376,13 +390,13 @@ object ReportUtil {
           assert(modelCand.size == 1)
           val modelPos = buildPosA(modelCand(0).posOpt.get, workspaceDir, rootDir)
 
-          val gumbox = gumboXReport.gumboxMethods.get(s"compute_case_${a._1}").get
+          val gumbox = gumboxFn(gumboXReport, s"compute_case_${a._1}", component, reporter)
           s =
             st"""$s
                 |<tr><td>case ${a._1}</td>
                 |<td><a href=${createLink(modelPos)}>GUMBO</a></td>
                 |<td><a href=${createLink(a._2)}>Verus</a></td>
-                |<td><a href=${createLink(gumbox)}>GUMBOX</a></td>
+                |${linkCell(gumbox, "GUMBOX")}
                 |</tr>"""
         }
       }

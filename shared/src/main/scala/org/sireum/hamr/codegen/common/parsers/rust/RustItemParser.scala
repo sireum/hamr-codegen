@@ -1294,6 +1294,11 @@ object MarkerIndex {
       case RustItemKind.Fn =>
         collectDocIds(start, h.keyword, path, spanOf(start, h.end))
         return base(children = nested)
+      case RustItemKind.Error =>
+        // the ids of a doc comment before damage stay in the index, owned by no function (a `*/` inside a GUMBOX
+        // descriptor ends the comment early, and what follows it is reported as no item)
+        collectDocIds(start, start, ISZ(), spanOf(start, h.end))
+        return base(children = nested)
       case RustItemKind.Impl =>
         val selfType: String = if (h.implSelf._2 > h.implSelf._1) stream.nameText(h.implSelf._1, h.implSelf._2) else ""
         val isTraitImpl = h.implTrait._2 > h.implTrait._1

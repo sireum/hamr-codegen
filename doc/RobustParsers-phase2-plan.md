@@ -646,9 +646,10 @@ properties, 111 tests, all pass: the Verus corpus (288 files, 6,665 entries, 375
 and the oracle on 11,235 files with no difference (408,752 bindings, 100,119 entries with keywords and recorded owners,
 926,256 uses, 2,619,274 nodes); in the scaling test the new cases grow 4.7, 4.3, and 4.3 times.
 
-## Open items (2026-12-18)
+## Open items (2026-12-19)
 
-Before Phase 2 closes: committing the fixes of Codex review p8. Then Phase 2 closes.
+Phase 2 is closed (2026-12-19): its exit criterion is met by the recorded run, and the fixes of the closing reviews (Claude
+review p7, Codex review p8) are committed (codegen `e65d781e`, test `cc06031a`).
 
 For the runtime's owner: `ZRange.map` (a `for … yield` over a range) is quadratic in the range's length, as it appends to
 an immutable sequence; the parsers avoid it.

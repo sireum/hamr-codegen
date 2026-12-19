@@ -14,7 +14,7 @@ import org.sireum.hamr.codegen.microkit.plugins.StoreUtil
 import org.sireum.hamr.codegen.microkit.plugins.gumbo.GumboRustUtil
 import org.sireum.hamr.codegen.microkit.plugins.reporting.CContainers.CFile
 import org.sireum.hamr.codegen.microkit.plugins.reporting.MSDContainers.system
-import org.sireum.hamr.codegen.microkit.plugins.reporting.RustContainers.RustFile
+import org.sireum.hamr.codegen.microkit.plugins.reporting.RustContainers.RustReportFile
 import org.sireum.hamr.codegen.microkit.plugins.rust.component.CRustComponentPlugin
 import org.sireum.hamr.codegen.microkit.reporting._
 import org.sireum.hamr.codegen.microkit.util.MicrokitUtil
@@ -255,10 +255,11 @@ object MicrokitReporterPlugin {
 
         val externApiFile = rustBridgeDir / "extern_c_api.rs"
         assert(externApiFile.exists, externApiFile.value)
-        val parsedExternApiFile: RustFile = Parsers.parseRust(externApiFile, sel4OutputDir, F, reporter) match {
+        val externApi: RustReportFile = Parsers.parseRust(externApiFile, sel4OutputDir, F, reporter) match {
           case Some(r) => r
           case _ => return suspendReporting(externApiFile)
         }
+        val externApiPath = sel4OutputDir.relativize(externApiFile).value
 
         val rustTestDir = sel4OutputDir / "crates" / threadid / "src" / "test"
         val rustTestUtilDir = rustTestDir / "util"
@@ -268,24 +269,44 @@ object MicrokitReporterPlugin {
 
         val rustComponentApiFile = rustBridgeDir / s"${threadid}_api.rs"
         assert(rustComponentApiFile.exists, rustComponentApiFile.value)
-        val parsedRustComponentApiFile: RustFile = Parsers.parseRust(rustComponentApiFile, sel4OutputDir, F, reporter) match {
+        val componentApi: RustReportFile = Parsers.parseRust(rustComponentApiFile, sel4OutputDir, F, reporter) match {
           case Some(r) => r
           case _ => return suspendReporting(rustComponentApiFile)
         }
+        val componentApiPath = sel4OutputDir.relativize(rustComponentApiFile).value
 
         val rustComponentAppFile = rustComponentDir / s"${threadid}_app.rs"
         assert(rustComponentAppFile.exists, rustComponentAppFile.value)
-        val parsedRustComponentAppFile: RustFile = Parsers.parseRust(rustComponentAppFile, sel4OutputDir, T, reporter) match {
+        val componentApp: RustReportFile = Parsers.parseRust(rustComponentAppFile, sel4OutputDir, T, reporter) match {
           case Some(r) => r
           case _ => return suspendReporting(rustComponentAppFile)
         }
+        val componentAppPath = sel4OutputDir.relativize(rustComponentAppFile).value
 
-        val componentAppStruct = parsedRustComponentAppFile.structs.get(threadid).get
-        val componentAppImpl = parsedRustComponentAppFile.getImpl(threadid).get
-        val componentCrateFunctions = parsedRustComponentAppFile.functions
+        // (guarded lookups: a missing, ambiguous, or uncertain artifact gives a warning, ReportLookup)
+        val componentAppStructOpt: Option[RustContainers.RustStruct] =
+          ReportLookup.guard(componentApp, componentAppPath, s"struct $threadid", componentApp.file.structs.get(threadid), reporter)
+        val componentAppImplOpt: Option[RustContainers.RustImpl] =
+          ReportLookup.guard(componentApp, componentAppPath, s"impl $threadid", componentApp.file.getImpl(threadid), reporter)
+        val componentCrateFunctions = componentApp.file.functions
+
+        // (each method looked up once, so that its warning is given once)
+        var appMethods = HashSMap.empty[String, Option[RustContainers.RustFn]]
+        def appMethod(name: String): Option[RustContainers.RustFn] = {
+          appMethods.get(name) match {
+            case Some(v) => return v
+            case _ =>
+          }
+          val v: Option[RustContainers.RustFn] = componentAppImplOpt match {
+            case Some(i) => ReportLookup.guard(componentApp, componentAppPath, s"impl $threadid::$name", i.methods.get(name), reporter)
+            case _ => None()
+          }
+          appMethods = appMethods + name ~> v
+          return v
+        }
 
         val gumboxFile = rustBridgeDir / s"${threadid}_GUMBOX.rs"
-        var parsedGumboXFile: Option[RustContainers.RustFile] = None()
+        var parsedGumboXFile: Option[RustReportFile] = None()
         if (gumboxFile.exists) {
           parsedGumboXFile = Parsers.parseRust(gumboxFile, sel4OutputDir, F, reporter)
           if (parsedGumboXFile.isEmpty) {
@@ -295,61 +316,138 @@ object MicrokitReporterPlugin {
 
         var developerApiReport: HashSMap[String, Position] = HashSMap.empty
 
-        val getApiImpl = parsedRustComponentApiFile.getImplH(
-          Some(RustContainers.GenericParam("API", s"${threadid}_Get_Api")), s"${threadid}_Application_Api")
-        val putApiImpl = parsedRustComponentApiFile.getImplH(
-          Some(RustContainers.GenericParam("API", s"${threadid}_Put_Api")), s"${threadid}_Application_Api")
+        val getApiKey = s"impl ${threadid}_Application_Api<API: ${threadid}_Get_Api>"
+        val putApiKey = s"impl ${threadid}_Application_Api<API: ${threadid}_Put_Api>"
+        // (looked up when first needed, as the old reporter did: a component without ports needs neither)
+        var getApiCache: Option[Option[RustContainers.RustImpl]] = None()
+        var putApiCache: Option[Option[RustContainers.RustImpl]] = None()
+        def getApiImpl(): Option[RustContainers.RustImpl] = {
+          getApiCache match {
+            case Some(v) => return v
+            case _ =>
+              val v = ReportLookup.guard(componentApi, componentApiPath, getApiKey,
+                componentApi.file.getImplH(Some(RustContainers.GenericParam("API", s"${threadid}_Get_Api")), s"${threadid}_Application_Api"), reporter)
+              getApiCache = Some(v)
+              return v
+          }
+        }
+        def putApiImpl(): Option[RustContainers.RustImpl] = {
+          putApiCache match {
+            case Some(v) => return v
+            case _ =>
+              val v = ReportLookup.guard(componentApi, componentApiPath, putApiKey,
+                componentApi.file.getImplH(Some(RustContainers.GenericParam("API", s"${threadid}_Put_Api")), s"${threadid}_Application_Api"), reporter)
+              putApiCache = Some(v)
+              return v
+          }
+        }
 
         { // process api artifacts
-          @pure def addPath(pports: ISZ[AadlPort], rustImpl: RustContainers.RustImpl, rustTrait: RustContainers.RustTrait): Unit = {
+          // (the C extern block: the old reader asserted that there is exactly one)
+          // (looked up when a port needs it)
+          var externCache: Option[Option[RustContainers.RustExtern]] = None()
+          def externOpt(): Option[RustContainers.RustExtern] = {
+            externCache match {
+              case Some(v) => return v
+              case _ =>
+                var v: Option[RustContainers.RustExtern] = None()
+                if (externApi.file.externs.size == 1) {
+                  v = ReportLookup.guard(externApi, externApiPath, "extern", Some(externApi.file.externs(0)), reporter)
+                } else {
+                  reporter.warn(None(), ReportLookup.kind, s"Expected one extern block in $externApiPath, found ${externApi.file.externs.size}; the C externs are not linked")
+                }
+                externCache = Some(v)
+                return v
+            }
+          }
+
+          @pure def addPath(pports: ISZ[AadlPort], rustImplOpt: Option[RustContainers.RustImpl], implKey: String,
+                            rustTraitOpt: Option[RustContainers.RustTrait], traitKey: String): Unit = {
             for (p <- pports if !StoreUtil.isSynthetic(p.path, localStore)) {
               val typ: String = if (p.direction == Direction.In) "get" else "put"
 
-              val fn1 = rustImpl.methods.get(s"${typ}_${p.identifier}").get
-              var langRs = ISZ[PortLangRealization]() :+ PortLanguageArtifact(
-                name = "Rust/Verus API",
-                title = "Rust/Verus API",
-                pos = fn1.pos)
+              var langRs = ISZ[PortLangRealization]()
 
-              val fn2 = rustTrait.methods.get(s"unverified_${typ}_${p.identifier}").get
-              langRs = langRs :+ PortLanguageArtifact(
-                name = "Unverified Rust Interface",
-                title = "Unverified Rust Interface",
-                pos = fn2.pos)
+              rustImplOpt match {
+                case Some(rustImpl) =>
+                  ReportLookup.guard(componentApi, componentApiPath, s"$implKey::${typ}_${p.identifier}", rustImpl.methods.get(s"${typ}_${p.identifier}"), reporter) match {
+                    case Some(fn1) =>
+                      langRs = langRs :+ PortLanguageArtifact(
+                        name = "Rust/Verus API",
+                        title = "Rust/Verus API",
+                        pos = fn1.pos)
+                    case _ =>
+                  }
+                case _ =>
+              }
 
-              val fn3 = parsedExternApiFile.functions.get(s"unsafe_${typ}_${p.identifier}").get
-              langRs = langRs :+ PortLanguageArtifact(
-                name = "Rust/C Interface",
-                title = "Rust/C Interface",
-                pos = fn3.pos)
+              rustTraitOpt match {
+                case Some(rustTrait) =>
+                  ReportLookup.guard(componentApi, componentApiPath, s"$traitKey::unverified_${typ}_${p.identifier}", rustTrait.methods.get(s"unverified_${typ}_${p.identifier}"), reporter) match {
+                    case Some(fn2) =>
+                      langRs = langRs :+ PortLanguageArtifact(
+                        name = "Unverified Rust Interface",
+                        title = "Unverified Rust Interface",
+                        pos = fn2.pos)
+                    case _ =>
+                  }
+                case _ =>
+              }
 
-              assert (parsedExternApiFile.externs.size == 1)
-              val fn4 = parsedExternApiFile.externs()(0).methods.get(s"${typ}_${p.identifier}").get
-              langRs = langRs :+ PortLanguageArtifact(
-                name = "C Extern",
-                title = "C Extern",
-                pos = fn4.pos)
+              ReportLookup.guard(externApi, externApiPath, s"fn unsafe_${typ}_${p.identifier}", externApi.file.functions.get(s"unsafe_${typ}_${p.identifier}"), reporter) match {
+                case Some(fn3) =>
+                  langRs = langRs :+ PortLanguageArtifact(
+                    name = "Rust/C Interface",
+                    title = "Rust/C Interface",
+                    pos = fn3.pos)
+                case _ =>
+              }
 
-              val e: PortReport = ports.get(IdPathR(p.path)).get
+              externOpt() match {
+                case Some(ext) =>
+                  ReportLookup.guard(externApi, externApiPath, s"extern::${typ}_${p.identifier}", ext.methods.get(s"${typ}_${p.identifier}"), reporter) match {
+                    case Some(fn4) =>
+                      langRs = langRs :+ PortLanguageArtifact(
+                        name = "C Extern",
+                        title = "C Extern",
+                        pos = fn4.pos)
+                    case _ =>
+                  }
+                case _ =>
+              }
 
-              ports = ports + IdPathR(p.path) ~> e(languageRealizations = langRs ++ e.languageRealizations)
+              ports.get(IdPathR(p.path)) match {
+                case Some(e) => ports = ports + IdPathR(p.path) ~> e(languageRealizations = langRs ++ e.languageRealizations)
+                case _ =>
+              }
             }
           }
 
           if (inPorts.nonEmpty) {
-            val getTrait = parsedRustComponentApiFile.traits.get(s"${threadid}_Get_Api").get
-            addPath(inPorts, getApiImpl.get, getTrait)
+            val getTraitKey = s"trait ${threadid}_Get_Api"
+            val getTrait = ReportLookup.guard(componentApi, componentApiPath, getTraitKey, componentApi.file.traits.get(s"${threadid}_Get_Api"), reporter)
+            addPath(inPorts, getApiImpl(), getApiKey, getTrait, getTraitKey)
           }
 
           if (outPorts.nonEmpty) {
-            val putTrait = parsedRustComponentApiFile.traits.get(s"${threadid}_Put_Api").get
-            addPath(outPorts, putApiImpl.get, putTrait)
+            val putTraitKey = s"trait ${threadid}_Put_Api"
+            val putTrait = ReportLookup.guard(componentApi, componentApiPath, putTraitKey, componentApi.file.traits.get(s"${threadid}_Put_Api"), reporter)
+            addPath(outPorts, putApiImpl(), putApiKey, putTrait, putTraitKey)
           }
         }
 
         parsedGumboXFile match {
           case Some(g) =>
-            gumboxReport = Some(GumboXReport(HashSMap.empty[String, Position] ++ (for(fn <- g.functions.values) yield fn.name ~> fn.pos)))
+            // (each GUMBOX function guarded: an ambiguous one is not linked, an uncertain one is with a warning)
+            val gumboxPath = sel4OutputDir.relativize(gumboxFile).value
+            var gumboxMethods = HashSMap.empty[String, Position]
+            for (fn <- g.file.functions.values) {
+              ReportLookup.guard(g, gumboxPath, s"fn ${fn.name}", Some(fn), reporter) match {
+                case Some(f) => gumboxMethods = gumboxMethods + f.name ~> f.pos
+                case _ =>
+              }
+            }
+            gumboxReport = Some(GumboXReport(gumboxMethods))
           case _ =>
         }
 
@@ -365,19 +463,43 @@ object MicrokitReporterPlugin {
           var initializeReport = HashSMap.empty[String, Position]
           var computeReport: Option[GumboComputeReport] = None()
 
-          for (s <- subclauseInfo.annex.state) {
-            stateReport = stateReport + s.name ~> componentAppStruct.fields.get(s.name).get.pos
+          componentAppStructOpt match {
+            case Some(componentAppStruct) =>
+              for (s <- subclauseInfo.annex.state) {
+                ReportLookup.guard(componentApp, componentAppPath, s"struct $threadid::${s.name}", componentAppStruct.fields.get(s.name), reporter) match {
+                  case Some(f) => stateReport = stateReport + s.name ~> f.pos
+                  case _ =>
+                }
+              }
+            case _ =>
           }
 
           if (subclauseInfo.annex.initializes.nonEmpty) {
-            val init = componentAppImpl.methods.get("initialize").get
-            for (guar <- init.ensures.get.gumboClauses) {
-              initializeReport = initializeReport + guar.id ~> guar.pos
+            appMethod("initialize") match {
+              case Some(init) =>
+                init.ensures match {
+                  case Some(ens) =>
+                    // (an id is linked when one clause has it; the synthetic ids label requirement groups and keep the
+                    // last clause, as before)
+                    var warned = HashSSet.empty[String]
+                    for (guar <- ens.gumboClauses) {
+                      val id = ops.StringOps(guar.id).trim
+                      val n = ops.ISZOps(ens.gumboClauses).filter((c: RustContainers.GumboClause) => ops.StringOps(c.id).trim == id).size
+                      if (n == 1 || id == "AADL_Requirement" || id == "Monitor_Requirement") {
+                        initializeReport = initializeReport + guar.id ~> guar.pos
+                      } else if (!warned.contains(id)) {
+                        warned = warned + id
+                        reporter.warn(None(), ReportLookup.kind, s"Several GUMBO clauses '$id' in the ensures of $threadid::initialize in $componentAppPath; it is not linked")
+                      }
+                    }
+                  case _ =>
+                    reporter.warn(None(), ReportLookup.kind, s"Could not find the ensures of $threadid::initialize in $componentAppPath; its clauses are not linked")
+                }
+              case _ =>
             }
           }
 
           if (subclauseInfo.annex.compute.nonEmpty) {
-            val timeTriggered = componentAppImpl.methods.get("timeTriggered").get
             val computeClause = subclauseInfo.annex.compute.get
 
             var assumesReport = HashSMap.empty[String, Position]
@@ -385,16 +507,29 @@ object MicrokitReporterPlugin {
             var casesReport = HashSMap.empty[String, Position]
             var handlers = HashSMap.empty[String, Position]
 
-            for (assumes <- computeClause.assumes) {
-              assumesReport = assumesReport + assumes.id ~> timeTriggered.getAssumeClausePos(assumes.id)
-            }
+            appMethod("timeTriggered") match {
+              case Some(timeTriggered) =>
+                for (assumes <- computeClause.assumes) {
+                  ReportLookup.clausePos(timeTriggered, T, assumes.id, componentAppPath, reporter) match {
+                    case Some(pos) => assumesReport = assumesReport + assumes.id ~> pos
+                    case _ =>
+                  }
+                }
 
-            for (guar <- computeClause.guarantees) {
-              guaranteesReport = guaranteesReport + guar.id ~> timeTriggered.getGuaranteeClausePos(guar.id)
-            }
+                for (guar <- computeClause.guarantees) {
+                  ReportLookup.clausePos(timeTriggered, F, guar.id, componentAppPath, reporter) match {
+                    case Some(pos) => guaranteesReport = guaranteesReport + guar.id ~> pos
+                    case _ =>
+                  }
+                }
 
-            for (case_ <- computeClause.cases) {
-              casesReport = casesReport + case_.id ~> timeTriggered.getGuaranteeClausePos(case_.id)
+                for (case_ <- computeClause.cases) {
+                  ReportLookup.clausePos(timeTriggered, F, case_.id, componentAppPath, reporter) match {
+                    case Some(pos) => casesReport = casesReport + case_.id ~> pos
+                    case _ =>
+                  }
+                }
+              case _ =>
             }
 
             for (h <- computeClause.handlers) {
@@ -411,8 +546,13 @@ object MicrokitReporterPlugin {
           for (m <- subclauseInfo.annex.methods) {
             val id = m.sig.id.value
             componentCrateFunctions.get(id) match {
-              case Some(_)=>
-                gumboMethodsReport = gumboMethodsReport + id ~> componentCrateFunctions.get(id).get.pos
+              case Some(_) if componentApp.isAmbiguous(s"fn $id") =>
+                reporter.warn(m.posOpt, name, s"Several crate level gumbo functions ${CRustComponentPlugin.appModuleName(t)}::$id; it is not linked")
+              case Some(f) =>
+                if (componentApp.isUncertain(s"fn $id")) {
+                  reporter.warn(m.posOpt, name, s"Crate level gumbo function ${CRustComponentPlugin.appModuleName(t)}::$id may not be what the source means (it is near a syntax error)")
+                }
+                gumboMethodsReport = gumboMethodsReport + id ~> f.pos
               case _ =>
                 reporter.error(m.posOpt, name, s"Couldn't locate crate level gumbo function: ${CRustComponentPlugin.appModuleName(t)}::$id")
             }
@@ -430,14 +570,32 @@ object MicrokitReporterPlugin {
             for (p <- t.getPorts()) {
               subclauseInfo.gclSymbolTable.integrationMap.get(p) match {
                 case Some(assu: GclAssume) =>
-                  val fn = getApiImpl.get.methods.get(s"get_${p.identifier}").get
-                  val pos = fn.getGuaranteeClausePos(assu.id)
-                  assumes = assumes + assu.id ~> pos
+                  getApiImpl() match {
+                    case Some(api) =>
+                      ReportLookup.guard(componentApi, componentApiPath, s"$getApiKey::get_${p.identifier}", api.methods.get(s"get_${p.identifier}"), reporter) match {
+                        case Some(fn) =>
+                          ReportLookup.clausePos(fn, F, assu.id, componentApiPath, reporter) match {
+                            case Some(pos) => assumes = assumes + assu.id ~> pos
+                            case _ =>
+                          }
+                        case _ =>
+                      }
+                    case _ =>
+                  }
 
                 case Some(guar: GclGuarantee) =>
-                  val fn = putApiImpl.get.methods.get(s"put_${p.identifier}").get
-                  val pos = fn.getAssumeClausePos(guar.id)
-                  guars = guars + guar.id ~> pos
+                  putApiImpl() match {
+                    case Some(api) =>
+                      ReportLookup.guard(componentApi, componentApiPath, s"$putApiKey::put_${p.identifier}", api.methods.get(s"put_${p.identifier}"), reporter) match {
+                        case Some(fn) =>
+                          ReportLookup.clausePos(fn, T, guar.id, componentApiPath, reporter) match {
+                            case Some(pos) => guars = guars + guar.id ~> pos
+                            case _ =>
+                          }
+                        case _ =>
+                      }
+                    case _ =>
+                  }
                 case Some(x) => halt(s"Unexpected: $x")
                 case _ =>
               }
@@ -455,9 +613,17 @@ object MicrokitReporterPlugin {
         } // end gumbo processing
 
 
-        val entrypointReport = HashSMap.empty[String, Position] ++
-          (for(e <- componentAppImpl.methods.entries.filter(p => p._1 == "initialize" || p._1 == "timeTriggered" ||
-            ops.StringOps(p._1).startsWith("handle"))) yield e._2.name ~> e._2.pos)
+        var entrypointReport = HashSMap.empty[String, Position]
+        componentAppImplOpt match {
+          case Some(componentAppImpl) =>
+            for (e <- componentAppImpl.methods.entries if e._1 == "initialize" || e._1 == "timeTriggered" || ops.StringOps(e._1).startsWith("handle")) {
+              appMethod(e._1) match {
+                case Some(m) => entrypointReport = entrypointReport + m.name ~> m.pos
+                case _ =>
+              }
+            }
+          case _ =>
+        }
 
         rustReport = Some(RustReport(
           entrypointReport = entrypointReport,
@@ -519,6 +685,15 @@ object MicrokitReporterPlugin {
     }
 
     localStore = CodegenReporting.addCodegenReport(name, microkitReport, localStore)
+
+    // the warnings raised while reporting (artifacts not linked, the Rust reader in use) belong to the tool report too,
+    // which was made before the sources were read
+    CodegenReporting.getCodegenReport(CodegenReporting.KEY_TOOL_REPORT, localStore) match {
+      case Some(toolReport: ToolReport) =>
+        localStore = CodegenReporting.addCodegenReport(CodegenReporting.KEY_TOOL_REPORT,
+          toolReport(warningMessages = reporter.messages.filter(m => m.level == Level.Warning)), localStore)
+      case _ =>
+    }
 
     val codegenReports = CodegenReports(CodegenReporting.getCodegenReports(localStore).get)
     val json = JSON.fromCodegenReports(codegenReports, F)
@@ -639,7 +814,12 @@ object MicrokitReporterPlugin {
       val gumboReportOpt: Option[ST] =
       if (c._2.gumboReport.nonEmpty) {
         val gumboOpt = GumboRustUtil.getGumboSubclauseOpt(idPath, symbolTable)
-        Some(ReportUtil.generateGumboReport(c._2.gumboReport.get, c._2.gumboXReport.get, component.asInstanceOf[AadlThread], gumboOpt, workspaceRoot, sel4OutputDir))
+        // (without a GUMBOX file, every GUMBOX link is reported missing)
+        val gumboX: GumboXReport = c._2.gumboXReport match {
+          case Some(g) => g
+          case _ => GumboXReport(HashSMap.empty)
+        }
+        Some(ReportUtil.generateGumboReport(c._2.gumboReport.get, gumboX, component.asInstanceOf[AadlThread], gumboOpt, workspaceRoot, sel4OutputDir, reporter))
       } else {
         None()
       }
@@ -682,7 +862,7 @@ object MicrokitReporterPlugin {
 
   @pure def parseMSD(xml: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[system] = $
 
-  @pure def parseRust(f: Os.Path, rootDir: Os.Path, userModifable: B, reporter: Reporter): Option[RustFile] = $
+  @pure def parseRust(f: Os.Path, rootDir: Os.Path, userModifable: B, reporter: Reporter): Option[RustReportFile] = $
 }
 
 
