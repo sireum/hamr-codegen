@@ -90,6 +90,21 @@ object RustLegacyProjection {
     @memoize def hiddenBodies: ISZ[(Z, Z)] = {
       val ts = idx.tokens.tokens
       val cis = idx.source.cis
+      // each `{` token's matching `}` (-1 when unclosed), in one pass
+      val closeOf = MSZ.create[Z](ts.size, -1)
+      val open = MSZ.create[Z](ts.size + 1, 0)
+      var n: Z = 0
+      var q: Z = 0
+      while (q < ts.size) {
+        if (ts(q).text == "{") {
+          open(n) = q
+          n = n + 1
+        } else if (ts(q).text == "}" && n > 0) {
+          n = n - 1
+          closeOf(open(n)) = q
+        }
+        q = q + 1
+      }
       val r = Buffer.create[(Z, Z)]()
       var k: Z = 0
       while (k + 2 < ts.size) {
@@ -98,21 +113,7 @@ object RustLegacyProjection {
           val e = ts(k + 1).span.end
           val recognized = (o == 0 || cis(o - 1).isWhitespace) && (e < cis.size && (cis(e).isWhitespace || cis(e) == '{' ||
             (e + 1 < cis.size && cis(e) == '/' && (cis(e + 1) == '/' || cis(e + 1) == '*'))))
-          // the matching brace
-          var d: Z = 0
-          var j = k + 2
-          var close: Z = -1
-          while (j < ts.size && close < 0) {
-            if (ts(j).text == "{") {
-              d = d + 1
-            } else if (ts(j).text == "}") {
-              d = d - 1
-              if (d == 0) {
-                close = j
-              }
-            }
-            j = j + 1
-          }
+          val close = closeOf(k + 2)
           val end: Z = if (close >= 0) ts(close).span.end else cis.size
           if (!recognized) {
             r.append((ts(k + 2).span.offset, end))
@@ -125,10 +126,29 @@ object RustLegacyProjection {
       return r.toIS
     }
 
-    /** the top-level items the old scanner sees: not those inside a `verus!` it does not recognize */
-    @pure def visibleItems: ISZ[org.sireum.hamr.codegen.common.parsers.rust.RustItem] = {
-      val hidden = hiddenBodies
-      return for (i <- idx.items if !ops.ISZOps(hidden).exists((h: (Z, Z)) => h._1 <= i.span.offset && i.span.end <= h._2)) yield i
+    /** the top-level items the old scanner sees: not those inside a `verus!` it does not recognize (the hidden bodies,
+      * merged where they nest, and the items, both in source order, are swept together) */
+    @memoize def visibleItems: ISZ[org.sireum.hamr.codegen.common.parsers.rust.RustItem] = {
+      val merged = Buffer.create[(Z, Z)]()
+      for (h <- hiddenBodies) {
+        if (merged.size > 0 && h._1 < merged.data(merged.size - 1)._2) {
+          val m = merged.data(merged.size - 1)
+          merged.data(merged.size - 1) = (m._1, if (h._2 > m._2) h._2 else m._2)
+        } else {
+          merged.append(h)
+        }
+      }
+      val r = Buffer.create[org.sireum.hamr.codegen.common.parsers.rust.RustItem]()
+      var h: Z = 0
+      for (i <- idx.items) {
+        while (h < merged.size && merged.data(h)._2 <= i.span.offset) {
+          h = h + 1
+        }
+        if (!(h < merged.size && merged.data(h)._1 <= i.span.offset && i.span.end <= merged.data(h)._2)) {
+          r.append(i)
+        }
+      }
+      return r.toIS
     }
 
     /** the position from the offset `begin` to the delimiter at `close` (a closing brace or `;`), as the old scanner

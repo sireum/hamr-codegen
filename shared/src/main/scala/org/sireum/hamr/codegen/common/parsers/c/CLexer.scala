@@ -33,13 +33,65 @@ import org.sireum.message.Reporter
                         val trivia: ISZ[Trivia],
                         val errorCount: Z)
 
-/** Phase 0 feasibility sample: a lossless C17 lexer (§6.1). Line splices are removed logically
-  * (tokens and comments are recognized across them) while spans stay physical. Directive lines
-  * become `Directive` trivia; `_Pragma(…)` becomes `Pragma` trivia; digraphs lex as punctuation;
-  * trigraphs are not replaced (GNU default). Never halts; linear. */
+/** A lossless C17 lexer with the GNU extensions of §6.2 (§6.1). Line splices are removed logically (tokens and comments
+  * are recognized across them) while spans stay physical. Directive lines become `Directive` trivia; `_Pragma(…)`
+  * becomes `Pragma` trivia; digraphs lex as punctuation. An identifier may hold universal character names (`\u00e9`,
+  * `\U0001F600`); its logical spelling has the characters they name, so that both spellings are one identifier.
+  * Dialect: trigraphs are not replaced (as GCC's default GNU modes; C23 removed them), and one outside a comment gives a
+  * warning. Never halts; linear. */
 object CLexer {
 
   val kind: String = "CLexer"
+
+  @pure def hexValue(c: C): Z = {
+    if ('0' <= c && c <= '9') {
+      return c.toZ - '0'.toZ
+    } else if ('a' <= c && c <= 'f') {
+      return c.toZ - 'a'.toZ + 10
+    } else if ('A' <= c && c <= 'F') {
+      return c.toZ - 'A'.toZ + 10
+    }
+    return -1
+  }
+
+  /** a universal character name may name `v`: a Unicode scalar value (not a surrogate, at most 0x10FFFF) */
+  @strictpure def isUcnValue(v: Z): B = 0 <= v && v <= 0x10FFFF && !(0xD800 <= v && v <= 0xDFFF)
+
+  /** `s` with each universal character name (`\uXXXX`, `\UXXXXXXXX`) replaced by the character it names; one that names
+    * no Unicode scalar value keeps its spelling (the lexer reports it) */
+  @pure def decodeUcns(s: String): String = {
+    val cs = conversions.String.toCis(s)
+    if (!ops.ISZOps(cs).contains('\\')) {
+      return s
+    }
+    val r = Buffer.create[C]()
+    var k: Z = 0
+    while (k < cs.size) {
+      val len: Z = if (cs(k) == '\\' && k + 1 < cs.size && cs(k + 1) == 'u') 4 else if (cs(k) == '\\' && k + 1 < cs.size && cs(k + 1) == 'U') 8 else 0
+      if (len > 0 && k + 2 + len <= cs.size) {
+        var v: Z = 0
+        var j: Z = 0
+        while (j < len) {
+          v = v * 16 + hexValue(cs(k + 2 + j))
+          j = j + 1
+        }
+        if (isUcnValue(v)) {
+          r.append(conversions.U32.toC(conversions.Z.toU32(v)))
+        } else {
+          var q: Z = 0
+          while (q < 2 + len) {
+            r.append(cs(k + q))
+            q = q + 1
+          }
+        }
+        k = k + 2 + len
+      } else {
+        r.append(cs(k))
+        k = k + 1
+      }
+    }
+    return conversions.String.fromCis(r.toIS)
+  }
 
   @pure def isIdentStart(c: C): B = {
     return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_' || c == '$' || c > '\u007F'
@@ -50,6 +102,11 @@ object CLexer {
   }
 
   def lex(source: SourceText, reporter: Reporter): CTokens = {
+    return lexWith(source, reporter, T)
+  }
+
+  /** As `lex`; with `directives` false a `#` at a line start is punctuation (to lex the inside of one directive line). */
+  def lexWith(source: SourceText, reporter: Reporter, directives: B): CTokens = {
     val cis = source.cis
     val n = cis.size
     val tokens = Buffer.createWithCapacity[CToken](n / 4 + 8,
@@ -148,6 +205,44 @@ object CLexer {
         j = logical(j + 1)
       }
       return if (j < n && cis(j) == '"') j + 1 else -1
+    }
+
+    /** the number of logical characters of a universal character name at `k` (`\u` and 4 hex digits, `\U` and 8), 0 if
+      * none */
+    def ucnLen(k: Z): Z = {
+      if (lc(k) != '\\') {
+        return 0
+      }
+      val u = logical(k) + 1
+      val len: Z = if (lc(u) == 'u') 4 else if (lc(u) == 'U') 8 else 0
+      if (len == 0) {
+        return 0
+      }
+      var j = logical(u) + 1
+      var m: Z = 0
+      while (m < len) {
+        if (hexValue(lc(j)) < 0) {
+          return 0
+        }
+        j = logical(j) + 1
+        m = m + 1
+      }
+      return len + 2
+    }
+
+    /** the universal character name at `k` (`ucnLen(k) > 0`) names a Unicode scalar value */
+    def ucnValid(k: Z): B = {
+      val u = logical(k) + 1
+      val len: Z = if (lc(u) == 'u') 4 else 8
+      var j = logical(u) + 1
+      var v: Z = 0
+      var m: Z = 0
+      while (m < len) {
+        v = v * 16 + hexValue(lc(j))
+        j = logical(j) + 1
+        m = m + 1
+      }
+      return isUcnValue(v)
     }
 
     def logicalText(a: Z, b: Z): String = {
@@ -270,7 +365,9 @@ object CLexer {
           i = i + 1
         }
         addTrivia(TriviaKind.Whitespace, start)
-      } else if (c == '#' && atLineStart) {
+      } else if (directives && atLineStart && ((c == '#' && lc(i + 1) != '#') ||
+        (c == '%' && lc(i + 1) == ':' && !(lc(logical(i + 1) + 1) == '%' && lc(logical(logical(i + 1) + 1) + 1) == ':')))) {
+        // a directive starts with `#` or its digraph `%:` (not with `##` or `%:%:`)
         // directive line: to the end of the logical line (comments inside are part of it;
         // a block comment may continue it across lines)
         var done = F
@@ -332,12 +429,27 @@ object CLexer {
           error(Span(start, i - start), "Unterminated block comment")
         }
         addTrivia(TriviaKind.BlockComment, start)
-      } else if (isIdentStart(c)) {
-        while (i < n && isIdentContinue(lc(i))) {
-          adv()
+      } else if (isIdentStart(c) || ucnLen(i) > 0) {
+        var more = T
+        while (more && i < n) {
+          val u = ucnLen(i)
+          if (u > 0 && !ucnValid(i)) {
+            error(Span(i, 1), "Invalid universal character name: it names no Unicode scalar value")
+          }
+          if (u > 0) {
+            var m: Z = 0
+            while (m < u) {
+              adv()
+              m = m + 1
+            }
+          } else if (isIdentContinue(lc(i))) {
+            adv()
+          } else {
+            more = F
+          }
         }
         // encoding prefixes before a string/char literal: u8"", u"", U"", L"", L''
-        val word = logicalText(start, i)
+        val word = decodeUcns(logicalText(start, i))
         if ((word == "u8" || word == "u" || word == "U" || word == "L") && (lc(i) == '"' || lc(i) == '\'')) {
           val q = lc(i)
           quoted(start, q)
@@ -404,6 +516,26 @@ object CLexer {
       }
     }
     addToken(CTokenKind.Eof, n, "")
+    // a trigraph outside a comment: not replaced (the dialect above), so warned about; the comments are in source order
+    val comments: ISZ[Span] = for (tr <- trivia.toIS if tr.kind == TriviaKind.LineComment || tr.kind == TriviaKind.BlockComment) yield tr.span
+    var ci: Z = 0
+    var k: Z = 0
+    while (k + 2 < n) {
+      while (ci < comments.size && comments(ci).end <= k) {
+        ci = ci + 1
+      }
+      if (ci < comments.size && comments(ci).offset <= k) {
+        k = comments(ci).end
+      } else {
+        if (cis(k) == '?' && cis(k + 1) == '?') {
+          val t = cis(k + 2)
+          if (t == '=' || t == '/' || t == '\'' || t == '(' || t == ')' || t == '!' || t == '<' || t == '>' || t == '-') {
+            reporter.warn(Some(source.pos(Span(k, 3))), kind, s"Trigraph '??${conversions.String.fromCis(ISZ(t))}' is not replaced")
+          }
+        }
+        k = k + 1
+      }
+    }
     return CTokens(source = source, tokens = tokens.toIS, trivia = trivia.toIS, errorCount = errors)
   }
 }

@@ -203,18 +203,25 @@ object MicrokitReporterPlugin {
         val key = s"${p.identifier}_queue_$queueSize"
 
         val methodName = s"${if (p.direction == Direction.In) "get" else "put"}_${p.identifier}"
-        val cMethod = cFile.getMethgod(methodName)
-        realizations = realizations :+ PortLanguageArtifact(
-          name = "C Interface",
-          title = "C Interface",
-          pos = cMethod.pos)
+        // (guarded lookups, ReportLookup: a missing or duplicated name gives a warning and no link)
+        val cPath = sel4OutputDir.relativize(cBridgeFile).value
+        ReportLookup.unique(cands = cFile.methods(methodName), what = s"the C function $methodName", path = cPath, reporter = reporter) match {
+          case Some(cMethod) =>
+            realizations = realizations :+ PortLanguageArtifact(
+              name = "C Interface",
+              title = "C Interface",
+              pos = cMethod.pos)
+          case _ =>
+        }
 
-
-        val sharedMemVar = cFile.getField(key)
-        realizations = realizations :+ PortLanguageArtifact(
-          name = "C var_addr",
-          title = "C Shared Memory Variable",
-          pos = sharedMemVar.pos)
+        ReportLookup.unique(cands = cFile.fields(key), what = s"the C variable $key", path = cPath, reporter = reporter) match {
+          case Some(sharedMemVar) =>
+            realizations = realizations :+ PortLanguageArtifact(
+              name = "C var_addr",
+              title = "C Shared Memory Variable",
+              pos = sharedMemVar.pos)
+          case _ =>
+        }
 
         protectionDomain.maps.filter(m => ops.StringOps(m.setvar_vaddr.get).startsWith(key)) match {
           case ISZ(e) =>

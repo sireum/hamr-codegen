@@ -1,6 +1,6 @@
 # Robust parsers, Phase 3: Rust integration (plan and compatibility matrix)
 
-Status (2026-12-19): **matrix reviewed; D1–D4 decided by the owner.** Implementation starts with step 2. Nothing in Phase 3 is implemented. The compatibility matrix
+Status (2026-12-19): **Phase 3 is done**: criteria 5 and 7 for Rust are met, the Codex review is fixed, and the work is committed (codegen `8b0962d5`, test `8b2fc688`). The old reader stays the default until Phase 9. Nothing in Phase 3 is implemented. The compatibility matrix
 below must be reviewed and its open decisions settled before any adapter or reporter code is written
 (requirements §8 step 2, §11).
 

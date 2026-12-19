@@ -49,6 +49,18 @@ object ReportLookup {
     return None()
   }
 
+  /** the one candidate of `cands` (`what`, found in `path`), guarded: none or several give a warning and no link */
+  @pure def unique[T](cands: ISZ[T], what: String, path: String, reporter: Reporter): Option[T] = {
+    if (cands.size == 1) {
+      return Some(cands(0))
+    } else if (cands.isEmpty) {
+      reporter.warn(None(), kind, s"Could not find $what in $path; it is not linked")
+    } else {
+      reporter.warn(None(), kind, s"Several candidates for $what in $path; it is not linked")
+    }
+    return None()
+  }
+
   /** a value looked up by name in a report map, guarded */
   @pure def named[T](value: Option[T], what: String, reporter: Reporter): Option[T] = {
     if (value.isEmpty) {

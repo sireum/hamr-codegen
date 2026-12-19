@@ -23,6 +23,16 @@ object CContainers {
       halt(s"didn't find $id")
     }
 
+    /** the variables named `id`, in source order (several under conditional compilation) */
+    @pure def fields(id: String): ISZ[CField] = {
+      return for (i <- items if i.isInstanceOf[CField] && i.asInstanceOf[CField].identifier == id) yield i.asInstanceOf[CField]
+    }
+
+    /** the functions named `id`, in source order */
+    @pure def methods(id: String): ISZ[CMethod] = {
+      return for (i <- items if i.isInstanceOf[CMethod] && i.asInstanceOf[CMethod].identifier == id) yield i.asInstanceOf[CMethod]
+    }
+
     @pure def getMethgod(id: String): CMethod = {
       for (i <- items) {
         i match {

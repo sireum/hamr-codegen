@@ -1,6 +1,6 @@
 # Robust Parsers for HAMR Inputs and Outputs — Requirements
 
-Status (2026-12-19): in progress. Phase 0 (spike and inventories), Phase 1 (Rust), and Phase 2 (Verus) are done; Phase 3 (Rust integration) has not started. Its progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
+Status (2026-12-19): in progress. Phase 0 (spike and inventories), Phase 1 (Rust), Phase 2 (Verus), and Phase 3 (Rust integration, behind a selector that defaults to the old reader) are done; Phase 4 (C) is in progress (`RobustParsers-phase4-plan.md`). Phase 2's progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
 
 ## 1. Background
 
@@ -1240,8 +1240,10 @@ explicit approval; report the diffs instead.
 | 8. Build + CAmkES | CMake, Makefile, CAmkES ADL (§7.7, §7.8, §7.10) | Criteria 1–3, 6, 7, 9 for each |
 | 9. Switch-over | Per consumer (Rust/C reporter, AADL report, MSD), each through its own selector (§8 step 4): new parsers become that consumer's default and its old reader is deleted | For that consumer's parsers, all applicable criteria (criterion 2 from a recorded corpus run); its frozen oracle baseline persisted, owner-reviewed, and replaying cleanly (§8 step 8); then owner sign-off. A consumer may switch over before later phases finish |
 
-Progress (2026-12-19): Phases 0, 1, and 2 are done; the phase plans record each step, review, and decision
-(`RobustParsers-phase2-plan.md` for Phase 2). Phases 3 to 9 have not started.
+Progress (2026-12-19): Phases 0 to 3 are done; the phase plans record each step, review, and decision
+(`RobustParsers-phase2-plan.md`, `RobustParsers-phase3-plan.md`). Phase 4 is in progress: steps 0–6 (the C
+lexer, directive structure, typedef table, parser, and symbol table) and their Codex review are done
+(`RobustParsers-phase4-plan.md`). Phases 5 to 9 have not started.
 
 Artifact lookups for locals become complete with full body parsing in Phase 1; Phase 2
 extends them to Verus proof containers. Rust performance acceptance (criterion 9) is
