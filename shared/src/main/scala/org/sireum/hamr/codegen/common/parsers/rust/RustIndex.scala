@@ -299,7 +299,12 @@ import org.sireum.message.Reporter
 
 object SpanTree {
   @pure def create(spans: ISZ[Span]): SpanTree = {
-    val idx: ISZ[Z] = for (i <- spans.indices) yield i
+    // (not `for (i <- spans.indices) yield i`: a range's `map` appends to an immutable sequence, which is quadratic)
+    val positions = MSZ.create[Z](spans.size, 0)
+    for (i <- spans.indices) {
+      positions(i) = i
+    }
+    val idx: ISZ[Z] = positions.toIS
     val order = ops.ISZOps(idx).sortWith((x: Z, y: Z) => spans(x).offset < spans(y).offset ||
       (spans(x).offset == spans(y).offset && (spans(x).length > spans(y).length || (spans(x).length == spans(y).length && x < y))))
     val parents = MSZ.create[Z](order.size, -1)
@@ -318,6 +323,12 @@ object SpanTree {
     return SpanTree(order = order, starts = for (o <- order) yield spans(o).offset, ends = for (o <- order) yield spans(o).end, parents = parents.toIS)
   }
 }
+
+/** What `RustIndex.symbolAt` looks for in one item, by span: its scopes and binding names, its clauses' keywords and
+  * entries (`entries` pairs each with its clause's position in `clauses`), its parameters, fields, and variants. */
+@datatype class ItemTrees(val scopes: SpanTree, val bindings: SpanTree, val clauses: ISZ[Clause], val keywords: SpanTree,
+                          val entries: ISZ[(Z, ClauseEntry)], val entrySpans: SpanTree, val params: SpanTree, val fields: SpanTree,
+                          val variants: SpanTree)
 
 /** A chained hash index over the positions `0 until n` of some sequence, built in place in linear
   * time (the persistent library maps copy their table on every insertion). `heads` maps a hash
@@ -882,7 +893,7 @@ object RustIndex {
     val item = allItems(k)
     val scopeOpt: Option[Scope] = item.body match {
       case Some(b) =>
-        val s = bodyTrees(k)._1.innermost(offset)
+        val s = itemTrees(k).scopes.innermost(offset)
         if (s >= 0) Some(b.scopes(s)) else None()
       case _ => None()
     }
@@ -894,70 +905,60 @@ object RustIndex {
     return SpanTree.create(for (i <- allItems) yield i.span)
   }
 
-  /** the scopes and the binding names of the item at position `k` of `allItems` by span (built when first asked for) */
-  @memoize def bodyTrees(k: Z): (SpanTree, SpanTree) = {
-    allItems(k).body match {
-      case Some(b) => return (SpanTree.create(for (sc <- b.scopes) yield sc.span), SpanTree.create(for (x <- b.bindings) yield x.nameSpan))
-      case _ => return (SpanTree.create(ISZ()), SpanTree.create(ISZ()))
+  /** what `symbolAt` looks for in the item at position `k` of `allItems`, by span (built when first asked for) */
+  @memoize def itemTrees(k: Z): ItemTrees = {
+    val item = allItems(k)
+    val cs = item.clauses ++ item.innerClauses
+    val refs = Buffer.create[(Z, ClauseEntry)]()
+    for (ci <- cs.indices; e <- cs(ci).entries ++ (for (q <- cs(ci).parts) yield q.entry)) {
+      refs.append((ci, e))
     }
+    val entries = refs.toIS
+    val (scopes, bindings): (SpanTree, SpanTree) = item.body match {
+      case Some(b) => (SpanTree.create(for (sc <- b.scopes) yield sc.span), SpanTree.create(for (x <- b.bindings) yield x.nameSpan))
+      case _ => (SpanTree.create(ISZ()), SpanTree.create(ISZ()))
+    }
+    return ItemTrees(scopes = scopes, bindings = bindings, clauses = cs, keywords = SpanTree.create(for (c <- cs) yield c.keywordSpan),
+      entries = entries, entrySpans = SpanTree.create(for (e <- entries) yield e._2.span), params = SpanTree.create(for (q <- item.params) yield q.span),
+      fields = SpanTree.create(for (f <- item.fields) yield f.span), variants = SpanTree.create(for (v <- item.variants) yield v.span))
   }
 
   @pure def artifactIn(k: Z, offset: Z, scopeOpt: Option[Scope]): RustArtifact = {
     val item = allItems(k)
+    val t = itemTrees(k)
     val base = RustArtifact(kind = RustArtifactKind.Item, item = item, fieldOpt = None(), variantOpt = None(), paramOpt = None(),
       clauseOpt = None(), entryOpt = None(), bindingOpt = None(), scopeOpt = scopeOpt)
     item.body match {
       case Some(b) =>
-        val j = bodyTrees(k)._2.innermost(offset)
+        val j = t.bindings.innermost(offset)
         if (j >= 0) {
           return base(kind = RustArtifactKind.Binding, bindingOpt = Some(b.bindings(j)))
         }
       case _ =>
     }
+    val c = t.keywords.innermost(offset)
+    if (c >= 0) {
+      return base(kind = RustArtifactKind.Clause, clauseOpt = Some(t.clauses(c)))
+    }
     // the innermost entry: one of a closure's contract lies inside another
-    var entryOpt: Option[(Clause, ClauseEntry)] = None()
-    var keywordOpt: Option[Clause] = None()
-    for (c <- item.clauses ++ item.innerClauses) {
-      if (c.keywordSpan.contains(offset)) {
-        keywordOpt = Some(c)
-      }
-      for (e <- c.entries ++ (for (p <- c.parts) yield p.entry) if e.span.contains(offset)) {
-        entryOpt match {
-          case Some((_, cur)) if cur.span.length < e.span.length =>
-          case _ => entryOpt = Some((c, e))
-        }
-      }
+    val ei = t.entrySpans.innermost(offset)
+    if (ei >= 0) {
+      val (ci, e) = t.entries(ei)
+      // (an entry that no scope of the item contains, a name in an attribute, is in the scope it records)
+      val sOpt: Option[Scope] = if (scopeOpt.isEmpty && item.body.nonEmpty) scopeOf(e.scope) else scopeOpt
+      return base(kind = RustArtifactKind.ClauseEntry, clauseOpt = Some(t.clauses(ci)), entryOpt = Some(e), scopeOpt = sOpt)
     }
-    keywordOpt match {
-      case Some(c) => return base(kind = RustArtifactKind.Clause, clauseOpt = Some(c))
-      case _ =>
+    val pi = t.params.innermost(offset)
+    if (pi >= 0) {
+      return base(kind = RustArtifactKind.Param, paramOpt = Some(item.params(pi)))
     }
-    entryOpt match {
-      case Some((c, e)) =>
-        // (an entry that no scope of the item contains, a name in an attribute, is in the scope it records)
-        var sOpt: Option[Scope] = scopeOpt
-        item.body match {
-          case Some(b) if sOpt.isEmpty => for (sc <- b.scopes if sc.id == e.scope) { sOpt = Some(sc) }
-          case _ =>
-        }
-        return base(kind = RustArtifactKind.ClauseEntry, clauseOpt = Some(c), entryOpt = Some(e), scopeOpt = sOpt)
-      case _ =>
+    val fi = t.fields.innermost(offset)
+    if (fi >= 0) {
+      return base(kind = RustArtifactKind.Field, fieldOpt = Some(item.fields(fi)))
     }
-    var pi: Z = 0
-    while (pi < item.params.size) {
-      if (item.params(pi).span.contains(offset)) {
-        return base(kind = RustArtifactKind.Param, paramOpt = Some(item.params(pi)))
-      }
-      pi = pi + 1
-    }
-    var fi: Z = 0
-    while (fi < item.fields.size) {
-      if (item.fields(fi).span.contains(offset)) {
-        return base(kind = RustArtifactKind.Field, fieldOpt = Some(item.fields(fi)))
-      }
-      fi = fi + 1
-    }
-    for (v <- item.variants if v.span.contains(offset)) {
+    val vi = t.variants.innermost(offset)
+    if (vi >= 0) {
+      val v = item.variants(vi)
       for (x <- v.fields if x.span.contains(offset)) {
         return base(kind = RustArtifactKind.Field, fieldOpt = Some(x), variantOpt = Some(v))
       }
@@ -965,4 +966,5 @@ object RustIndex {
     }
     return base
   }
+
 }

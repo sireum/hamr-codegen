@@ -328,17 +328,33 @@ object RustItemParser {
     // §4: a record derived from an uncertain item is never exact. Each record gets its item's certainty when it is
     // made; this also covers an item found uncertain only afterwards (in a `struct_with_invariants!` that is not a
     // struct and a function).
-    var uncSources = HashSSet.empty[(ISZ[String], Span)]
+    val derived0 = p.derived.toIS
+    val uncSources = Buffer.create[(ISZ[String], Span)]()
     def collectUncertain(xs: ISZ[RustItem]): Unit = {
       for (x <- xs) {
         if (x.uncertain) {
-          uncSources = uncSources + ((x.path, x.span))
+          uncSources.append((x.path, x.span))
         }
         collectUncertain(x.children)
       }
     }
-    collectUncertain(items)
-    val derived: ISZ[RustDerived] = for (d <- p.derived.toIS) yield if (!d.uncertain && uncSources.contains((d.sourcePath, d.sourceSpan))) d(uncertain = T) else d
+    if (derived0.nonEmpty) {
+      collectUncertain(items)
+    }
+    // (an index built once, by span: a persistent set copies its table on every insertion)
+    val unc = uncSources.toIS
+    val byUncSpan = ChainIndex.create(for (u <- unc) yield u._2.offset * 31 + u._2.length)
+    @pure def isUncertainSource(d: RustDerived): B = {
+      var k = byUncSpan.first(d.sourceSpan.offset * 31 + d.sourceSpan.length)
+      while (k >= 0) {
+        if (unc(k)._2 == d.sourceSpan && unc(k)._1 == d.sourcePath) {
+          return T
+        }
+        k = byUncSpan.nexts(k)
+      }
+      return F
+    }
+    val derived: ISZ[RustDerived] = for (d <- derived0) yield if (!d.uncertain && isUncertainSource(d)) d(uncertain = T) else d
     return RustIndex(source = toks.source, tokens = toks, attrs = p.fileAttrs.toIS, items = items, markers = markers, placeholders = meta.placeholders,
       headers = meta.headers,
       docIds = p.docIds.toIS, lexErrors = toks.errorCount, parseErrors = p.errors, opaqueMacroCalls = p.opaque,
@@ -1312,31 +1328,46 @@ object MarkerIndex {
   def derivedOfFn(h: ItemHead, br: BodyResult, name: String, modPath: ISZ[String], span: Span, unc: B, errStart: Z): Unit = {
     val source = modPath :+ name
     // a diagnostic in the tokens `[a, b)`: the part that gives a name is damaged. It is the item's own (its body's, or
-    // one reported since `errStart`), or one found before the items were parsed; the rest are other items'.
-    def damaged(a: Z, b: Z): B = {
-      val sp = spanOf(a, b)
-      for (d <- br.diagnostics if sp.offset <= d._1.offset && d._1.offset < sp.end) {
-        return T
-      }
-      var k = errStart
-      while (k < errorOffsets.size) {
-        if (sp.offset <= errorOffsets.data(k) && errorOffsets.data(k) < sp.end) {
-          return T
-        }
-        k = k + 1
-      }
-      // the first early error at or after the span's start
+    // one reported since `errStart`), or one found before the items were parsed; the rest are other items'. The item's
+    // own are sorted when first asked for, so each record costs a binary search.
+    var ownOpt: Option[ISZ[Z]] = None()
+    @pure def firstAtOrAfter(xs: ISZ[Z], o: Z): Z = {
       var lo: Z = 0
-      var hi: Z = earlyErrors.size
+      var hi: Z = xs.size
       while (lo < hi) {
         val mid = (lo + hi) / 2
-        if (earlyErrors(mid) < sp.offset) {
+        if (xs(mid) < o) {
           lo = mid + 1
         } else {
           hi = mid
         }
       }
-      return lo < earlyErrors.size && earlyErrors(lo) < sp.end
+      return lo
+    }
+    def damaged(a: Z, b: Z): B = {
+      val sp = spanOf(a, b)
+      val own: ISZ[Z] = ownOpt match {
+        case Some(xs) => xs
+        case _ =>
+          val buf = Buffer.create[Z]()
+          for (d <- br.diagnostics) {
+            buf.append(d._1.offset)
+          }
+          var k = errStart
+          while (k < errorOffsets.size) {
+            buf.append(errorOffsets.data(k))
+            k = k + 1
+          }
+          val xs = ops.ISZOps(buf.toIS).sortWith((x: Z, y: Z) => x < y)
+          ownOpt = Some(xs)
+          xs
+      }
+      val i = firstAtOrAfter(own, sp.offset)
+      if (i < own.size && own(i) < sp.end) {
+        return T
+      }
+      val e = firstAtOrAfter(earlyErrors, sp.offset)
+      return e < earlyErrors.size && earlyErrors(e) < sp.end
     }
     for (a <- h.attrs; v <- RustStream.attrMacros(stream, a._1, a._2, "verus_verify") if v.open >= 0) {
       for (r <- stream.splitTop(v.open + 1, stream.closeOf(v.open, v.limit), ",") if r._2 > r._1 && isId(r._1, "dual_spec")) {

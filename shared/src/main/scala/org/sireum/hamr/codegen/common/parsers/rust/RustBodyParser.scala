@@ -1104,7 +1104,14 @@ object RustBodyParser {
       } else if (w == "rlimit" || w == "spinoff_prover" || w == "external_derive" || w == "ext_equal") {
         verified = k
         // (a comma around the number does not matter)
-        val ns: ISZ[Z] = if (isP(k + 1, "(")) for (j <- k + 2 until closeOf(k + 1, r._2) if !isP(j, ",")) yield j else ISZ()
+        // (a buffer, as a range's `for … yield` appends to an immutable sequence)
+        val nsb = Buffer.create[Z]()
+        if (isP(k + 1, "(")) {
+          for (j <- k + 2 until closeOf(k + 1, r._2) if !isP(j, ",")) {
+            nsb.append(j)
+          }
+        }
+        val ns = nsb.toIS
         if (w == "rlimit" && !isP(k + 1, "=") && !(ns.size == 1 && (isId(ns(0), "infinity") || tok(ns(0)).kind == RustTokenKind.Int || tok(ns(0)).kind == RustTokenKind.Float))) {
           error(k + 1, "'rlimit' takes a number or 'infinity'")
         }
@@ -1661,21 +1668,35 @@ object RustBodyParser {
       error(i, s"$w is a statement, not an expression")
     }
     val kids = Buffer.create[SyntaxNode[RustNodeKind.Type]]()
+    // Whether the arguments are ghost code is the macro's, whatever the code around it (vstd wraps each in a macro of
+    // `builtin_macros` that starts a visitor of its own): `verus_proof_macro_exprs!` and `calc!` make all of them ghost;
+    // the invariant and atomic-update macros make the invariant or update ghost and the rest as the form (the `_in_proof`
+    // one, which Verus also chooses in ghost code); `atomic_with_ghost!` makes its operands exec and its block a proof.
+    val inGhost0 = inGhost
+    // (Verus renames `open_local_invariant`, `open_atomic_invariant`, `open_atomic_update`, `peek_atomic_update`, and
+    // `try_open_atomic_update` in ghost code)
+    val ghostForm = inGhost || ops.StringOps(w).endsWith("_in_proof")
     if (w == "calc") {
+      inGhost = T
       calcArgs(open + 1, close, kids)
     } else if (w == "seq" || w == "set" || w == "map" || w == "imap" || w == "iset") {
+      inGhost = T
       collectionArgs(w, open + 1, close, kids)
     } else if (w == "assert_by_contradiction") {
+      inGhost = T
       contradictionArgs(open + 1, close, kids)
     } else if (ops.StringOps(w).startsWith("assert_")) {
+      inGhost = T
       equalArgs(w, open + 1, close, kids)
     } else if (ops.StringOps(w).startsWith("open_atomic_invariant") || ops.StringOps(w).startsWith("open_local_invariant")) {
-      invariantArgs(inGhost || ops.StringOps(w).endsWith("_in_proof"), open + 1, close, kids)
+      invariantArgs(ghostForm, open + 1, close, kids)
     } else if (w == "atomic_with_ghost") {
+      inGhost = F
       atomicGhostArgs(open + 1, close, kids)
     } else {
-      updateArgs(ops.StringOps(w).endsWith("_in_proof"), open + 1, close, kids)
+      updateArgs(ghostForm, open + 1, close, kids)
     }
+    inGhost = inGhost0
     verus = verus0
     inSpec = inSpec0
     leave()
@@ -1906,24 +1927,17 @@ object RustBodyParser {
       }
       val te = requiredTypeEnd(k + 1, close)
       // (the macro reads it as an expression first, where a `<` that does not follow `::` is a comparison; a macro's
-      // arguments and the leading `<…>` of a qualified path are no part of that)
+      // arguments, the leading `<…>` of a qualified path, and the arguments of a turbofish, which are types, are no part
+      // of that)
       var j = k + 1
       if (isP(j, "<")) {
-        var d: Z = 0
-        var m = j
-        while (m < te && (m == j || d > 0)) {
-          if (isP(m, "<")) {
-            d = d + 1
-          } else if (isP(m, ">")) {
-            d = d - 1
-          }
-          m = m + 1
-        }
-        j = m
+        j = angleEnd(j, te)
       }
       while (j < te) {
         if (isP(j, "!") && j + 1 < te && stream.isOpener(j + 1)) {
           j = skipTree(j + 1, te)
+        } else if (isP(j, "::") && isP(j + 1, "<")) {
+          j = angleEnd(j + 1, te)
         } else {
           if (isP(j, "<") && !isP(j - 1, "::")) {
             error(j, s"The type of the element in $w is also an expression: its generic arguments need '::<'")
@@ -1942,9 +1956,11 @@ object RustBodyParser {
 
   /** `open_atomic_invariant!(inv => x => { … })` and the like, also with a credit first: `(credit => inv => x => { … })`,
     * which the `_in_proof` ones need. `x` is a name, bound in the block. */
-  def invariantArgs(inGhost: B, first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+  def invariantArgs(ghostForm: B, first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
     var k = first
     var n: Z = 0
+    // (the credit and the invariant are ghost code; the block is as the form)
+    inGhost = T
     while (k >= 0 && n < 2 && !(n > 0 && stream.nameable(k) && isP(k + 1, "=>") && isP(k + 2, "{"))) {
       k = macroExpr(k, close, kids)
       k = if (k >= 0) macroPunct(k, close, "=>", "after the invariant") else -1
@@ -1954,9 +1970,10 @@ object RustBodyParser {
       return
     }
     // (`open_atomic_invariant!` puts its own credit first, and in proof code becomes `…_in_proof`, which takes the caller's)
-    if (inGhost && n < 2) {
+    inGhost = ghostForm
+    if (ghostForm && n < 2) {
       error(first, "An invariant opened in ghost code needs a credit first: 'credit => inv => x => { … }'")
-    } else if (!inGhost && n > 1) {
+    } else if (!ghostForm && n > 1) {
       error(first, "An invariant opened in exec code takes no credit: 'inv => x => { … }'")
     }
     if (!stream.nameable(k) || isId(k, "_")) {
@@ -1966,16 +1983,20 @@ object RustBodyParser {
     val x = k
     k = macroPunct(x + 1, close, "=>", "after the name of the opened invariant")
     // (`let (guard, mut x)`, in the code around the macro)
-    k = if (k >= 0) macroBlock(k, close, ISZ((x, "tracked", T)), None(), "", inGhost, kids) else -1
+    k = if (k >= 0) macroBlock(k, close, ISZ((x, "tracked", T)), None(), "", ghostForm, kids) else -1
     if (k >= 0) {
       macroEnd(k, close, F)
     }
   }
 
   /** `open_atomic_update!(au, p => { … })` and the like: a pattern (without alternatives at the top) that is also an
-    * expression, as the macro reads it, bound in the block; the `_in_proof` ones (`inGhost`) in ghost code */
-  def updateArgs(inGhost: B, first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    * expression, as the macro reads it, bound in the block; the update is ghost code, and the pattern and the block are
+    * as the form (`ghostForm`) */
+  def updateArgs(ghostForm: B, first: Z, close: Z, kids: Buffer[SyntaxNode[RustNodeKind.Type]]): Unit = {
+    // (the update is ghost code; the pattern and the block are as the form)
+    inGhost = T
     var k = macroExpr(first, close, kids)
+    inGhost = ghostForm
     k = if (k >= 0) macroPunct(k, close, ",", "after the atomic update") else -1
     if (k < 0) {
       return
@@ -1988,7 +2009,7 @@ object RustBodyParser {
       error(j, s"The pattern of an atomic update is also an expression: '${shown(j)}' cannot be in it")
     }
     k = macroPunct(afterPat, close, "=>", "after the pattern")
-    k = if (k >= 0) macroBlock(k, close, ISZ(), Some(pat), "", inGhost, kids) else -1
+    k = if (k >= 0) macroBlock(k, close, ISZ(), Some(pat), "", ghostForm, kids) else -1
     if (k >= 0) {
       macroEnd(k, close, F)
     }
@@ -4497,6 +4518,46 @@ object RustBodyParser {
     return postfix(p0, after0, end, noStruct)
   }
 
+  /** the index after the `>` that closes the `<` at `lt` (before `limit`), skipping token trees */
+  @pure def angleEnd(lt: Z, limit: Z): Z = {
+    var d: Z = 0
+    var m = lt
+    while (m < limit && (m == lt || d > 0)) {
+      if (isP(m, "<")) {
+        d = d + 1
+      } else if (isP(m, ">")) {
+        d = d - 1
+      } else if (stream.isOpener(m)) {
+        m = skipTree(m, limit) - 1
+      }
+      m = m + 1
+    }
+    return m
+  }
+
+  /** Whether the path `[first, open)` called at `open` is the wrapper `Ghost` or `Tracked` as Verus's `handle_mode_blocks`
+    * takes it: one segment (`path_is_ident`, so also `::Ghost`), perhaps with generic arguments, and one argument. */
+  @pure def isModeWrapper(first: Z, open: Z, end: Z): B = {
+    val f: Z = if (isP(first, "::")) first + 1 else first
+    if (!(isId(f, "Ghost") || isId(f, "Tracked"))) {
+      return F
+    }
+    if (open != f + 1) {
+      // `Ghost::<T>`: the generic arguments must end right before the call
+      if (!(isP(f + 1, "::") && isP(f + 2, "<"))) {
+        return F
+      }
+      if (angleEnd(f + 2, open) != open) {
+        return F
+      }
+    }
+    var n: Z = 0
+    for (r <- stream.splitTop(open + 1, closeOf(open, end), ",") if r._2 > r._1) {
+      n = n + 1
+    }
+    return n == 1
+  }
+
   def postfix(e0: SyntaxNode[RustNodeKind.Type], k0: Z, end: Z, noStruct: B): (SyntaxNode[RustNodeKind.Type], Z) = {
     var e = e0
     var k = k0
@@ -4506,10 +4567,9 @@ object RustBodyParser {
         e = node(RustNodeKind.Try, e.firstToken, k + 1, ISZ(e))
         k = k + 1
       } else if (isP(k, "(")) {
-        // (the argument of `Ghost(…)` and `Tracked(…)`, also with a turbofish, is ghost code)
+        // (the argument of `Ghost(…)` and `Tracked(…)` is ghost code)
         val inGhost0 = inGhost
-        inGhost = inGhost || (verus && e.kind == RustNodeKind.PathExpr && (isId(e.firstToken, "Ghost") || isId(e.firstToken, "Tracked")) &&
-          (k == e.firstToken + 1 || (isP(e.firstToken + 1, "::") && isP(e.firstToken + 2, "<"))))
+        inGhost = inGhost || (verus && e.kind == RustNodeKind.PathExpr && isModeWrapper(e.firstToken, k, end))
         val (args, after) = exprList(k, end)
         inGhost = inGhost0
         val (more, afterMore): (ISZ[SyntaxNode[RustNodeKind.Type]], Z) = atomicallyPart(after, end)

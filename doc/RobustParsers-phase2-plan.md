@@ -555,7 +555,8 @@ syntax (`ghost` as a `forall` binder of an invariant, and `ghost!` items).
 The review of everything since p5 (steps 9 and 10, the p6 fixes, the oracle, the paired fixtures, the mapping, and step
 11) was given to Codex, which ran out of credits before reporting (`codex-p7-run-out-of-credits.log`, five unverified
 leads); a fresh Claude subagent did it instead (`claude-review-p7.md`, on `codex-p7-snapshot/`): 0 P1, 4 P2, 4 P3, each
-reproduced by running it, and Codex's leads 1, 2, and 5 confirmed among them. All are fixed, each reproduced first:
+reproduced by running it, and Codex's leads 1, 2, and 5 confirmed among them. All are fixed, each reproduced first (five
+of the fixes were incomplete, as Codex review p8 showed: see there):
 1. *Derived records of an uncertain item were exact* when the item became uncertain by starting in or running into damage:
    that was decided after `itemOf` had made its records (954 of 5,000 random edits). It is decided before now, so the item,
    its children, and its records get it; a `struct_with_invariants!` that is not a struct and a function makes everything in
@@ -604,9 +605,53 @@ of the four classes with both properties, 110 tests, all pass: the Verus corpus 
 files (6 left out for a recorded error of ours, 4 that syn rejects) with 408,752 bindings, 100,119 entries with their
 keywords and owners, 926,256 uses, and 2,619,274 nodes, no difference.
 
+## Codex review p8 (2026-12-18)
+
+Codex reviewed the fixes of Claude review p7 (`codex-p8-review.md`, brief `codex-p8-brief.md`, on `codex-p8-snapshot/`):
+0 P1, 2 P2, 6 P3, read statically. Each was reproduced first, and all are fixed:
+1. *The arguments of the step 9 macros are ghost code by the macro, not by the code around it.* vstd wraps each macro in
+   one of `builtin_macros` that starts a visitor of its own (`syntax.rs` `proof_macro_exprs`, `inv_au_macro_exprs`,
+   `rewrite_expr`): `seq!`, `set!`, `map!`, `imap!`, `iset!`, `assert_*_equal!`, `assert_by_contradiction!`, and `calc!` make
+   all of their arguments ghost; the invariant macros make the credit and the invariant ghost and the block as their form,
+   the atomic-update macros the update ghost and the rest as the form (the `_in_proof` one, which Verus chooses in ghost
+   code); `atomic_with_ghost!` makes its operands exec and its block ghost. A credit inside `seq![{ … }]` in exec code was a
+   false error.
+2. *`Ghost` and `Tracked` are wrappers only as `handle_mode_blocks` takes them*: one path segment (also `::Ghost`), perhaps
+   with generic arguments that end the path, and one argument; `Ghost::<_>::new(|tracked x| x)` was a false error.
+3. *The element type of `assert_*_equal!`* skips the arguments of a turbofish, which are types: `Option::<Option<u8>>`.
+4. *The derived-record safety net* indexes the uncertain items once (`ChainIndex`), and only when there are derived
+   records; the persistent set it used copied its table on every insertion.
+5. *`symbolAt` within one item*: an item's clause keywords, entries, parameters, fields, and variants are indexed as its
+   scopes and bindings are (`ItemTrees`), and an entry's recorded scope is found by id. Building a `SpanTree` was itself
+   quadratic: `for (i <- s.indices) yield i` goes through the runtime's `ZRange.map`, which appends to an immutable
+   sequence (`Z.scala`); the parsers no longer use a `yield` over a range (the other one was the arguments of `rlimit`).
+   32,000 clauses in one function: 25 ms for one query per entry, 51 ms to build the index (451 ms before).
+6. *The damage check of derived records* sorts the item's own error offsets once and binary-searches them.
+7. *The oracle's keywords* are restored after each entry, so a function nested in an entry no longer lends its keyword to
+   the next entry (`kw.py`).
+8. *The recorded owner is compared.* `orc5` prints each entry's owner as the parser records it (`K lo:hi keyword
+   context:offset`: `fn`, the `atomically` of an atomic spec or a call, the loop's keyword, the closure's first token,
+   `assert`, `const` or `static`, `assume_specification`), and the test compares it with `Clause.context` and `ownerSpan`,
+   besides the scope around the entry. A wrong owner or keyword in a dump is reported.
+
+The new fixtures are 21 programs judged by Verus for 1-3, and the scaling test has uncertain items with a derived
+record, `dual_spec` attributes with an error each, and `symbolAt` at every entry of one function. `symbolAt` was compared
+with the pre-p7 implementation, every part of its answer, on 11,666 files (32.7 million queries): no difference.
+
+Rerun after the fixes: unit tests 93 pass (grids unchanged, no failure); the corpus has no new error (list 4 has 31,058 of
+its 46,163 files now: three older rustup toolchains were removed from the machine); the five edit sets give the same
+counts; the oracle dumps (remade) agree on keywords, recorded owners, and scopes, but in the one file with `box` patterns;
+the new scaling cases grow 2.3, 4.1, and 4.8 times for 4 times the size. The recorded run of the four classes with both
+properties, 111 tests, all pass: the Verus corpus (288 files, 6,665 entries, 375 macro invocations not parsed, as before),
+and the oracle on 11,235 files with no difference (408,752 bindings, 100,119 entries with keywords and recorded owners,
+926,256 uses, 2,619,274 nodes); in the scaling test the new cases grow 4.7, 4.3, and 4.3 times.
+
 ## Open items (2026-12-18)
 
-Before Phase 2 closes: committing the fixes of Claude review p7. Then Phase 2 closes.
+Before Phase 2 closes: committing the fixes of Codex review p8. Then Phase 2 closes.
+
+For the runtime's owner: `ZRange.map` (a `for … yield` over a range) is quadratic in the range's length, as it appends to
+an immutable sequence; the parsers avoid it.
 
 Known and accepted, unless the owner decides otherwise:
 - `VERUS_UNERASED_PROXY__<name>`, which Verus generates for every attribute-form `const fn` with `verus_spec`
