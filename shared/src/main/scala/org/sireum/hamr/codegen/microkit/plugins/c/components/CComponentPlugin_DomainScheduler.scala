@@ -55,6 +55,8 @@ import org.sireum.message.Reporter
 
     var codePacerDefines: ISZ[ST] = ISZ()
     var codePacerPings: ISZ[ST] = ISZ()
+    var pacerMonChannels: ISZ[String] = ISZ()
+    var pacerHeldChannels: ISZ[String] = ISZ()
     var largestSchedulingDomain: Z = 2
 
     var portPacerToEndOfFrame: Z = -1
@@ -107,6 +109,34 @@ import org.sireum.message.Reporter
             |${CommentTemplate.doNotEditComment_slash}
             |
             |${(codePacerDefines, "\n")}
+            |
+            |// Startup barrier (GumboVerusInvariants-design.md, O3): no thread computes until every
+            |// thread has finished its initialize entry point.  Each _MON's first notification says
+            |// its thread finished initializing; the pacer answers none until all have, then
+            |// answers them all, which dispatches every thread's first compute.  A thread that
+            |// faults in initialize never says so, and then no thread computes.
+            |// Generated threads (the domain monitor) are in some system variants only, so they
+            |// are not counted; their first notification is held until the barrier opens.
+            |#define NUM_MONS ${pacerMonChannels.size}
+            |
+            |static const microkit_channel mons[NUM_MONS] = { ${(pacerMonChannels, ", ")} };
+            |
+            |static int started = 0;
+            |
+            |static int initialized = 0;
+            |
+            |${(for (h <- pacerHeldChannels) yield st"static int held_$h = 0;", "\n")}
+            |
+            |static void mon_initialized(void) {
+            |  initialized++;
+            |  if (initialized == NUM_MONS) {
+            |    started = 1;
+            |    for (int i = 0; i < NUM_MONS; i++) {
+            |      microkit_notify(mons[i]);
+            |    }
+            |    ${(for (h <- pacerHeldChannels) yield st"if (held_$h) microkit_notify($h);", "\n")}
+            |  }
+            |}
             |
             |void init(void) {}
             |
@@ -362,10 +392,27 @@ import org.sireum.message.Reporter
       val threadMonCaps = s"PORT_TO_${ops.StringOps(threadMonId.render).toUpper}"
 
       codePacerDefines = codePacerDefines :+ st"""#define $threadMonCaps $pacerChannelId"""
-      codePacerPings = codePacerPings :+
-        st"""case ${threadMonCaps}:
-            |  microkit_notify($threadMonCaps);
-            |  break;"""
+      if (isUserPartition) {
+        pacerMonChannels = pacerMonChannels :+ threadMonCaps
+        codePacerPings = codePacerPings :+
+          st"""case ${threadMonCaps}:
+              |  if (started) {
+              |    microkit_notify($threadMonCaps);
+              |  } else {
+              |    mon_initialized();
+              |  }
+              |  break;"""
+      } else {
+        pacerHeldChannels = pacerHeldChannels :+ threadMonCaps
+        codePacerPings = codePacerPings :+
+          st"""case ${threadMonCaps}:
+              |  if (started) {
+              |    microkit_notify($threadMonCaps);
+              |  } else {
+              |    held_$threadMonCaps = 1;
+              |  }
+              |  break;"""
+      }
 
       val monChannelId = getNextPacerChannelId
 
@@ -382,12 +429,15 @@ import org.sireum.message.Reporter
             |
             |#define PORT_TO_CHILD $monChannelId
             |
-            |void init(void) {
-            |  microkit_notify(PORT_PACER);
-            |}
+            |void init(void) {}
             |
             |void notified(microkit_channel channel) {
             |  switch (channel) {
+            |    case PORT_TO_CHILD:
+            |      // the thread finished its initialize entry point (the startup barrier, see the pacer)
+            |      microkit_notify(PORT_PACER);
+            |      break;
+            |
             |    case PORT_PACER:
             |      // notify child
             |      microkit_notify(PORT_TO_CHILD);
@@ -425,8 +475,10 @@ import org.sireum.message.Reporter
 
       cCodeContributions = cCodeContributions(
         cBridge_InitContributions =
-          (cCodeContributions.cBridge_InitContributions :+ st"$initializeMethodName();") ++
-            r2u2Contributions.initializePost,
+          ((cCodeContributions.cBridge_InitContributions :+ st"$initializeMethodName();") ++
+            r2u2Contributions.initializePost) :+
+            st"""// tell the _MON this thread finished initializing (the startup barrier, see the pacer)
+                |microkit_notify(PORT_FROM_MON);""",
         cBridge_EntrypointMethodSignatures =
           st"void ${initializeMethodName}(void)" +:
             cCodeContributions.cBridge_EntrypointMethodSignatures :+

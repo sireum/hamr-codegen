@@ -12,7 +12,7 @@ import org.sireum.hamr.codegen.common.util.{HamrCli, ResourceUtil}
 import SlangExpUtil.{Context, TargetLanguage}
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.microkit.plugins.linters.MicrokitLinterPlugin
-import org.sireum.hamr.codegen.microkit.plugins.rust.apis.CRustApiPlugin
+import org.sireum.hamr.codegen.microkit.plugins.rust.apis.{CRustApiPlugin, CRustApiUtil}
 import org.sireum.hamr.codegen.microkit.plugins.rust.component.CRustComponentPlugin
 import org.sireum.hamr.codegen.microkit.plugins.rust.testing.CRustTestingPlugin
 import org.sireum.hamr.codegen.microkit.plugins.rust.types.{CRustTypePlugin, CRustTypeProvider}
@@ -776,10 +776,20 @@ object GumboRustPlugin {
                   store = localStore,
                   reporter = reporter)
               } else {
-                handleInitializePlaceholder(f)
+                handleInitializePlaceholder(f, initializationPutEnsures(thread, localStore))
               }
               markers = markers :+ init._1
-              updatedImplItems = updatedImplItems :+ init._2
+              val guarantees: ISZ[GclGuarantee] = subclauseInfo.annex.initializes match {
+                case Some(inits) => inits.guarantees
+                case _ => ISZ()
+              }
+              val stubPuts = initializeStubPuts(thread, guarantees, types,
+                CRustTypePlugin.getCRustTypeProvider(localStore).get, localStore)
+              val initFn: RAST.FnImpl = init._2.body match {
+                case Some(body) if stubPuts.nonEmpty => init._2(body = Some(body(items = body.items ++ stubPuts)))
+                case _ => init._2
+              }
+              updatedImplItems = updatedImplItems :+ initFn
             } else if (f.ident.string == "timeTriggered" && genVerus) {
               val compute: (ISZ[Marker], RAST.FnImpl) = if (subclauseInfo.annex.compute.nonEmpty) {
                 handleCompute(
@@ -1030,16 +1040,143 @@ object GumboRustPlugin {
       optRequiresMarker = None(),
       requires = ISZ(),
       optEnsuresMarker = Some(ensuresMarker),
-      ensures = ensures))))
+      ensures = ensures ++ initializationPutEnsures(thread, store)))))
   }
 
-  @pure def handleInitializePlaceholder(fn: RAST.FnImpl): (Marker, RAST.FnImpl) = {
-    val m = Marker.createSlashPlaceholderMarker(GumboRustUtil.GumboMarkers.initializationEnsures)
+  // For a component without GUMBO initialize guarantees: just the put obligations, or a
+  // placeholder marker if it has no output data ports
+  @pure def handleInitializePlaceholder(fn: RAST.FnImpl, putEnsures: ISZ[RAST.Expr]): (Marker, RAST.FnImpl) = {
+    val m: Marker =
+      if (putEnsures.isEmpty) Marker.createSlashPlaceholderMarker(GumboRustUtil.GumboMarkers.initializationEnsures)
+      else Marker.createSlashMarker(GumboRustUtil.GumboMarkers.initializationEnsures)
     return (m, fn(contract = Some(RAST.FnContract(
       optRequiresMarker = None(),
       requires = ISZ(),
       optEnsuresMarker = Some(m),
-      ensures = ISZ()))))
+      ensures = putEnsures))))
+  }
+
+  // AADL requires a component to put every output data port in its initialize entry point:
+  // one ensures clause per application output data port, on the port's put flag (O3,
+  // GumboVerusInvariants-design.md).  Synthetic state-variable ports are not application ports.
+  @pure def initializationPutEnsures(thread: AadlThread, store: Store): ISZ[RAST.Expr] = {
+    var r: ISZ[RAST.Expr] = ISZ()
+    for (p <- thread.getPorts() if CRustApiUtil.hasPutFlag(p) && !StoreUtil.isSynthetic(p.path, store)) {
+      r = r :+ RAST.ExprST(
+        st"""// AADL: initialize puts output data port ${p.identifier}
+            |final(api).${CRustApiUtil.putFlagName(p)}""")
+    }
+    return r
+  }
+
+  // The generated initialize stub's puts (O3): for each application output data port, a put of
+  // the value a GUMBO initialize guarantee fixes -- a conjunct `api.<p> == <e>` (either way
+  // round) whose <e> mentions no port or state variable -- else a TODO.  These are only stub
+  // lines: the body is written once, into the developer's file (decided 2026-12-18).
+  @pure def initializeStubPuts(thread: AadlThread,
+                               guarantees: ISZ[GclGuarantee],
+                               types: AadlTypes,
+                               tp: CRustTypeProvider,
+                               store: Store): ISZ[RAST.BodyItem] = {
+    val outPorts: ISZ[AadlPort] =
+      thread.getPorts().filter((p: AadlPort) => CRustApiUtil.hasPutFlag(p) && !StoreUtil.isSynthetic(p.path, store))
+    if (outPorts.isEmpty) {
+      return ISZ()
+    }
+
+    @pure def conjuncts(e: SAST.Exp): ISZ[SAST.Exp] = {
+      e match {
+        case b: SAST.Exp.Binary if b.op == SAST.Exp.BinaryOp.And || b.op == SAST.Exp.BinaryOp.CondAnd =>
+          return conjuncts(b.left) ++ conjuncts(b.right)
+        case _ => return ISZ(e)
+      }
+    }
+
+    // the output data port `api.<p>` that e names, if any
+    @pure def portOf(e: SAST.Exp): Option[String] = {
+      e match {
+        case s: SAST.Exp.Select =>
+          s.receiverOpt match {
+            case Some(r: SAST.Exp.Ident) if r.id.value == "api" &&
+              ops.ISZOps(outPorts).exists((p: AadlPort) => p.identifier == s.id.value) =>
+              return Some(s.id.value)
+            case _ => return None()
+          }
+        case _ => return None()
+      }
+    }
+
+    // Only values that are executable in a verified initialize body: literals, names (enum
+    // elements, constants), selects of them, operators other than implication, and if.  Calls
+    // (component GUMBO functions are spec-only), quantifiers and implications (rendered as
+    // Verus macros) get a TODO instead (Codex 0c review, P2).
+    @pure def isSimpleValue(e: SAST.Exp): B = {
+      e match {
+        case _: SAST.Lit => return T
+        case i: SAST.Exp.StringInterpolate => return i.args.isEmpty
+        case _: SAST.Exp.Ident => return T
+        case s: SAST.Exp.Select =>
+          s.receiverOpt match {
+            case Some(r) => return isSimpleValue(r)
+            case _ => return T
+          }
+        case u: SAST.Exp.Unary => return isSimpleValue(u.exp)
+        case b: SAST.Exp.Binary =>
+          return b.op != SAST.Exp.BinaryOp.Imply && b.op != SAST.Exp.BinaryOp.CondImply &&
+            isSimpleValue(b.left) && isSimpleValue(b.right)
+        case i: SAST.Exp.If => return isSimpleValue(i.cond) && isSimpleValue(i.thenExp) && isSimpleValue(i.elseExp)
+        case _ => return F
+      }
+    }
+
+    // the exec Rust rendering of e, if e is a simple value that mentions no port or state
+    // variable (their Verus renderings are old(..)/final(..) references) and translates
+    // without errors
+    @pure def constantValue(e: SAST.Exp): Option[ST] = {
+      if (!isSimpleValue(e)) {
+        return None()
+      }
+      val r = Reporter.create
+      val asSpec = SlangExpUtil.rewriteExp(e, thread.classifier, Some(thread), Context.initialize_clause,
+        F, T, TargetLanguage.verus, tp, types, store, r).render
+      if (ops.StringOps(asSpec).stringIndexOf("final(") >= 0 || ops.StringOps(asSpec).stringIndexOf("old(") >= 0) {
+        return None()
+      }
+      val asExec = SlangExpUtil.rewriteExp(e, thread.classifier, Some(thread), Context.initialize_clause,
+        F, F, TargetLanguage.rust, tp, types, store, r)
+      return if (r.hasError) None() else Some(asExec)
+    }
+
+    var fixed: Map[String, (String, ST)] = Map.empty // port -> (guarantee id, exec value)
+    for (g <- guarantees; c <- conjuncts(g.exp)) {
+      c match {
+        case b: SAST.Exp.Binary if b.op == SAST.Exp.BinaryOp.Eq =>
+          val (portOpt, valueExp): (Option[String], SAST.Exp) =
+            if (portOf(b.left).nonEmpty) (portOf(b.left), b.right) else (portOf(b.right), b.left)
+          portOpt match {
+            case Some(p) if !fixed.contains(p) =>
+              constantValue(valueExp) match {
+                case Some(v) => fixed = fixed + p ~> ((g.id, v))
+                case _ =>
+              }
+            case _ =>
+          }
+        case _ =>
+      }
+    }
+
+    var items: ISZ[RAST.BodyItem] = ISZ(RAST.BodyItemST(
+      st"""
+          |// AADL requires initialize to put every output data port (Verus checks it)"""))
+    for (p <- outPorts) {
+      fixed.get(p.identifier) match {
+        case Some((id, v)) =>
+          items = items :+ RAST.BodyItemST(st"api.put_${p.identifier}($v); // initial value from GUMBO guarantee $id")
+        case _ =>
+          items = items :+ RAST.BodyItemST(st"// TODO: put an initial value on output data port ${p.identifier}")
+      }
+    }
+    return items
   }
 
   @pure def handleCompute(fn: RAST.FnImpl,

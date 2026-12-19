@@ -8,7 +8,8 @@ import org.sireum.hamr.codegen.common.symbols._
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes}
 import org.sireum.hamr.codegen.common.util.HamrCli
 import org.sireum.hamr.codegen.microkit.MicrokitCodegen
-import org.sireum.hamr.codegen.microkit.plugins.MicrokitLintPlugin
+import org.sireum.hamr.codegen.microkit.plugins.{MicrokitLintPlugin, StoreUtil}
+import org.sireum.hamr.codegen.microkit.plugins.rust.apis.CRustApiUtil
 import org.sireum.hamr.codegen.microkit.types.MicrokitTypeUtil
 import org.sireum.hamr.codegen.microkit.util.MicrokitUtil
 import org.sireum.hamr.ir.{Aadl, ConnectionInstance, Direction}
@@ -146,9 +147,45 @@ object MicrokitLinterPlugin {
                 reporter.error(p.feature.identifier.pos, MicrokitCodegen.toolName, "Fan in connections (including event ports) are disallowed for Microkit")
               }
             }
+
+            // A data port's first get must return a value its producer put in its initialize
+            // entry point, so every incoming data port needs a producer (O3,
+            // GumboVerusInvariants-design.md).  Event and event data ports hold no value.
+            // Generated threads (injected monitors, the test controller) read through the
+            // infrastructure, not connections.  Only a warning: an unconnected data input is a
+            // legitimate environment input (e.g. Isolette's sensor `air`, or the inputs a system
+            // test injects); the first-get guarantee then treats its value as assumed
+            // (decided 2026-12-19).
+            if (p.isInstanceOf[AadlDataPort] && !StoreUtil.isSynthetic(p.path, localStore) &&
+              !StoreUtil.isSynthetic(thread.path, localStore) &&
+              symbolTable.getInConnections(p.path).isEmpty) {
+              reporter.warn(p.feature.identifier.pos, MicrokitCodegen.toolName,
+                s"Incoming data port ${p.identifier} of ${thread.identifier} is not connected, so no producer initializes it: its first get returns the zero value unless the environment supplies one")
+            }
           case Direction.Out =>
             for (outConn <- symbolTable.getOutConnections(p.path)) {
               checkConnection(outConn, symbolTable, reporter)
+            }
+
+            // A VM component's initialize entry point starts the guest and puts nothing, so
+            // nothing initializes its output data ports yet (O3, GumboVerusInvariants-design.md)
+            if (p.isInstanceOf[AadlDataPort] && !StoreUtil.isSynthetic(p.path, localStore) &&
+              thread.toVirtualMachine(symbolTable)) {
+              reporter.error(p.feature.identifier.pos, MicrokitCodegen.toolName,
+                s"VM component ${thread.identifier} cannot have output data port ${p.identifier} yet: nothing initializes it")
+            }
+
+            // The Rust API's ghost port state has a `<p>_put` flag per application output data
+            // port, next to the port fields themselves.  Synthetic ports (state-variable
+            // mirrors) are not in the application API, so they neither get a flag nor clash
+            // with one (Codex 0c review, P2).
+            if (MicrokitUtil.isRusty(thread) && CRustApiUtil.hasPutFlag(p) &&
+              !StoreUtil.isSynthetic(p.path, localStore)) {
+              val flag = CRustApiUtil.putFlagName(p)
+              for (q <- thread.getPorts() if q.identifier == flag && !StoreUtil.isSynthetic(q.path, localStore)) {
+                reporter.error(q.feature.identifier.pos, MicrokitCodegen.toolName,
+                  s"Port $flag of ${thread.identifier} clashes with the generated initialization flag of output data port ${p.identifier}; rename one of them")
+              }
             }
           case Direction.InOut =>
             reporter.error(p.feature.identifier.pos, MicrokitCodegen.toolName, "Bidirectional ports are currently not supported")

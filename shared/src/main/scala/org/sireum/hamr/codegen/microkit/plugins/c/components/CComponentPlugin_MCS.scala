@@ -407,13 +407,10 @@ import org.sireum.message.Reporter
             |      break;
             |  }
             |#if defined(HAMR_MON_FAULTED_COMPLETES)
-            |  // a thread that faulted while initializing never says so: say it for it, or the schedule
-            |  // never starts
-            |  if (!ready) {
-            |    ready = 1;
-            |    microkit_notify(SCHEDULER_CH);
-            |  }
-            |  // the faulted dispatch, and one pending behind it, will never complete
+            |  // A thread that faulted while initializing never says it initialized, and nothing says it
+            |  // for it: no thread may compute until every thread has finished initializing, so the
+            |  // schedule does not start (GumboVerusInvariants-design.md, O3 startup barrier).
+            |  // The faulted dispatch, and one pending behind it, will never complete
             |  faulted = 1;
             |  while (in_flight > 0) {
             |    in_flight--;

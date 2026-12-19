@@ -72,9 +72,28 @@ object CRustApiUtil {
       appApiDefaultPutters = ISZ(getApiDefaultPutter(srcPort, portType, crustTypeProvider, apiPorts)),
       //appApiDefaultGetters = ISZ(),
 
-      ghostVariables = ISZ(getGhostVariable(srcPort, portType, portTypeNameProvider)),
-      ghostInitializations = ISZ(getGhostInitializations(srcPort, portType, crustTypeProvider))
+      ghostVariables = ISZ(getGhostVariable(srcPort, portType, portTypeNameProvider)) ++
+        (if (hasPutFlag(srcPort)) ISZ[RAST.Item](getPutFlagVariable(srcPort)) else ISZ[RAST.Item]()),
+      ghostInitializations = ISZ(getGhostInitializations(srcPort, portType, crustTypeProvider)) ++
+        (if (hasPutFlag(srcPort)) ISZ[RAST.Item](RAST.ItemST(st"${putFlagName(srcPort)}: false")) else ISZ[RAST.Item]())
     )
+  }
+
+  // AADL requires a component to put every output data port in its initialize entry point.
+  // Each such port gets a ghost flag that its put sets; the initialize contract ensures every
+  // flag (O3, GumboVerusInvariants-design.md).  Event and event data ports hold no value
+  // between dispatches, so they get none.
+  @strictpure def hasPutFlag(port: AadlPort): B =
+    port.direction == Direction.Out && port.isInstanceOf[AadlDataPort]
+
+  @strictpure def putFlagName(port: AadlPort): String = s"${port.identifier}_put"
+
+  @pure def getPutFlagVariable(port: AadlPort): RAST.Item = {
+    return RAST.StructField(
+      visibility = RAST.Visibility.Public,
+      isGhost = T,
+      ident = RAST.IdentString(putFlagName(port)),
+      fieldType = RAST.TyPath(ISZ(ISZ("bool")), None()))
   }
 
   @pure def processPeekPort(port: AadlPort,
@@ -347,6 +366,14 @@ object CRustApiUtil {
         r = r :+ RAST.ExprST(st"old(self).${otherPort.identifier} == final(self).${otherPort.identifier}")
       }
     }
+    // The put flags (O3): a data port's put sets its own flag; every other method keeps them
+    for (otherPort <- apiPorts if hasPutFlag(otherPort)) {
+      if (srcPort.path == otherPort.path) {
+        r = r :+ RAST.ExprST(st"final(self).${putFlagName(otherPort)}")
+      } else {
+        r = r :+ RAST.ExprST(st"old(self).${putFlagName(otherPort)} == final(self).${putFlagName(otherPort)}")
+      }
+    }
     return r
   }
 
@@ -366,7 +393,8 @@ object CRustApiUtil {
     val bodyGhost: RAST.BodyItem =
       srcPort match {
         case i: AadlEventPort => RAST.BodyItemST(st"proof { self.${CRustApiPlugin.apiStateFieldName}.${ghostName} = Some(${MicrokitTypeUtil.eventPortRustValue}); }")
-        case i: AadlDataPort => RAST.BodyItemST(st"proof { self.${CRustApiPlugin.apiStateFieldName}.${ghostName} = ${CRustApiPlugin.apiParameterName}; }")
+        case i: AadlDataPort => RAST.BodyItemST(
+          st"proof { self.${CRustApiPlugin.apiStateFieldName}.${ghostName} = ${CRustApiPlugin.apiParameterName}; self.${CRustApiPlugin.apiStateFieldName}.${putFlagName(srcPort)} = true; }")
         case i: AadlEventDataPort => RAST.BodyItemST(st"proof { self.${CRustApiPlugin.apiStateFieldName}.${ghostName} = Some(${CRustApiPlugin.apiParameterName}); }")
       }
 

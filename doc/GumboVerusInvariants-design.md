@@ -445,7 +445,8 @@ invariants.
   - A startup barrier: no component enters its compute phase until every component has exited
     its initialize phase. A fault in `initialize` is not an exit.
   - The requirement that a consumer's first `get` on an incoming data port returns a value its
-    producer put. Unconnected incoming data ports are rejected by the linter, for now. An
+    producer put. An unconnected incoming data port is a linter warning (an environment input,
+    whose first value is assumed). An
     incoherent first read of a data port is ruled out by the schedule's timing assumption (one
     core, no overruns). C `initialize` must not call getters (Frama-C). Generated
     `initialize` stubs put the initial values that GUMBO `initialize` guarantees fix, and a TODO
@@ -654,9 +655,16 @@ hold:
        phase type implements the put capability but not the get one (`CRustApiPlugin` ~269).
        C: the Frama-C contract of `initialize` must rule out calls to the getters (DECIDED
        2026-12-18).
-    4. **Every incoming data port has a producer. DECIDED 2026-12-18:** the linter rejects
-       unconnected incoming data ports, for now. This is about data ports only; event and
-       event data inputs hold no value.
+    4. **Every incoming data port has a producer, or is an environment input. DECIDED
+       2026-12-18, revised 2026-12-19:** an unconnected incoming data port is a linter
+       *warning*, for C and Rust consumers alike. Such ports are legitimate environment inputs:
+       Isolette's C temperature sensor `air` (fed only by the top system's boundary port), and
+       the SystemTesting model's Rust inputs `mode` and `cfg`, which system tests inject. For
+       them the first-get guarantee doesn't hold from the model; their first value is assumed
+       to come from the environment, and the system-level proof must mark them so. Generated
+       threads (injected monitors, the test controller) are exempt from the warning: they
+       read through the infrastructure. This is about data ports only; event and event data
+       inputs hold no value.
     5. **The first dequeue succeeds.** This concerns data ports, and only their first `get`.
        - A data port is a one-element queue. Its getter (`getClientDataGetter_C_Method`
          ~278) dequeues, and on failure returns the retained `last_<p>_payload`, a global
@@ -700,6 +708,14 @@ hold:
         rule.
     - Consequence: a component whose `initialize` faults never exits it, so no component
       computes. The MON's fault handler already names the thread.
+    - Implemented in step 0c. Domain scheduler: each component's bridge notifies its _MON
+      once `<comp>_initialize()` returns, the _MON forwards that to the pacer (its `init()` no
+      longer notifies the pacer), and the pacer answers no _MON until all have reported, then
+      all at once. Generated threads (the domain monitor) are not counted: they are in some
+      system variants only (`DomainMonitorPlugin` strips the domain monitor from the normal
+      system description, and both variants link the same `pacer.elf`), so the pacer holds
+      their first notification until the barrier opens (Codex 0c review, P1). MCS: the _MON
+      fault handler no longer reports ready for a thread that faulted in initialize.
   - **Enforcement in Verus (Rust components).**
     - `Ports` (O1's design) gets `pub ghost <p>_put: bool` per output data port.
     - `init_api()` sets the flags to `false`, and `put_<p>` sets `<p>_put = true`.
@@ -757,6 +773,10 @@ hold:
         `<out data port> == <expression without ports or state variables>` gives that port's
         initial value, and the stub gets `api.put_<p>(<expression>)`, translated the way GUMBO
         expressions already are for Rust (and later C).
+      - Implemented in step 0c, for executable values only: literals, names (enum elements,
+        constants), selects of them, operators other than implication, and `if`. Calls
+        (component GUMBO functions are spec-only), quantifiers and implications (rendered as
+        Verus macros) get a TODO instead (Codex 0c review, P2).
       - A port whose guarantees only constrain it (e.g. `x >= 0`), or that has none, gets a TODO
         and no put, so Verus (later Frama-C) reports it until the developer picks a value.
       - The generated put satisfies the guarantee by construction. If it breaks a data
@@ -959,9 +979,11 @@ Part A design:
        components alike, and fix or ask about the components that don't initialize their output
        data ports (known so far: Isolette `drf`, `dmf` `internal_failure`; the C components
        weren't scanned yet);
-     - linter errors for unconnected incoming data ports and for VM components with output
-       data ports (`MicrokitLinterPlugin`), and fix or ask about the INSPECTA models they
-       reject;
+     - linter checks (`MicrokitLinterPlugin`): unconnected incoming data ports (a warning),
+       VM components with output data ports (an error),
+       and a port named `<p>_put` next to an output data port `<p>` of a Rust component (an
+       error: it would clash with the generated flag); fix or ask about the INSPECTA models
+       they reject;
      - Rust `initialize` stubs: a put for each output data port whose value a GUMBO
        `initialize` guarantee fixes (`<port> == <expression without ports or state>`), and a
        TODO for the others. The C stubs follow with the Frama-C step.
