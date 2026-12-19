@@ -263,3 +263,17 @@ no tracked file changed by the runs.
 - End to end: MicrokitTests 39/39 with the old C reader (its 61 reports identical to the Phase 3 baseline) and 39/39
   with the robust one (`HAMR_C_PARSER=robust`): 41 reports identical, 20 differ only by the reader's note in the tool
   report's warnings; no C position changed. No tracked file changed by the runs.
+
+## Step 10: position spot checks, criterion 7 (2026-12-19)
+
+`CParserUnitTest` (now 35) pins, in one fixture of 39 lines, 41 facts with their spans (line, column, and text): the
+name, extent (`declSpan`), whole declaration, signature, and body of an item of every indexed kind (a function
+definition and a prototype, globals with several declarators, a typedef, struct, union, and enum tags, enumerators,
+fields, parameters in prototype scope, locals with shadowing in a block and a `for`, a label, an uncertain global and an
+error item after damage), conditional definitions (a typedef on both paths, a prototype on one, each with its
+condition), a typedef join after `#endif` (a typedef on every path; one on some paths only) and the statement depending
+on it with both readings, a spliced identifier (physical span, logical name), a block comment closed across a splice and
+a line comment continued by one, a declaration after `_Pragma(…)` on the same line, and the comment metadata (an
+edit-policy header, keyword and positional marker pairs, a placeholder). Earlier fixtures pin the rest of criterion 7's
+C list (scopes and `bindings`, `symbolAt`, duplicates under conditions). Run: CParserUnitTest 35/35 (clone of one core,
+own temp folder); no tracked file changed.
