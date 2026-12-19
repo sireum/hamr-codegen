@@ -210,3 +210,36 @@ enumerator's optional `,` decided a group right after an item (now they look wit
 
 Runs (clones of one `out-parsers` core, a temp folder each): CParserRecoveryTest 6/6, CParserCorpusTest 5/5,
 CParserUnitTest 31/31; no tracked file changed by the runs.
+
+## Step 8: corpus and clang oracle (2026-12-19)
+
+The recorded corpus run is `CParserCorpusTest` (step 2 of this plan's progress, extended in the review fixes). The
+oracle of DC2 (tools and the recorded run in the review archive, `phase4-tools/oracle/`): a libclang visitor (`cvisit.c`)
+lists the declarations clang sees in a file's own text, with name offsets, extents, and definition status, leaving out
+those from macro expansions; `oracle.py` compares them with the robust parser's symbols. Include paths: every header
+directory under the file's project root, the Microkit 2.3.1 SDK, and sDDF; AArch64 freestanding for Microkit and sDDF
+files. Two tiers: files clang compiles without an error are compared in full (recall of clang's declarations, precision
+of the parser's unconditional symbols, definition status, end offsets); files with errors (missing headers, mostly ROS 2
+and seL4 configurations) only for recall, over the declarations clang still makes valid.
+
+Run of 2026-12-19 over 11,484 files (4,581 resource, 6,903 sDDF/Microkit): 3,552 compared in full, 7,932 recall-only;
+about 508,700 declarations agree by kind, name, and name offset (93,849 functions, 128,513 variables, 193,250
+parameters, 22,397 fields, 44,184 enumerators, 14,773 typedefs, 8,669 tags, 33 labels). Every difference is classified:
+- conventions: libclang calls a local without initializer and a tentative definition no definition (C17 6.7p5,
+  6.9.2 do); its extent stops before an `asm` label or attribute (macro) after a declarator;
+- best effort: 594 declarations in a branch the parser skipped by fallback where clang took it; 12,705 of the parser's
+  symbols in a conditional branch clang did not take;
+- recall-only (clang without the definitions of macros or headers): macros clang read as declarations (1,760; the parser
+  keeps them opaque), qualifier macros read as names (137), type names read as parameter names (220), another kind at
+  the same place (136), `static_assert` without `<assert.h>` (2); these excusals are heuristic, as clang's own reading is
+  unreliable there;
+- two tags both declare at another mention; two tag mentions the parser took as declarations that a header declares.
+
+The oracle found five parser bugs, fixed with fixtures in `CParserUnitTest` (now 34): a mention of an undeclared tag
+declares it as an incomplete type (C17 6.7.2.3; recorded once per scope, branch-isolated, as a guess since a header may
+declare it); `typedef T U MACRO("…");` took T for a macro; a lowercase macro call alone on its line at file scope
+(`compile_assert(n, e)`) became an attribute of the next function; `* A B` took A for a qualifier macro when B is one
+(`*rootSlot UNUSED`); two names before `)` or `,` in a parameter (`__order __unused`) took the first for a macro.
+
+Runs (clones of one core, a temp folder each): CParserUnitTest 34/34, CParserCorpusTest 5/5, CParserRecoveryTest 6/6;
+no tracked file changed by the runs.

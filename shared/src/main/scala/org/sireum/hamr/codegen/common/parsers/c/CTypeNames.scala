@@ -130,6 +130,17 @@ object CTypeNames {
     "nfds_t", "DIR", "regex_t", "regmatch_t", "regoff_t", "glob_t", "iconv_t", "wordexp_t", "posix_spawnattr_t",
     "posix_spawn_file_actions_t")
 
+  /** a table with no names (the tag name space) */
+  def createEmpty(expectedNames: Z): CTypeNames = {
+    var slots: Z = 256
+    while (slots < expectedNames) {
+      slots = slots * 2
+    }
+    return CTypeNames(heads = MSZ.create(slots, -1), nexts = Buffer.create[Z](), names = Buffer.create[String](),
+      top = Buffer.create[Z](), eName = Buffer.create[Z](), eClass = Buffer.create[CNameClass.Type](),
+      eCond = Buffer.create[String](), eGuess = Buffer.create[B](), ePrev = Buffer.create[Z]())
+  }
+
   def create(expectedNames: Z): CTypeNames = {
     var slots: Z = 256
     while (slots < expectedNames) {

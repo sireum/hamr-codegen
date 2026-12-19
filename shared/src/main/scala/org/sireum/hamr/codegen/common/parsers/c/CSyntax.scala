@@ -58,7 +58,9 @@ import org.sireum.message.Reporter
 }
 
 /** A point to return to in a tentative parse */
-@datatype class CMark(val pos: Z,
+@datatype class CMark(val tags: Z,
+                      val tagMarks: Z,
+                      val pos: Z,
                       val lastEnd: Z,
                       val lastTok: Z,
                       val limit: Z,
@@ -336,7 +338,7 @@ object CSyntaxParser {
       chainHead = chainHead,
       tokBranch = tokBranch, branchBase = base, flatGroup = flatGroup, flatBranch = flatBranch,
       uKind = Buffer.create[Z](), uIdx = Buffer.create[Z](), uOld = Buffer.create[Z](),
-      names = CTypeNames.create(n / 2), syms = Buffer.create[CSymbol](), scopes = Buffer.create[CScope](),
+      names = CTypeNames.create(n / 2), tags = CTypeNames.createEmpty(n / 8), tagMarks = Buffer.create[Z](), syms = Buffer.create[CSymbol](), scopes = Buffer.create[CScope](),
       scopeMarks = Buffer.create[Z](), scope = -1, fn = -1, errs = Buffer.create[(Span, String)](),
       regions = Buffer.create[Region](), ambs = Buffer.create[CAmbiguity](), depth = 0, cut = F, lastTok = -1,
       enumOwner = -1, guessNote = F,
@@ -366,6 +368,8 @@ object CSyntaxParser {
                             val uIdx: Buffer[Z],
                             val uOld: Buffer[Z],
                             val names: CTypeNames,
+                            val tags: CTypeNames,
+                            val tagMarks: Buffer[Z],
                             val syms: Buffer[CSymbol],
                             val scopes: Buffer[CScope],
                             val scopeMarks: Buffer[Z],
@@ -577,7 +581,7 @@ object CSyntaxParser {
   def mark(): CMark = {
     // (follows jumps only: a group starting here stays undecided)
     pos = follow(pos)
-    return CMark(pos = pos, lastEnd = lastEnd, lastTok = lastTok, limit = limit, cut = cut, depth = depth, fbSeen = fbSeen,
+    return CMark(tags = tags.mark, tagMarks = tagMarks.size, pos = pos, lastEnd = lastEnd, lastTok = lastTok, limit = limit, cut = cut, depth = depth, fbSeen = fbSeen,
       guessNote = guessNote, protoMacro = protoMacro, enumOwner = enumOwner, lastMacroCall = lastMacroCall, names = names.mark, syms = syms.size, scopes = scopes.size,
       scopeMarks = scopeMarks.size, errs = errs.size, regions = regions.size, ambs = ambs.size, trail = uKind.size,
       scope = scope, fn = fn)
@@ -611,6 +615,8 @@ object CSyntaxParser {
     enumOwner = m.enumOwner
     lastMacroCall = m.lastMacroCall
     names.undo(m.names)
+    tags.undo(m.tags)
+    tagMarks.len = m.tagMarks
     syms.len = m.syms
     scopes.len = m.scopes
     scopeMarks.len = m.scopeMarks
@@ -780,6 +786,8 @@ object CSyntaxParser {
     val m = mark()
     setDecision(g, CSyntax.independent)
     val before = names.mark
+    val tagsBefore = tags.mark
+    val branchTags = Buffer.create[String]()
     val saveLimit = limit
     val saveCut = cut
     var ok = T
@@ -788,6 +796,7 @@ object CSyntaxParser {
     while (ok && j < grp.branches.size) {
       val b = grp.branches(j)
       names.undo(before)
+      tags.undo(tagsBefore)
       pos = b.tokStart
       limit = b.tokEnd
       cut = F
@@ -804,13 +813,23 @@ object CSyntaxParser {
         e = e + 1
       }
       deltas.append(d.toIS)
+      var t = tagsBefore
+      while (t < tags.eName.size) {
+        branchTags.append(tags.names.data(tags.eName.data(t)))
+        t = t + 1
+      }
       limit = saveLimit
       j = j + 1
     }
     cut = saveCut
     names.undo(before)
+    tags.undo(tagsBefore)
     if (ok) {
       join(grp, deltas.toIS)
+      // a tag declared in some branch is declared after the group (a later mention declares nothing new)
+      for (t <- branchTags.toIS if tags.classOf(t) == CNameClass.Unknown) {
+        tags.push(name = t, c = CNameClass.Typedef, cond = "", guessed = F)
+      }
       pos = grp.tokEnd
       if (pos > 0 && pos - 1 < ts.size) {
         lastEnd = ts(pos - 1).span.end
@@ -907,6 +926,7 @@ object CSyntaxParser {
     // (the offset without settling: a conditional group there is not decided early)
     scopes.append(CScope(id = id, kind = kind, span = Span(tokAt(follow(pos)).span.offset, 0), parent = scope, owner = owner))
     scopeMarks.append(names.mark)
+    tagMarks.append(tags.mark)
     scope = id
     return id
   }
@@ -929,6 +949,21 @@ object CSyntaxParser {
     names.undo(m)
     for (c <- carried.toIS if s.kind == CScopeKind.Members || names.classOf(c._1) == CNameClass.Unknown) {
       names.push(name = c._1, c = c._2, cond = c._3, guessed = c._4)
+    }
+    // tags likewise: a member list's tags belong to the scope around it (C puts nested struct tags there)
+    val tm = tagMarks.data(tagMarks.size - 1)
+    val carriedTags = Buffer.create[String]()
+    if (s.kind == CScopeKind.Members) {
+      var t = tm
+      while (t < tags.eName.size) {
+        carriedTags.append(tags.names.data(tags.eName.data(t)))
+        t = t + 1
+      }
+    }
+    tags.undo(tm)
+    tagMarks.len = tagMarks.len - 1
+    for (t <- carriedTags.toIS) {
+      tags.push(name = t, c = CNameClass.Typedef, cond = "", guessed = F)
     }
     scopeMarks.len = scopeMarks.len - 1
     scope = s.parent
@@ -1404,9 +1439,15 @@ object CSyntaxParser {
     if (isName(tx) && names.classOf(tx.text) == CNameClass.Unknown) {
       val tn = tokAt(nextIdx(x))
       if (isName(tn) || tokIsP(tn, "*") || (tn.kind == CTokenKind.Ident && CSyntax.isQualifier(tn.text))) {
-        // `A B c`: one of A and B is a macro; the one spelled like a macro (`T CONST f(…)`, `STACK_FRAME Z port`)
+        // `A B c`: one of A and B is a macro; the one spelled like a macro (`T CONST f(…)`, `STACK_FRAME Z port`); but
+        // when c is spelled like a macro and called or ends the declaration, A is the type, B the name, and c a trailing
+        // attribute macro (`typedef T U SEL4_DEPRECATED("…");`)
         val s = tokAt(k).text
-        return if (afterArgs == k1 && CSyntax.isMacroCase(tx.text) && !CSyntax.isMacroCase(s)) "type" else "macro"
+        val c3 = nextIdx(x)
+        val tc = tokAt(c3)
+        val trailing: B = isName(tc) && CSyntax.isMacroCase(tc.text) && !CSyntax.isMacroCase(tx.text) &&
+          (tokIsP(tokAt(nextIdx(c3)), "(") || tokIsP(tokAt(nextIdx(c3)), ";"))
+        return if (afterArgs == k1 && (trailing || (CSyntax.isMacroCase(tx.text) && !CSyntax.isMacroCase(s)))) "type" else "macro"
       }
     }
     // with arguments, the name is a macro call (or a function); without, look at what follows it
@@ -1545,8 +1586,10 @@ object CSyntaxParser {
           // after the type: a name followed by another name is a macro standing for an attribute (`void NORETURN f()`),
           // unless the second is the macro (`int x UNUSED;`, `int select __P((int n));`)
           val n1 = la(1)
+          // (or a trailing attribute of a parameter: `memory_order __order __unused)`)
+          val n2 = tokAt(nextIdx(nextIdx(here())))
           val secondIsMacro: B = isName(n1) && ((CSyntax.isMacroCase(n1.text) && !CSyntax.isMacroCase(s)) ||
-            macroArgsAt(nextIdx(nextIdx(here()))))
+            macroArgsAt(nextIdx(nextIdx(here()))) || tokIsP(n2, ")") || tokIsP(n2, ","))
           if (names.classOf(s) == CNameClass.Unknown && ((isName(n1) && !secondIsMacro) || tokIsP(n1, "*") || (tokIsP(n1, "(") &&
             CSyntax.isMacroCase(s) && isName(tokAt(skipFrom(nextIdx(here()))))))) {
             val k = here()
@@ -1616,6 +1659,17 @@ object CSyntaxParser {
     if (!isP("{")) {
       if (nameTok < 0) {
         errHere(s"Expected a tag name or '{' after '$kw'")
+        return (-1, nameTok, text)
+      }
+      if (tags.classOf(nm) == CNameClass.Unknown) {
+        // the first mention of a tag the file has not declared declares it, as an incomplete type (C17 6.7.2.3):
+        // a non-definition, as `struct T;` would be; a guess, since a header the parser does not see may declare it
+        val kind0: CSymbolKind.Type = if (kw == "struct") CSymbolKind.Struct else if (kw == "union") CSymbolKind.Union else CSymbolKind.Enum
+        val id = addSym(kind = kind0, name = nm, nameTok = nameTok, nameSpan = ts(nameTok).span, declSpan = spanFrom(kwTok),
+          span = spanFrom(kwTok), typeText = "", specs = noSpecs(kwTok), hasInit = F, scopeId = ordScope(), owner = -1,
+          ref = -1, guessed = T)
+        tags.push(name = nm, c = CNameClass.Typedef, cond = "", guessed = F)
+        return (id, nameTok, text)
       }
       return (-1, nameTok, text)
     }
@@ -1624,6 +1678,9 @@ object CSyntaxParser {
     val tid = addSym(kind = kind, name = nm, nameTok = if (nameTok >= 0) nameTok else kwTok, nameSpan = nameSpan,
       declSpan = nameSpan, span = nameSpan, typeText = "", specs = noSpecs(kwTok), hasInit = F, scopeId = ordScope(),
       owner = -1, ref = -1, guessed = F)
+    if (nm != "") {
+      tags.push(name = nm, c = CNameClass.Typedef, cond = "", guessed = F)
+    }
     val bodyStart = here()
     advance()
     if (kind == CSymbolKind.Enum) {
@@ -1782,6 +1839,7 @@ object CSyntaxParser {
           specs = specs, hasInit = F, scopeId = scope, owner = scopes.data(scope).owner, ref = specs.tagId,
           guessed = F)
       } else if (specs.tagRef >= 0 && specs.tagId < 0 && specs.typeWords.size == 1) {
+        // (a tag already declared, redeclared by `struct T;`)
         // `struct T;`: a forward declaration
         val kind: CSymbolKind.Type = if (specs.tagKind == "struct") CSymbolKind.Struct else if (specs.tagKind == "union") CSymbolKind.Union else CSymbolKind.Enum
         addSym(kind = kind, name = ts(specs.tagRef).text, nameTok = specs.tagRef, nameSpan = ts(specs.tagRef).span,
@@ -1910,8 +1968,10 @@ object CSyntaxParser {
     }
     val src = toks.source
     val line = src.lineOf(t.span.offset)
-    if (CSyntax.isMacroCase(t.text) && tokIsP(la(1), "(") && (lastTok < 0 || src.lineOf(ts(lastTok).span.end) < line)) {
-      // `DEFINE_MODULE(x)` alone on its line, without `;` (§6.2): a macro invocation, not an attribute of what follows
+    if ((CSyntax.isMacroCase(t.text) || ctx == CCtx.File || ctx == CCtx.Linkage) && tokIsP(la(1), "(") &&
+      (lastTok < 0 || src.lineOf(ts(lastTok).span.end) < line)) {
+      // `DEFINE_MODULE(x)` or `compile_assert(n, e)` alone on its line, without `;` (§6.2): a macro invocation, not an
+      // attribute of what follows (at file scope no call stands alone in C99, whatever its spelling)
       val after = skipFrom(nextIdx(here()))
       val a = tokAt(after)
       val endLine = src.lineOf(tokAt(lastTokBefore(after)).span.offset)
@@ -2085,8 +2145,10 @@ object CSyntaxParser {
           advance()
         } else if (attrHere()) {
           attribute()
-        } else if (isName(t) && names.classOf(t.text) == CNameClass.Unknown && (isName(la(1)) || tokIsP(la(1), "*") ||
+        } else if (isName(t) && names.classOf(t.text) == CNameClass.Unknown && ((isName(la(1)) &&
+          !(CSyntax.isMacroCase(la(1).text) && !CSyntax.isMacroCase(t.text))) || tokIsP(la(1), "*") ||
           (tokIsP(la(1), "(") && macroArgsAt(nextIdx(here()))))) {
+          // (`* A B`: A is the macro unless B is spelled like one and A is not: `cte_t *rootSlot UNUSED;`)
           // a macro standing for a qualifier or attribute: `tcb_t *UNUSED p`, `char *__nonnull((1)) f(…)` (§6.2)
           advance()
           if (isP("(")) {
