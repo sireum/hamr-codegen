@@ -187,3 +187,26 @@ Runs (per class, clones of one `out-parsers` core): CParserUnitTest 31/31, CPars
 error; scaling ratios 9.4, 10.1, 9.6, and 7.8 against 8), CParserSpikeTest 6/6, RustReporterParityTest 3/3,
 MicrokitTests 39/39 with the old Rust reader and 39/39 with the robust one, each reader's 61 reports identical to its
 Phase 3 baseline; no tracked file changed by the runs.
+
+## Step 7: recovery and limits (2026-12-19)
+
+`CParserRecoveryTest` (new, 6 tests), as `RustParserRecoveryTest` for Rust:
+- criterion 1: 1,200 seeded mutations (truncations, deletions, insertions of C-specific text: directives, splices, NUL,
+  BOM, UCNs, digraphs, trigraphs, GNU forms) of 60 resource files: no crash, every one lossless;
+- criterion 3 inside the envelope: garbage, a stray `)`, an unclosed `(`, 2,000-deep nesting, and an equal-length edit
+  in one function's body (300 cases): every symbol outside the function kept exactly (shifted spans, not uncertain),
+  the damage reported, its regions inside the function; damage in one branch of a group leaves the other branch;
+- criterion 3 outside the envelope: an unterminated comment (later `*/` broken, C comments do not nest) and a deleted
+  `}` in 60 files: termination, lossless tokens, a diagnostic, the symbols before the damage intact, none after it exact;
+- grids: each of 181 tokens of a file with every kind of item deleted, or replaced by `@` (362 cases): lossless, and
+  every top-level item outside the edited one (and the item or group after it) kept exactly, unless a brace was edited;
+- criterion 6: round trip with Unicode, NUL, a BOM, CRLF, splices in tokens and comments, unterminated literals, EOF.
+
+Found and fixed: `skipBalanced`/`skipFrom` counted all brackets alike, so skipping an unclosed `(` consumed the body's
+`}` (now they match by kind and stop at a closer of an enclosing construct); `sync`, `addError`, `attrHere`, and an
+enumerator's optional `,` decided a group right after an item (now they look without deciding). The envelope is in
+`CSyntax`'s Scaladoc, with one documented limit: a missing `;` right before a conditional group reads into the group
+(C lets a group continue a declaration), which joins the damage (fallback, uncertain).
+
+Runs (clones of one `out-parsers` core, a temp folder each): CParserRecoveryTest 6/6, CParserCorpusTest 5/5,
+CParserUnitTest 31/31; no tracked file changed by the runs.

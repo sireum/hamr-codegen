@@ -80,6 +80,21 @@ import org.sireum.message.Reporter
                       val scope: Z,
                       val fn: Z)
 
+/** The C parser (`RobustParsers-requirements.md` §6): declarations, statements, and expressions of C17 with the GNU
+  * extensions of §6.2, read without preprocessing, into the §6.3 symbol table (`CIndex`).
+  *
+  * Recovery envelope (§4). A damaged declaration or statement is skipped to the next `;` at its own nesting level, past a
+  * brace group that starts in it, or up to a closer of the construct around it (`sync`), and recorded as a recovered
+  * region; a list (file, `extern "C"`, members, block, enumerators) then goes on with its next item, and every item
+  * after it is read as before. That holds while the damage is lexically closed (the lexer ends no comment, string, or
+  * character literal past it) and the braces around the item still balance. An unterminated comment or literal, or a
+  * missing or extra brace, changes what the rest of the file is: the parser still ends, the token stream stays
+  * lossless, the damage is reported, and every symbol of the damaged item and of anything read into it is marked
+  * uncertain. Deeper nesting than `ParserLimits.maxNesting` is reported and skipped as one opaque region. Conditional
+  * groups have their own envelope: a group is read branch by branch only when each branch is a whole list of items;
+  * otherwise one branch is read with the source around it (`fallback`), and what was read across it is uncertain. A
+  * construct damaged at its end (a missing `;`) right before a group can read into the group (C lets a group continue
+  * a declaration), which then joins the damage: read with fallback, uncertain. */
 object CSyntax {
 
   val kind: String = "CParser"
@@ -983,24 +998,38 @@ object CSyntaxParser {
   @strictpure def isCloser(t: CToken): B =
     tokIsP(t, ")") || tokIsP(t, "]") || tokIsP(t, "}")
 
-  /** at an opener: past its matching closer (or to the end); elsewhere: past one token */
+  @strictpure def closerOf(t: CToken): String = if (tokIsP(t, "(")) ")" else if (tokIsP(t, "[")) "]" else "}"
+
+  /** At an opener: past its matching closer (or to the end); elsewhere: past one token. Brackets match by kind: a closer
+    * that matches an opener deeper in the group abandons the unclosed ones above it (`f( { … ) }`), and one that matches
+    * none (the `}` of an enclosing body, after an unclosed `(`) ends the skip before it. */
   def skipBalanced(): Unit = {
     if (!isOpener(cur())) {
       advance()
       return
     }
-    var d: Z = 0
+    val stack = Buffer.create[String]()
     var done = F
     while (!done && !atEnd()) {
       val t = cur()
       if (isOpener(t)) {
-        d = d + 1
+        stack.append(closerOf(t))
+        advance()
       } else if (isCloser(t)) {
-        d = d - 1
-      }
-      advance()
-      if (d <= 0) {
-        done = T
+        val c = CSyntax.canon(t.text)
+        var k = stack.size - 1
+        while (k >= 0 && stack.size - k <= limits.maxSearch && stack.data(k) != c) {
+          k = k - 1
+        }
+        if (k >= 0 && stack.data(k) == c) {
+          stack.len = k
+          advance()
+          done = k == 0
+        } else {
+          done = T
+        }
+      } else {
+        advance()
       }
     }
   }
@@ -1026,7 +1055,8 @@ object CSyntaxParser {
         advance()
       }
     }
-    if (here() > start) {
+    // (`follow`, not `here()`: a conditional group after the skipped text is not decided early, §6.2)
+    if (follow(pos) > start) {
       regions.append(Region(RegionKind.Recovered, spanFrom(start), "skipped by error recovery"))
     }
   }
@@ -1176,27 +1206,40 @@ object CSyntaxParser {
   }
 
   def attrHere(): B = {
-    return attrAt(here())
+    // (decides no conditional group: an attribute is optional where it is looked for)
+    val k = follow(pos)
+    return undecidedAt(k) < 0 && attrAt(k)
   }
 
   /** the index after the balanced group starting at `k` (an opener), or `k`'s next */
   def skipFrom(k: Z): Z = {
+    // (brackets match by kind, as in `skipBalanced`)
     if (!isOpener(tokAt(k))) {
       return nextIdx(k)
     }
-    var d: Z = 0
+    val stack = Buffer.create[String]()
     var i = k
     var done = F
     while (!done && i < limit) {
       val t = tokAt(i)
       if (isOpener(t)) {
-        d = d + 1
+        stack.append(closerOf(t))
+        i = nextIdx(i)
       } else if (isCloser(t)) {
-        d = d - 1
-      }
-      i = nextIdx(i)
-      if (d <= 0) {
-        done = T
+        val c = CSyntax.canon(t.text)
+        var j = stack.size - 1
+        while (j >= 0 && stack.size - j <= limits.maxSearch && stack.data(j) != c) {
+          j = j - 1
+        }
+        if (j >= 0 && stack.data(j) == c) {
+          stack.len = j
+          i = nextIdx(i)
+          done = j == 0
+        } else {
+          done = T
+        }
+      } else {
+        i = nextIdx(i)
       }
     }
     return i
@@ -1641,9 +1684,9 @@ object CSyntaxParser {
       span = spanFrom(k), typeText = "", specs = noSpecs(k), hasInit = hasInit, scopeId = ordScope(),
       owner = enumOwner, ref = -1, guessed = F)
     names.push(name = nm, c = CNameClass.Ordinary, cond = "", guessed = F)
-    if (isP(",")) {
+    if (peekP(",")) {
       advance()
-    } else if (!isP("}") && !atEnd()) {
+    } else if (undecidedAt(follow(pos)) < 0 && !isP("}") && !atEnd()) {
       errHere("Expected ',' or '}'")
     }
   }
@@ -1828,7 +1871,11 @@ object CSyntaxParser {
         more = F
       }
     }
-    if (!isP(";") && ctx == CCtx.File && here() > start && isName(cur()) &&
+    val after = follow(pos)
+    if (undecidedAt(after) >= 0) {
+      // a missing `;` before a conditional group: reported there, and the group is left to the list (§6.2)
+      errs.append((tokAt(after).span, "Expected ';'"))
+    } else if (!isP(";") && ctx == CCtx.File && here() > start && isName(cur()) &&
       toks.source.lineOf(cur().span.offset) > toks.source.lineOf(lastEnd)) {
       // a declaration generated by a macro that supplies the `;`
       regions.append(Region(RegionKind.Uncertain, spanFrom(start), "declaration without ';' (a macro may supply it)"))
@@ -1955,7 +2002,7 @@ object CSyntaxParser {
   }
 
   def addError(start: Z): Unit = {
-    if (ordScope() == 0 && here() > start) {
+    if (ordScope() == 0 && follow(pos) > start) {
       val sp = spanFrom(start)
       addSym(kind = CSymbolKind.Error, name = "", nameTok = start, nameSpan = Span(sp.offset, 0), declSpan = sp,
         span = sp, typeText = "", specs = noSpecs(start), hasInit = F, scopeId = 0, owner = -1, ref = -1,
