@@ -243,3 +243,23 @@ declare it); `typedef T U MACRO("…");` took T for a macro; a lowercase macro c
 
 Runs (clones of one core, a temp folder each): CParserUnitTest 34/34, CParserCorpusTest 5/5, CParserRecoveryTest 6/6;
 no tracked file changed by the runs.
+
+## Step 9: integration (2026-12-19)
+
+- `CLegacyProjection` (reporting package): the robust index onto `CContainers.CFile`: every file-scope function
+  definition (C1) and variable (C2) in source order, more than the old scanner records (C4); positions are the old
+  scanner's extents (DC1): a function from its `bool`/`void` (else its first type word) to its body's `}`, a `volatile`
+  or `bool` variable from that word to its `;` (end line and column the delimiter's, length before it), another variable
+  from its first type word to just after its name.
+- The selector (DC3): `org.sireum.hamr.codegen.parsers.c=legacy|robust`, else `HAMR_C_PARSER`, default `legacy`, an
+  unknown value a warning and the old reader; the robust path (`Parsers_Ext.parseCRobust`) passes syntax errors on as
+  warnings, gives none only for a file it cannot read, and notes the reader once per run.
+- `CReporterParityTest` (new): the old scanner against the projection on every resource C file it accepts (2,094 of
+  2,113), items matched by name in two passes (equal positions first): 2,148 functions and 1,128 variables equal; the
+  rest in categories of the old scanner's own errors (matrix notes): a name it took from a parameter (114), a function
+  body (115), a struct member (9), a directive (1), or none (38); a prototype read through the next body (53); a
+  prototype read through its definition's body (1); and 10,280 functions and variables it does not record (C4).
+  Differential fixtures (LF, CRLF, a prototype, other return types) each give exactly their categories.
+- End to end: MicrokitTests 39/39 with the old C reader (its 61 reports identical to the Phase 3 baseline) and 39/39
+  with the robust one (`HAMR_C_PARSER=robust`): 41 reports identical, 20 differ only by the reader's note in the tool
+  report's warnings; no C position changed. No tracked file changed by the runs.

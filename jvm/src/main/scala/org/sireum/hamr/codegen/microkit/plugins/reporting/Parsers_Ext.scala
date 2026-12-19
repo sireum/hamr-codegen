@@ -33,8 +33,50 @@ object Parsers_Ext {
     return if (localReporter.hasError) None() else r
   }
 
+  /** The selector of the C reader (`doc/RobustParsers-phase4-plan.md`, DC3, as D4 for Rust): the system property
+    * `org.sireum.hamr.codegen.parsers.c`, else the environment variable `HAMR_C_PARSER`, `legacy` (the default) or
+    * `robust`; an unknown value gives a warning and the old reader. */
+  val cParserProperty: Predef.String = "org.sireum.hamr.codegen.parsers.c"
+  val cParserEnv: Predef.String = "HAMR_C_PARSER"
+
+  def cParser(reporter: Reporter): Predef.String = {
+    val v = scala.Option(System.getProperty(cParserProperty)).orElse(scala.Option(System.getenv(cParserEnv))).getOrElse("legacy").trim
+    v match {
+      case "legacy" | "robust" => v
+      case _ =>
+        reporter.warn(None(), "Parsers", s"Unknown C parser '$v' ($cParserProperty or $cParserEnv: legacy or robust); using legacy")
+        "legacy"
+    }
+  }
+
   def parseC(f: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[CFile] = {
+    if (cParser(reporter) == "robust") {
+      return parseCRobust(f, rootDir, reporter)
+    }
     return tryParse(f, reporter, (r: Reporter) => Some(CParser.parse(f, rootDir, r)))
+  }
+
+  /** The robust C reader: the recovered index is used also when the file has syntax errors, which are passed on as
+    * warnings; only a file that cannot be read gives none (as `parseRustRobust`). */
+  def parseCRobust(f: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[CFile] = {
+    val text: String =
+      try f.read
+      catch {
+        case scala.util.control.NonFatal(e) =>
+          reporter.warn(None(), "Parsers", s"Could not read $f: $e")
+          return None()
+      }
+    val uri = rootDir.relativize(f).value
+    // (the report records which reader produced it: once per run)
+    val note = s"C sources were read with the robust parser ($cParserProperty=robust)"
+    if (!reporter.messages.elements.exists(m => m.text.value == note)) {
+      reporter.warn(None(), "Parsers", note)
+    }
+    val local = Reporter.create
+    val idx = org.sireum.hamr.codegen.common.parsers.c.CSyntax.parse(
+      org.sireum.hamr.codegen.common.parsers.SourceText.create(Some(uri), text), local)
+    reporter.reports(for (m <- local.messages) yield if (m.level == Level.Error) m(level = Level.Warning) else m)
+    return Some(CLegacyProjection.project(idx, Some(uri)))
   }
 
   /** The selector of the Rust reader (`doc/RobustParsers-phase3-plan.md`, D4): the system property
