@@ -87,7 +87,9 @@ object GumboCTypes {
   /** Families of the runtime's `hamr_<family>_...` helpers (hamr_gumbox_rt.h): a generated type
     * name `hamr_<family>_...` could collide with one of them. */
   val runtimeFamilies: ISZ[String] = ISZ("s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "c", "z",
-    "nw", "f32", "f64", "to", "in", "asr32", "asr64", "utf8", "String", "gx")
+    "nw", "f32", "f64", "to", "in", "asr32", "asr64", "utf8", "String", "gx",
+    // the codec runtime's and the descriptors' (hamr_desc.h, hamr_codec*.h, hamr_gumbox_desc.h)
+    "desc", "codec", "buffer", "sergen", "rawbits", "cbor", "fmt", "parse", "gumbox")
 
   /** The portable C name of a model type (in the profile). */
   @pure def cName(t: AadlType): String = {
@@ -185,7 +187,8 @@ object GumboCTypes {
 
   /** The C identifiers a generated type defines: its typedef name, its `_eq` and `_valid` helpers
     * (and `_has_nan`, the NaN observation helper of a record or array holding a float), and an
-    * enum's literal constants. */
+    * enum's literal constants. (Its typed codec wrappers are `hamr_codec_<mangled>_encode`/`_decode`,
+    * in the reserved `codec` family.) */
   @pure def definedNames(t: AadlType): ISZ[String] = {
     val n = cName(t)
     val lits: ISZ[String] = t match {

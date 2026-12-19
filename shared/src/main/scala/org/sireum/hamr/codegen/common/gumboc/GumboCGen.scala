@@ -131,13 +131,17 @@ object GumboCGen {
     @strictpure def call: Call = Call(s"${name}_u", argsOf(params))
   }
 
-  /** A thread's files: `<prefix>_gumbox.h` and `.c`, and the C++ facade `<prefix>_gumbox.hpp`. */
-  @datatype class ThreadFiles(val path: IdPath, val prefix: String, val header: ST, val source: ST, val cppHeader: ST,
-                              val predicates: Z, val clauses: Z, val preds: ISZ[Pred])
+  /** A thread's files: `<prefix>_gumbox.h` and `.c`, the C++ facade `<prefix>_gumbox.hpp`, and its
+    * containers' codec wrappers `<prefix>_codec.h`; its classifier and its containers' sorted
+    * parameters (for the descriptors). */
+  @datatype class ThreadFiles(val path: IdPath, val classifier: String, val prefix: String, val header: ST, val source: ST,
+                              val cppHeader: ST, val codecHeader: ST, val predicates: Z, val clauses: Z, val preds: ISZ[Pred],
+                              val pre: ISZ[Param], val post: ISZ[Param])
 
   /** The model's C GUMBOX: the portable types, the C++ facade's common header `hamr_gumbox.hpp`, the
-    * datatype invariants (if any type has one, with their C++ facade), and the files of each thread
-    * that generated without error. */
+    * datatype invariants (if any type has one, with their C++ facade), the files of each thread
+    * that generated without error, and, if any did, the value descriptors of their containers
+    * (`hamr_gumbox_desc.{h,c}`, the schema text) and each codec backend's output. */
   @datatype class Files(val types: ST,
                         val stringCapacity: Z,
                         val cppHeader: ST,
@@ -146,7 +150,11 @@ object GumboCGen {
                         val invariantsCppHeader: Option[ST],
                         val threads: ISZ[ThreadFiles],
                         val summary: ST,
-                        val invariants: ISZ[(AadlType, ISZ[Pred])])
+                        val invariants: ISZ[(AadlType, ISZ[Pred])],
+                        val descModel: Option[GumboCDesc.Model],
+                        val descHeader: Option[ST],
+                        val descSource: Option[ST],
+                        val codecs: ISZ[GumboCCodecGen.Output])
 
   val invariantsName: String = "hamr_gumbox_invariants"
 
@@ -305,8 +313,16 @@ object GumboCGen {
     return ops.StringOps(ops.StringOps(s).replaceAllLiterally("\\", "\\\\")).replaceAllLiterally("\"", "\\\"")
   }
 
+  /** The C GUMBOX of a model, with the sergen JSON codec backend. */
   def generate(symbolTable: SymbolTable, aadlTypes: AadlTypes, store: Store, maxStringSize: Z, reporter: Reporter): Files = {
-    return GumboCGenerator(symbolTable, aadlTypes, store, maxStringSize, reporter).generate()
+    return generateWith(symbolTable = symbolTable, aadlTypes = aadlTypes, store = store, maxStringSize = maxStringSize,
+      codecs = ISZ(SergenJsonCodecGen()), reporter = reporter)
+  }
+
+  /** The C GUMBOX of a model, with the given codec backends' generated files. */
+  def generateWith(symbolTable: SymbolTable, aadlTypes: AadlTypes, store: Store, maxStringSize: Z,
+                   codecs: ISZ[GumboCCodecGen], reporter: Reporter): Files = {
+    return GumboCGenerator(symbolTable, aadlTypes, store, maxStringSize, codecs, reporter).generate()
   }
 }
 
@@ -317,6 +333,7 @@ import GumboCGen._
                               val aadlTypes: AadlTypes,
                               val store: Store,
                               val maxStringSize: Z,
+                              val codecs: ISZ[GumboCCodecGen],
                               val reporter: Reporter) {
 
   // the model types the emitted expressions name, and whether they name hamr_String (every emitter's)
@@ -414,7 +431,39 @@ import GumboCGen._
           |  ${(for (f <- threads) yield st"${(f.path, ".")}: ${f.predicates} predicates, ${f.clauses} clauses (${f.prefix}_gumbox.*)", "\n")}
           |  ${(skipped, "\n")}"""
     reporter.info(None(), GumboCGen.toolName, summary.render)
+    // the containers' descriptors and the codec backends' files
+    val descModel: Option[GumboCDesc.Model] =
+      if (threads.isEmpty) None()
+      else Some(GumboCDesc.build(for (f <- threads) yield
+        GumboCDesc.ThreadContainers(path = f.path, classifier = f.classifier, prefix = f.prefix, pre = f.pre, post = f.post),
+        header.stringCapacity))
+    val threadHeaders: ISZ[String] = for (f <- threads) yield s"${f.prefix}_gumbox.h"
+    val codecOut: ISZ[GumboCCodecGen.Output] =
+      if (descModel.isEmpty) ISZ() else for (c <- codecs) yield GumboCCodecGen.run(c, descModel.get)
+    // two backends with one id, or one file generated twice (by two backends, or as a C GUMBOX file)
+    var ids = ISZ[String]()
+    var names = ISZ[String](GumboCDesc.headerName, GumboCDesc.sourceName, GumboCDesc.schemaName, "hamr_gumbox_types.h",
+      "hamr_gumbox.hpp", s"$invariantsName.h", s"$invariantsName.c", s"$invariantsName.hpp")
+    for (f <- threads; ext <- ISZ[String]("_gumbox.h", "_gumbox.c", "_gumbox.hpp", "_codec.h")) {
+      names = names :+ s"${f.prefix}$ext"
+    }
+    for (o <- codecOut) {
+      if (ops.ISZOps(ids).contains(o.id)) {
+        reporter.error(None(), GumboCGen.toolName, s"two codec backends have the id ${o.id}")
+      }
+      ids = ids :+ o.id
+      for (f <- o.files) {
+        if (ops.ISZOps(names).contains(f._1)) {
+          reporter.error(None(), GumboCGen.toolName, s"the codec backend ${o.id} generates ${f._1}, which another file already is")
+        }
+        names = names :+ f._1
+      }
+    }
     return Files(
+      descModel = descModel,
+      descHeader = descModel.map((m: GumboCDesc.Model) => GumboCDesc.header(m)),
+      descSource = descModel.map((m: GumboCDesc.Model) => GumboCDesc.source(m, threadHeaders)),
+      codecs = codecOut,
       invariants = invGood,
       summary = summary,
       types = header.header,
@@ -1311,7 +1360,8 @@ import GumboCGen._
     checkNames(
       (for (p <- leaves ++ guardPreds ++ aggs; n <- predNames(p)) yield n) ++
         ISZ[String](s"${prefix}_PreState_Container_PS", s"${prefix}_PostState_Container_PS",
-          s"${prefix}_initialize_IEP_Post_Container", s"${prefix}_compute_CEP_Pre_Container", s"${prefix}_compute_CEP_Post_Container"),
+          s"${prefix}_initialize_IEP_Post_Container", s"${prefix}_compute_CEP_Pre_Container", s"${prefix}_compute_CEP_Post_Container") ++
+        GumboCDesc.threadNames(prefix),
       t.identifier, t.component.identifier.pos, r)
     reporter.reports(allMessages(r, em))
     if (errorCount(r, em) > 0) {
@@ -1460,8 +1510,19 @@ import GumboCGen._
           |
           |#endif
           |"""
-    return Some(ThreadFiles(t.path, prefix, header, file(prefix, includes, leaves, fs, em, protos, defs, pubDefs, wrappers), cppHeader,
-      preds.size + wrappers.size, leaves.size, preds))
+    return Some(ThreadFiles(
+      path = t.path,
+      classifier = t.component.classifier.get.name,
+      prefix = prefix,
+      header = header,
+      source = file(prefix, includes, leaves, fs, em, protos, defs, pubDefs, wrappers),
+      cppHeader = cppHeader,
+      codecHeader = GumboCDesc.threadHeader(owner, prefix),
+      predicates = preds.size + wrappers.size,
+      clauses = leaves.size,
+      preds = preds,
+      pre = sortParams(inPorts ++ preParams),
+      post = sortParams(outPorts ++ postParams)))
   }
 }
 
