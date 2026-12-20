@@ -477,3 +477,40 @@ opaque, `ffb12981…`; `results/` 16,597 files, 4,487,366 tokens, 98.19% parsed,
 excusals: every category as before, all with their evidence (archive `phase4-tools/oracle/recorded-run.*`). The
 benchmark ran under load 27 (resources 5.8 s, old scanner's files 3.7 s against 1.3 s, a 10,043-line file 107 ms,
 lookups 0.1–0.6 µs); the step 11 numbers above are from a quieter machine. No tracked file was changed by the runs.
+
+## Codex verification of the p4c fixes (p4d) and closing
+
+A narrow pass (`codex-p4d-*` in the review archive) over the 13 p4c fixes: 6, 10, 11, and 12 fixed in general; 10
+findings (8 P2, 2 P3) on the others, two of them regressions of the fixes. All fixed (2026-12-20):
+
+1. A top-level `?:` or `,` makes a condition one opaque conjunct, and such a target is implied only as a whole
+   (`A ? B : C && D` implies no `D`).
+2. A directive replaced, on every path through it, by a later one is dropped from a role (`#undef` and a new
+   definition inside a branch).
+3. After `*`, a called function-like attribute macro is read as one though the file declares the name.
+4. An object-like macro the file defines as nothing or an attribute, between a declarator's name and its suffix, is
+   skipped there (`int f E(int x);` declares `f` with `x`); the trailing-macro rule takes arguments only for a
+   function-like macro.
+5. Linear macro lookups: `#if 0` directives are left out when the table is built; a declared name not followed by
+   `(` needs no lookup; a lookup looks at most 256 directives back (an undecided longer history gives no role) and its
+   result is kept per name for the same last directive and branch. The table itself is now built in linear time (a
+   counting sort over interned names: Slang's `HashMap` copies its bucket array on each insertion, which made the
+   earlier table quadratic in the number of `#define`s), and the prototype-scope tags are indexed by scope id.
+6. The oracle excuses no attribute suffix across a line splice.
+7. The oracle's header-tag rule is disqualified only by an earlier unconditional declaration (a guessed tag after one
+   on some paths only is right on the others).
+8. The grids excuse the next item only for a `;` at the item's own level or a closer (a lost opener leaves a stray
+   closer, which recovery skips).
+9. The parity test applies its scanner categories only to a projected position whose lines and columns are those of
+   its offsets in the file.
+10. The corpus test always writes its inventories (by default to the git-ignored `results/ccorpus-inventory`).
+
+Runs (clones of one core, own temp folders; `p4/runs10`): CParserUnitTest 49/49, CParserRecoveryTest 6/6,
+CReporterParityTest 4/4, CParserSpikeTest 6/6, CParserCorpusTest 8/8 (the four inventories' digests as in the p4c
+run), MicrokitTests with the robust C reader 39/39 (reports as in step 9). The corpus symbols and the oracle's counts
+are those of the p4c run; serial parse time over the 11,484 files is unchanged. No tracked file was changed by the
+runs.
+
+**Phase 4 is closed** (2026-12-20): every step, three Codex reviews (p4a, p4b, p4c) and the verification pass (p4d)
+with all their findings fixed, the documented conditional and macro limitations, and the recorded run of step 11 as
+amended by the p4c and p4d sections. The default C reader stays the old scanner until Phase 9's switch-over.
