@@ -700,7 +700,7 @@ Per thread:
 |---|---|---|
 | test API (`test/<node>_test_api.hpp` / `.h` / `.py`) | regenerated | `put_<in>`, `put_concrete_inputs`, `get_<out>`, state getters/setters, `call_<entry>`, the dispatch operations |
 | containers (`test/<node>_containers.h`) | regenerated | pre/post-state containers (`P` and `PS` forms) as portable C structs |
-| codec (`test/<node>_json.h`) | regenerated | container ↔ JSON (below) |
+| codec (`<prefix>_codec.h`, with the model's `hamr_gumbox_desc.{h,c}` and a backend's tables) | regenerated | container ↔ any codec, the replay envelope (below) |
 | harness (`test/<node>_gumbox_harness.hpp`) | regenerated | `testInitializeCB`, `testComputeCB(container)`, per-handler variants; `GumboXResult` + diagnostics |
 | generators (`test/<pkg>_generators.hpp`) | regenerated | RapidCheck generators per type (below) and plain-C generators |
 | profiles (`test/<node>_profiles.hpp`) | user (generated once) | value choices per type: ranges, enum subsets, event presence rates |
@@ -756,25 +756,70 @@ Shrinking a crash by re-running candidates in fresh children is later work.
 
 **Replay (requirement 4).**
 
-- **Format.** The container JSON is **sergen's** for arsit's containers, using the **type tags
-  sergen actually emits**, which are not full JVM class names: the common package prefix can be
-  omitted (`"Arrays.Array_of_Integers"`). `Option` uses sergen's tagged `Some`/`None` objects,
-  pure events carry tagged `art.Empty` payloads inside `Option`, arrays use their datatype
-  wrapper with a `value` sequence, records are type-tagged objects, and fields keep arsit's names
-  (`api_fanCmd`). The C codec extends `CJsonSerializer-design.md` (design only today) with these.
-  Milestone 1 tests it against JSON that arsit's generated code produces for the same model.
-- **Floats.** Finite values are written so they parse back to the same value: numeric round
-  trip with sergen, which formats with Java `Float.toString`/`Double.toString`, not identical
-  text. Signed zero and subnormals round-trip. NaN, infinity and negative infinity use sergen's
-  bare `NaN`, `Infinity` and `-Infinity` tokens, which strict JSON parsers reject, so the codec
-  has its own reader.
-- **Exact float bits.** sergen writes every NaN as `NaN`, but contract `==` compares raw bits, so
-  two NaNs with different bits would replay as equal. The replay record therefore wraps the
-  sergen container JSON with a `floatBits` object mapping the JSON path of each NaN whose bits
-  differ from the canonical NaN to its raw bits in hex. The C and Python decoders decode the
-  unchanged sergen container and then write the recorded bits into the typed portable fields, so
-  native replay is exact. The JVM reads the plain container and is exact only when no such NaN
-  occurs; the replay test says so when one does.
+- **Format.** The first codec writes and reads the container JSON of **sergen** for arsit's
+  containers, with the **type tags sergen actually emits**: a model type's name relative to sergen's
+  `-p` package (`"Arrays.Array_of_Integers"`), `art.Empty`, and for a container
+  `<AADL package>.<thread type>_<instance path>_{Pre,Post}State_Container_PS`. `Option` uses sergen's
+  tagged `Some`/`None` objects, pure events carry tagged `art.Empty` payloads, arrays are their
+  datatype wrapper with a `value` sequence (not bare JSON arrays), enums are tagged objects whose
+  `value` is the element's name, records are type-tagged objects, fields keep arsit's names
+  (`api_fanCmd`, `In_x`, `x`), and the compact and pretty layouts are sergen's byte for byte except
+  for float digits. Milestone 1 tests it against sergen's own JSON for the same models, in both
+  directions (below).
+- **Floats.** Finite values are written so that they parse back to the same value, not as Java's
+  shortest text: 9 (F32) or 17 (F64) significant digits through a float seam (`snprintf`, then
+  `strtof_l`/`strtod_l` under a C locale made once; a seam a no-libc platform replaces). Signed zero
+  and subnormals round-trip. NaN and the infinities use sergen's bare `NaN`, `Infinity` and
+  `-Infinity` tokens, which strict JSON parsers reject, so the codec has its own strict reader: it
+  accepts exactly sergen's grammar as recorded in milestone 1, and refuses a listed set of inputs that
+  sergen accepts (out-of-range integers wrapped by sergen, short arrays, lax float spellings, escaped
+  keys and tags, structural slack).
+- **Exact bits: the `rawBits` sidecar.** sergen writes every NaN as `NaN`, but contract `==`
+  compares raw bits, so two NaNs with different bits would replay as equal; likewise a Character
+  above U+10FFFF, which JSON cannot hold, is written as U+FFFD. The replay record therefore carries,
+  beside the payload, a `rawBits` object mapping the **value path** of each such value
+  (`pre:api_rec.vals[3]`: the container, field names and indices, an option's value transparent) to
+  its raw bits in hex. Which values need an entry depends on the codec's capabilities
+  (`NAN_BITS`, `ANY_CHAR`), so a codec that holds them needs none. Entries are written and read in
+  the descriptors' walk order; reading checks that each names a float or Character the decoded
+  value holds as the placeholder, that the bits are ones the codec cannot hold, and applies them with
+  `memcpy`. Native replay is therefore exact; the JVM reads the plain payload and is exact only when
+  the sidecar is empty, which the record shows. Limits: a value path in the sidecar is at most 255
+  bytes of printable ASCII (Slang names always are), and a longer one makes writing the record fail;
+  the sidecar is not an integrity check (a deleted entry replays as the canonical value), and records
+  are trusted test inputs.
+- **The container codec (built in milestone 1).** Format-neutral, so other tools can replace sergen
+  JSON later:
+  - **Descriptors** (`hamr_gumbox_desc.{h,c}`, one table per model): each portable type's and
+    container's kind, C layout (sizes, offsets, an option's presence offset) and Slang names, plus
+    each container's thread and **root hash** (SHA3-256 over the canonical text of its logical
+    schema: its own line and its closure's, so other threads do not change it).
+  - **Codec interface** (`hamr_codec.h`): id, version, capabilities (`NAN_BITS`, `ANY_CHAR`,
+    `NO_ALLOC`), wire kind (a JSON value, text, or bytes), per-container annotation hashes, and
+    `encode`/`decode`/`max_size` over a descriptor. Writers never truncate; decoding reads an
+    exact-length span, checks type validity only (ranges, String capacity and UTF-8, tags, fields,
+    lengths), zeroes absent values and String tails, and reports the byte offset and value path of an
+    error. `max_size` is exact and also emitted as constants, for static buffers. No backend
+    allocates once `hamr_codec_init()` has run.
+  - **Backends.** sergen JSON is the first; its generator plugin (`GumboCCodecGen`) emits the tags as
+    an annotation table indexed by descriptor id, and a hash of the tags each container uses. A small
+    exact CBOR backend, in the tests only, proves the seam: it plugs in with no generator change and
+    holds every bit, so its sidecar is empty. ROS 2 CDR, a cJSON adapter or an embedded encoder fit
+    behind the same interface (each needs only backend work; CDR needs message mappings from the
+    plugin).
+  - **Envelope** (`hamr_replay.{h,c}`): a record of one predicate's containers, bound to the codec
+    (id, version, annotation hashes), the thread (instance path), the predicate (CEP-Pre, CEP-Post,
+    IEP-Post) and each container's root hash, all checked before any payload is decoded; so a record
+    cannot be replayed against another thread whose containers have the same shape, another
+    predicate, or containers whose types changed. It does not yet bind the contract itself: the same
+    thread with an edited clause but the same containers accepts the record (D12's contract hash,
+    milestone 3). Payloads are embedded by wire kind (as is, as an escaped string, or base64), and
+    `rawBits` follows them. No allocation; the caller sizes buffers with
+    `hamr_envelope_max_size`. The rest of D12's fingerprint (contracts, semantics, schedule,
+    configuration) joins it in milestone 3.
+  - The same codec serves the Microkit uses `CJsonSerializer-design.md` proposed (a monitor
+    emitting port values and state over a serial line for a host-side viewer, payloads of the test
+    scheduler, structured diagnostics), with sergen-generated JVM code on the other side.
 - **Every handled failure prints** the failing container JSON, **minimized** when the runner
   shrinks (RapidCheck, Hypothesis) and as found otherwise (plain-C runner, example tests); the seed and the RapidCheck
   reproduction token; the configuration and profile; the property identity; and a fingerprint
@@ -1189,7 +1234,7 @@ per-node dispatch counter, the ROS time, the counts of dropped and sampled-out r
 replay fingerprint (D12, with the harness schedule and test configuration recorded as absent),
 and the predicate arguments: the pre/post containers in their `PS` forms (state variables
 included), with the last-value data outputs as the post container saw them, as the replay JSON of
-section 3 (`floatBits` included). It also carries the **pre-dispatch output history**: the last
+section 3 (`rawBits` included). It also carries the **pre-dispatch output history**: the last
 value of every data output as it stood before the dispatch. It is logged, rate-limited per
 clause, and published on a per-node report topic as one JSON record per message.
 
@@ -1267,7 +1312,9 @@ and feasibility check.
 - `Z` in expressions is 64-bit, with an error beyond that range.
 - The bits of a NaN produced by float arithmetic or widening are unspecified (section 1), so any
   observation of them (`==`, a raw conversion, the sign after negation) can differ from the JVM's.
-- Replay JSON carries NaN bits beside sergen's container (`floatBits`), which the JVM ignores.
+- Replay records carry the bits sergen's JSON loses (NaN payloads, Characters above U+10FFFF) beside
+  the container in a `rawBits` sidecar, which the JVM cannot apply (its replay is then inexact, and
+  says so).
 - RapidCheck's global discard budget stands in for per-case retries, and shrinking is added.
 - A sporadic handler cannot read other ports' frozen events, in C++ or Python: event ports have
   no getters, and the handler gets its own event as its argument (ART's API can read them all).
@@ -1702,18 +1749,19 @@ the checks that read it.
    C lowering (built as a separate normalizer and emitter, not a generalized `C` target: section
    1, "As built"), C GUMBOX + C++ facade (invariants and handler guarantees included;
    the handler-scope warning),
-   container JSON codec with `floatBits`, Slang conformance and codec round-trip tests
+   the container codec (sergen JSON) with the `rawBits` sidecar and the replay envelope, Slang
+   conformance and codec round-trip tests
    (including a failure that depends on two NaNs with different bits, replayed exactly), with
    conformance cases for array indexing through the generated index-helper calls (in and out of
    range), `z8`/`n8`/`u1` literals and a non-wrapped `u9` with their range checks, a wrapped
    `u8`/`u16` beside them, and signed Character intermediates such as `(~x) < x`.
 
-   **Status (2026-12-18).**
+   **Status (2026-12-20).**
    - **Done.** Step 1, the semantics runtime and its conformance test. Step 2, the generator: the
      portable types, recursive invariants (arsit extended too), lowering, predicates, the C++
      facade, diagnostics; closed after five Codex reviews.
-   - **Nearly done.** Step 3, predicate conformance against arsit (section 7) on four models, one of
-     them the acceptance model `GumboC/conform`. The acceptance model covers:
+   - **Done.** Step 3, predicate conformance against arsit (section 7) on four models, one of them the
+     acceptance model `GumboC/conform`. The acceptance model covers:
      - indexing in and out of range;
      - `z8`/`n8`/`u1` literals, and non-wrapped `z8`/`n8`/`u1`/`u9` arithmetic past its maximum,
        beside wrapped `u8`/`u16`;
@@ -1724,8 +1772,25 @@ the checks that read it.
      - a handler-only thread.
 
      The findings of Codex's two step-3 reviews are fixed.
-   - **Not started.** Step 4, the container JSON codec with `floatBits`, and the replay of a
-     failure that depends on two NaNs with different bits.
+   - **Done.** Step 4, the container codec and replay
+     (section 3, "Replay"), with a new codec model `GumboC/codec`:
+     - the descriptors, the codec interface and the sergen JSON backend: the layout byte for byte
+       against sergen's printer; a strict reader with 212 targeted cases; round trips, framing,
+       prefixes and mutation fuzz on five models under ASan and UBSan, and as C++17;
+     - conformance with sergen on the JVM on six models: C reads sergen's text, sergen reads C's, the
+       texts agree, whatever C accepts sergen reads alike, and each input sergen accepts that C
+       refuses is listed and asserted;
+     - the `rawBits` sidecar, a test-only exact CBOR backend (against RFC 8949's examples), and the
+       replay envelope with every rejection;
+     - the replay of failures that depend on bits sergen's JSON loses (two NaNs with different bits;
+       a negative and a signaling NaN; NaNs nested in records, arrays of records, arrays of arrays
+       and an event's record; two Characters outside Unicode; each predicate shape), through sergen
+       JSON and CBOR: in C the same verdict, clause and bits after the replay; on the JVM, through
+       sergen's parser and arsit's predicate, the canonical values and an inexact replay that the
+       sidecar announces; the record of a thread with same-shaped containers is refused.
+
+     Claude reviewed each piece, Codex the plan, steps 4b-4c and step 4d with these docs; all findings
+     are fixed. Milestone 1 is complete.
    - Everything is committed locally, unpushed.
 2. **C++ test mode** and the event and initialization fixes; dispatch operations; library split;
    test API. It starts by recording today's C++ sporadic dispatch (pending A and B; two arrivals
@@ -1847,7 +1912,7 @@ Also two discrepancies in the Microkit runtime monitor generated by
 | D9 | Python binding | generated CPython extension; ctypes/cffi; pybind11 over the C++ facade | generated extension |
 | D10 | Mixed Python/C/C++ systems | **decided:** in process; a Python harness drives native components through the extension. No cross-process fallback | — |
 | D11 | Schedule | ART slots; default one slot per thread per hyper-period in architecture order; user/model schedules; ART's any-event dispatch test and architecture-order initialization | as stated |
-| D12 | Replay fingerprint | model, contracts, semantics version, codec/schema version, schedule, configuration: a mismatch is rejected with a clear message. Component implementation identity (a hash of user sources) is printed and only warns, because replaying against changed code is the point of a regression test | as stated |
+| D12 | Replay fingerprint | model, contracts, semantics version, codec/schema version, schedule, configuration: a mismatch is rejected with a clear message. Component implementation identity (a hash of user sources) is printed and only warns, because replaying against changed code is the point of a regression test | as stated. **Built in milestone 1:** the envelope's version, the codec's id and version, each container's annotation hash (the backend's tags it uses), the thread, the predicate, and each container's root hash (SHA3-256 of its logical schema), checked before decoding; the rest in milestone 3 |
 | D13 | Mutation gating | report only; fail CI under a kill-rate threshold | report only at first |
 | D14 | Lax nodes in system tests | slot-scheduled callbacks (data latched on delivery; periodic events held until the slot; sporadic events snapshotted at slot start); immediate callbacks with a per-slot budget; strict only | slot-scheduled |
 | D15 | micro-ROS symbol collisions | localized relocatable objects + `<n>_test_api` tables, harness includes only the table header; component-qualified API names (breaks user code) | localized objects |
@@ -1855,7 +1920,7 @@ Also two discrepancies in the Microkit runtime monitor generated by
 | D17 | Isolation contract | fresh nodes + generated reset + user `test_reset()` hook; process per trial | fresh nodes + reset + hook |
 | D18 | Composed thread that does not dispatch at its slot, or completes when none of its transitions is enabled | skipped slot: no transition, the frame continues. Out-of-order completion: no transition and no checks, reported as `Composition_Out_Of_Order` (failing by default, or a warning); ignored silently; restrict compositions to periodic threads | no transition; out of order reported and failing by default |
 | D19 | micro-ROS message ownership and platform-provided types | by-value storage for fully described (model-defined) types, strings and unbounded arrays excluded with a diagnostic (strings stay unbounded, user decision), the recursive storage plan deferred until bounded fields exist; `USER INIT` untouched, every platform-provided type treated as not fully described, so no micro-ROS test build; read the native schema from the installed rosidl type description and validate the mirror against it recursively; user adapter hooks for undisclosed fields | by-value storage now, recursive storage plan deferred; String/unbounded-array ports and all platform-provided types disable the micro-ROS test build (C++/Python transport native messages instead); native schema later |
-| D20 | Exact float replay | `floatBits` beside sergen's container; narrow the replay guarantee to canonical NaNs | `floatBits` |
+| D20 | Exact replay of bits a format loses | a sidecar beside the payload, by value path; narrow the replay guarantee to canonical NaNs | **decided and built (milestone 1):** the format-neutral `rawBits` sidecar (NaN payloads, and Characters above U+10FFFF), per codec capability |
 | D21 | Non-wrapped integer types | checked `int64_t` with mathematical arithmetic and range checks, bitwise/shift rejected; reject all non-wrapped types (breaks array indexing) | checked, as stated |
 | D22 | Runtime monitoring shape | codegen option + latched node parameter (micro-ROS: compile-time default + runner argument), output capture with a last-value history, records queued to an in-process monitor thread (inline on micro-ROS), report only, obligation reported apart from inferred responsibility, log + JSON report topic (oversized micro-ROS reports as non-replayable notifications), predicate replay for replayable reports and execution replay with restored output history where eligible; inline checks everywhere; a separate monitor node receiving records | as stated |
 | D23 | Lax nodes under runtime monitoring | MutuallyExclusive callback group when monitoring is enabled, chosen at construction (Reentrant when disabled); MutuallyExclusive in every monitored build; not monitored; best-effort with possibly inconsistent snapshots | MutuallyExclusive when enabled |

@@ -88,8 +88,10 @@ object GumboCTypes {
     * name `hamr_<family>_...` could collide with one of them. */
   val runtimeFamilies: ISZ[String] = ISZ("s8", "s16", "s32", "s64", "u8", "u16", "u32", "u64", "c", "z",
     "nw", "f32", "f64", "to", "in", "asr32", "asr64", "utf8", "String", "gx",
-    // the codec runtime's and the descriptors' (hamr_desc.h, hamr_codec*.h, hamr_gumbox_desc.h)
-    "desc", "codec", "buffer", "sergen", "rawbits", "cbor", "fmt", "parse", "gumbox")
+    // the codec runtime's, the descriptors', the sidecar's and the envelope's (hamr_desc.h, hamr_codec*.h,
+    // hamr_gumbox_desc.h, hamr_rawbits.h, hamr_replay.h; GumboCCodecTest checks every header's names)
+    "desc", "field", "codec", "writer", "buffer", "sergen", "rawbits", "replay", "envelope", "cbor", "fmt", "parse",
+    "gumbox")
 
   /** The portable C name of a model type (in the profile). */
   @pure def cName(t: AadlType): String = {

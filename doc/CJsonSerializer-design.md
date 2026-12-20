@@ -1,5 +1,21 @@
 # C JSON Serializer/Deserializer Design: Generated No-Std JSON for Microkit Types
 
+> **Superseded (2026-12-20).** Milestone 1 of `CppPythonTestingAndMonitoring-design.md` built this
+> codec, differently: see its section 3, "Replay" ("The container codec"). What changed:
+> - one format-neutral, descriptor-driven runtime (`hamr_desc`, `hamr_codec`) with sergen JSON as its
+>   first backend, instead of a generated `to_json`/`from_json` pair per type;
+> - sergen's arrays are their datatype wrapper, a type-tagged object with a `value` sequence, not
+>   bare JSON arrays as below; enums are tagged objects whose `value` is the element's name;
+> - floats are written with 9/17 significant digits (exact on reading back), not Java's shortest text;
+>   NaN payloads and Characters above U+10FFFF, which the JSON cannot hold, travel in a `rawBits`
+>   sidecar;
+> - the reader is strict, with a recorded list of inputs sergen accepts and it refuses;
+> - no allocation once `hamr_codec_init()` has run (the float reader's C locale is made once).
+>
+> The use cases below (a monitor's serial stream to a host viewer, test-scheduler payloads,
+> diagnostics) stand, and the main design names them. The rest of this document is kept as written,
+> for its history.
+
 ## Problem
 
 Sireum's `sergen` tool generates Slang-based JSON serializers/deserializers for `@datatype`/`@record` types derived from AADL/SysML models. These work on the JVM side but have no counterpart for the C types generated for Microkit.
