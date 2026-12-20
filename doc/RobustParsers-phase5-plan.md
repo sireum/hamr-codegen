@@ -1,0 +1,171 @@
+# Robust parsers, Phase 5: AADL + GUMBO and the SysML adapter (plan)
+
+Requirements: `RobustParsers-requirements.md` §7.1 (AADL with GUMBO), §7.11 (SysML v2 adapter), §8 (integration,
+step 6 for `parseAadl`), §10 (criteria), §11 (Phase 5: criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9 for the
+SysML adapter). Inventory: `RobustParsers-phase0-gumbo-aadl-sysml-inventory.md` §B (AADL and GUMBO) and §C (SysML
+GUMBO), with its corrections 7–15.
+
+## Starting point
+
+- **AADL today.** The reporter's only AADL reader is `ReportUtil.parseAadl`, a line scanner (inventory §B.4). Its one
+  consumer, `MicrokitReporterPlugin` (the system report's component table), looks up each non-synthetic thread's
+  package, its implementation and type by name, their positions, and their `GUMBO` subclause positions. It reads no
+  `libraryAnnexes`. Positions are line-only, and links use only `uri#L<beginLine>`.
+- **AADL corpus.** 334 `.aadl` files in the test resources (287 packages, 47 property sets), about 105 GUMBO annexes
+  in 49 files, and the other annexes (RESOLUTE, AGREE, EMV2, …) whose bodies stay opaque. Constructs absent from the
+  corpus (modes, calls, `+=>`, …) get synthetic fixtures (inventory correction 10).
+- **An oracle exists.** 179 AIR instance models (`.slang/*_Instance.json`) were produced by OSATE from these models:
+  components, features, connections, properties, and GUMBO clauses (`GumboAST`), each with OSATE's position. They are
+  instance-level (only what the system instantiates), but every name and position in them is OSATE's.
+- **SysML.** hamr/sysml parses SysML v2 into `SysmlAst.TopUnit` (with GUMBO as `GclSubclause`/`GclLib`), with the
+  position conventions and acceptance gaps of inventory §C. 103 `.sysml` files, 35 with GUMBO, 79 annexes.
+- **Module layout.** hamr-codegen does not depend on hamr/sysml; hamr/sysml's front end depends on
+  hamr-codegen-shared. A SysML adapter that consumes `TopUnit` therefore cannot live in hamr-codegen.
+- **Shared infrastructure** from Phases 1–4: `SourceText` (code points, lines, columns), `Span`, `Region`,
+  `ParserLimits`, `CommentMeta` (markers, placeholders, edit-policy headers), `ChainIndex`/`SpanTree` lookups, and the
+  GUMBO clause model of the Rust index (`GumboKind`, `GumboId`).
+
+## Compatibility matrix (AADL, `parseAadl` → `Map[String, ModelPackageReport]`)
+
+What the consumer reads, and what the projection from the new index must give (quirks: inventory §B.4).
+
+| # | Value | Today | Projection |
+|---|---|---|---|
+| A1 | package name → `ModelPackageReport` | the name after `package ` on any line; one package per file, else an `assert` halts | Equal for files the old scanner handles; no halt |
+| A2 | component name → `ModelComponentReport` (thread type and implementation, the consumer's lookups) | lower-case `system`/`thread`/`data` headers only | Equal names for those; components of every category and spelling added (C: allowed additions) |
+| A3 | `ModelComponentReport.pos` | 1-based line, beginning one line before the header, ending at the `end <name>` line (first line *containing* it); columns, offset, length 0; uri relative to the report dir | Decision DA1 |
+| A4 | `annexSubclauses("GUMBO")` | exact `annex GUMBO` only; ends at the next line containing `**};`, which can be a later non-GUMBO annex's | Decision DA2 |
+| A5 | `libraryAnnexes` | one global accumulating map (the last library seen so far in walk order) | Not consumed: the projection gives each package its own libraries; listed, not compared |
+| A6 | iteration order | `Map` insertion order from an unsorted walk | The consumer looks up by name only; not compared |
+
+## Decisions for the owner
+
+- **DA1 (positions, A3).** (a) The projection reproduces the old positions, line-only, computed from the index: the
+  component's begin line is one line before its header, as today, and its end the `end` line. Reports stay as they
+  are. (b) The projection corrects the begin line to the header's own line (a reviewed behavioral correction: every
+  component link in the reports moves down one line; expected outputs change and need your review). Recommendation:
+  (a) now, like DC1 for C; (b) can be proposed at the switch-over (Phase 9).
+- **DA2 (GUMBO subclauses, A4).** (a) Reproduce the quirks (only exact `GUMBO`; the end at the next `**};` even if it
+  is another annex's). (b) Corrections: annex names compared case-insensitively (`Gumbo` and `gumbo` occur), the end
+  at the GUMBO annex's own `**};`. Recommendation: (b): no MicrokitTests model is affected by either quirk as far as
+  the inventory shows, and the parity test would list every affected file by category; if a report changes, you
+  review it first.
+- **DA3 (oracle for criterion 2/4).** (a) The AIR instance models: compare every component, feature, connection,
+  property owner, and GUMBO clause (id, kind, owner, expression span) that AIR has with the index, by name and line
+  (AIR keeps OSATE's positions), and list what AIR lacks (uninstantiated classifiers) as unchecked by the oracle;
+  fixtures cover those. (b) Run OSATE headless (phantom) over the models to dump its declaration AST: complete, but a
+  heavy setup this environment does not have. Recommendation: (a).
+- **DA4 (selector).** As D4 and DC3: `org.sireum.hamr.codegen.parsers.aadl` (or `HAMR_AADL_PARSER`), values `legacy`
+  (default) and `robust`; the robust path adds a report note.
+- **DA5 (SysML adapter home).** (a) The GUMBO structure parser, with its host dialect as a parameter, in
+  hamr-codegen-shared (the AADL parser uses it too); the SysML adapter (span normalization, the acceptance wrapper,
+  the index) and its tests in hamr/sysml's front end; the lexer-error listener as a small change to hamr/sysml's
+  `SysMLParser_Ext` (inventory §C.1). Commits in the hamr/sysml repository as well. (b) Keep everything in
+  hamr-codegen by adding a hamr-codegen → hamr-sysml dependency (it would reverse today's direction and create a
+  cycle). Recommendation: (a).
+
+## Steps
+
+0. **Inventory refresh:** recount the AADL and SysML corpora at the current revisions; pin `Gumbo.xtext` and the
+   SysML grammar revisions the parsers follow.
+1. **AADL lexer:** case-insensitive keywords with the original spelling kept, `--` comments, strings scanned before
+   comments, `::` names and `.` implementation names, annex bodies `{** … **}` as raw spans; lossless tokens and trivia
+   (criterion 6), markers through `CommentMeta`.
+2. **AADL declarations and index:** packages (`public`/`private`, `with`, `renames`), property sets, every classifier
+   category (multi-word ones included), `extends` with prototype bindings, `refined to`, feature group types (members,
+   `extends`, `inverse of` at both levels), features, subcomponents (arrays), connections, flows, modes, calls,
+   property associations (value spans opaque), annex subclauses and libraries; recovery to the next declaration or
+   section; the §7.1 lookups with candidates.
+3. **GUMBO structure parser (AADL dialect):** sections in order, `modifies`, `infoflow`, `cases`/`compute_cases`,
+   `handle`, `monitor` with `alert`, compositions (properties, bindings, aliases, schema), state variables and
+   `functions` names; every clause with kind, id and span, descriptor span, owner, and its payload; expressions as
+   balanced token spans; GUMBO keywords contextual to the annex. The dialect (comments, keyword case) is a parameter.
+4. **Position spot checks (criterion 7)** for AADL and GUMBO, including case-insensitivity, feature group types and
+   `inverse of` (synthetic at type level), multi-line descriptors and descriptors containing `--`, and every clause kind.
+   Codex review of steps 0–4.
+5. **Recovery and limits (criteria 1, 3, 6, 9):** seeded fuzz, damage inside and outside the envelope, token grids,
+   round trip with Unicode and NUL, nesting limits, scaling.
+6. **Corpus and oracle (criteria 2, 4; DA3):** every `.aadl` file of the resources and of INSPECTA-models with zero
+   errors and the regions counted; the AIR comparison.
+7. **AADL integration (criterion 5; DA1, DA2, DA4):** the projection onto `ModelPackageReport` by the matrix, the
+   selector and robust path, guarded lookups in the consumer (its `.get`s and `assert`), a parity test against
+   `parseAadl` on the corpus with categories, MicrokitTests with both readers.
+8. **SysML adapter (DA5):** the GUMBO parser's SysML dialect (`//` and `//* … */` comments, case-sensitive keywords,
+   KerML expressions as opaque spans, the `library` keyword); span normalization (1-based columns, ends at the last
+   token's end with a minimal SysML lexer, the conventions of inventory correction 13); the acceptance wrapper (a fresh
+   reporter, lexer errors to the reporter, halts and exceptions to a diagnostic); the index and lookups; criterion 2 on
+   the AST (files accepted, nodes indexed, annexes re-scanned, nodes without positions), 4, 7, and 9. Codex review of
+   steps 5–8.
+9. **Documentation of the limitations, the recorded run, and closing** as in Phase 4.
+
+Exit criterion (§11): criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9 for the SysML adapter.
+
+**Decided (owner, 2026-12-20):**
+- DA1 (b): the projection's component positions begin at the header's own line (a reviewed correction: report links
+  move down one line; expected outputs change only after the owner's review).
+- DA2 (b): GUMBO annex names compared case-insensitively, a subclause ends at its own `**};`.
+- DA3 (b) if possible: an oracle from OSATE's own declaration model, dumped by a standalone program on the installed
+  OSATE's jars (Xtext standalone setup for AADL and GUMBO, no Eclipse workbench; kept in the review archive). If it
+  cannot be made to work, the owner is asked before falling back to (a), the AIR instance models.
+- DA4: the selector `org.sireum.hamr.codegen.parsers.aadl` / `HAMR_AADL_PARSER`, default `legacy`.
+- DA5 (c): the SysML adapter in a separate small module of hamr/sysml (depending only on `hamr-sysml-parser` and
+  `hamr-codegen-shared`, with its own tests), kept apart from the front end; the GUMBO structure parser in
+  hamr-codegen-shared; the lexer-error listener in hamr/sysml's `SysMLParser_Ext`. The owner approves the hamr/sysml
+  commits separately.
+
+## Progress
+
+- 2026-12-20: plan drafted; DA1–DA5 decided.
+- **Step 0 (2026-12-20).** Corpus at the current revisions (test resources; INSPECTA-models is a directory there):
+  334 `.aadl` files with 262 annexes (outside comments; 272 with the commented-out ones), GUMBO in 49 files; 112 `.sysml` files, 43 with GUMBO (the
+  inventory had 103 and 35). **DA3 (b) is feasible:** a standalone program (`phase5-tools/osate-dump/` in the review
+  archive) loads `.aadl` files with OSATE's own Xtext setup (`Aadl2StandaloneSetup`, no workbench) on the installed
+  OSATE's jars and dumps each declaration with its node offset, length, and line; GUMBO annexes are parsed with
+  `GumboStandaloneSetup` from their entry rules (`GumboSubclause`, `AnnexLibrary`). Versions: the installed OSATE core
+  is the pinned 2.17.0; its GUMBO plugin (`1.2026.3261303`) predates the pin and lacks compositions, `monitor`, and
+  the temporal operators, so the dump puts the local aadl-gumbo build (`~/devel/sireum/osate-plugin/aadl-gumbo`,
+  grammar at `76a647a`, the revision the pin was taken to be built from; classes compiled after it) ahead of it. With
+  it, `Isolette.aadl` (compositions) parses without errors. The HAMR osate plugin is not needed for parsing.
+- **Step 1 (2026-12-20, uncommitted).** `AadlLexer` (shared, `parsers/aadl`): identifiers with their spelling and a
+  case-folded `lower`, numbers (separators, fractions, exponents, based numerals), strings scanned before comments
+  (multi-line, `\` escapes), `--` comments, annex bodies `{** … **}` as one raw token, the AADL punctuators, unknown
+  characters reported as trivia; markers through `CommentMeta`. All 334 corpus files lex without an error and
+  round-trip exactly (138,445 tokens, 262 annex bodies).
+- **Step 2, first pass (2026-12-20, uncommitted).** `AadlIndex` (symbols with name, case-folded name, name,
+  declaration, and header spans, owner, section, category, classifier, `extends`, `inverse of`, `refined to`, detail
+  text, opaque value spans; case-insensitive lookups `packageNamed`, `component`, `implementation`,
+  `featureGroupType`, `features`, `feature`, `subcomponents`, `connections`, `properties`, `annex`, `symbolAt`) and
+  `AadlSyntax` (packages, property sets, every classifier category, all sections, inline property lists, call
+  sequences, modes and transitions, annex subclauses and libraries; recovery to `;`, a section keyword, or `end`; no
+  recursion but call sequences; linear). Over the 334 corpus files: 287 packages, 47 property sets, 1,701 component
+  types, 1,383 implementations, 17 feature group types, 3,115 features, 1,999 subcomponents, 2,392 connections, 354
+  flows, 3,126 property associations, 219 annex subclauses and 43 libraries, in 0.7 s; one file reports an error,
+  `CmasiLineSearchTaskService.aadl`, whose package ends with another package's name (`end CmasiLineSearchTask_Pkg;`),
+  to be checked against OSATE.
+- **Step 3, first pass (2026-12-20, uncommitted).** `GumboLexer` and `GumboSyntax` (shared, `parsers/gumbo`), with
+  the host dialect as a parameter (AADL: `--` comments, keywords in any case; SysML: `//` and `//* … */` comments, a
+  plain `/* */` an error, case-sensitive keywords, `'…'` names). Every section in the grammar's order (out of order or
+  repeated: reported), every clause kind with its id and id span, descriptor span, owner, and payload (predicate
+  spans; a case's optional assume and its guarantee; infoflow endpoints; an alert's guarantee and port; a property's
+  parents and `abstract`; bindings with their points; aliases with their paths; the schema as text; `modifies`
+  lists; state variables with their types; functions with signatures, contracts (`reads`, `assume`, `modifies`,
+  `guarantee`) and bodies); contextual keywords; recovery to `;` or the next clause or section; no recursion. The AADL
+  index reads every annex named GUMBO in any case (`gumbo`, `gumboOf`, `gumboClause(owner, id)`). Corpus: every GUMBO
+  annex parses without an error; 219 sections, 239 functions, 43 state variables, 34 invariants, 75 assumes, 315
+  guarantees, 113 cases, 12 handlers, 10 infoflows, 8 alerts, 25 `modifies`, 3 compositions with their 40 aliases, 3
+  schemas, 25 properties, and 58 bindings, matching the inventory's counts (descriptor counts within 2–3 of its regex
+  estimates).
+- **Step 4 (2026-12-20, uncommitted).** `AadlParserUnitTest` (5 fixtures): the lexer (case, strings before comments,
+  raw annex bodies, based numerals, lossless with Unicode and NUL); every declaration kind with its spans and payload
+  (`with`, `renames`, feature group types with `inverse of` at type level, synthetic, and at feature level, every
+  category including multi-word ones, features of every kind with inline properties, flows, calls, `extends` with
+  prototype bindings, arrays, `->` and `<->` connections, end-to-end flows, modes and transitions, `+=>` and `in modes`,
+  property types, definitions, and constants, annexes in any case), the case-insensitive lookups, `symbolAt`, a
+  classifier's header line (DA1), and a GUMBO keyword (`on`) as an AADL identifier; GUMBO in the AADL dialect (every
+  section and clause kind, ids and spans, a multi-line descriptor containing `--`, payloads, ids in any case) and the
+  SysML dialect (comments, the plain `/* */` error, case-sensitive keywords, unrestricted names and KerML expressions
+  opaque, `library`); recovery (an `Error` item and the items after it, a classifier missing its `end`, a damaged GUMBO
+  clause). Fixes from them: a unit start counts only first on its line (`in data port` inside an item is no classifier
+  start), and a property's `in modes` tail is not a `modes` section. A mismatched `end` name is a warning, as in OSATE
+  (its grammar accepts it; its validator flags it): the corpus now has no error. Type check clean; the class passes
+  under proyek.
