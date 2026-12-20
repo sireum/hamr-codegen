@@ -29,6 +29,11 @@ import org.sireum.message.{Position, Reporter}
 // library functions are rejected until the library specs move into `data_inv` (plan step 8), so
 // `data_inv` never depends on a library crate.  Exec checkers come with GUMBOX (plan step 5), in a
 // separate `data_inv_exec` crate.  Nothing consumes the predicates until the contracts (step 3).
+//
+// Plan step 2: for every type with a D-Inv, `lemma_<T>_witness_inv` proves that `data`'s witness
+// default `<T>_WITNESS` (GumboRustWitness) satisfies it.  The lemma first calls the lemmas of the
+// witnesses the value uses and, for a candidate witness, the developer's editable
+// `lemma_<T>_witness_hint` (in `src/<module>/<T>.witness_hint.rs`, never overwritten).
 object GumboRustDataInv {
 
   val crateName: String = "data_inv"
@@ -47,7 +52,10 @@ object GumboRustDataInv {
                           // T's own clause predicates, in clause order
                           val clausePredicates: ISZ[String],
                           // whether D_Inv_<T>_spec (and D_Inv_Guard_<T>_spec) exist
-                          val hasDInv: B)
+                          val hasDInv: B,
+                          // data's witness default (qualified, e.g. Isolette_Data_Model::Temp_i_WITNESS),
+                          // proved by lemma_<T>_witness_inv; set iff hasDInv
+                          val witness: Option[String])
 
   @datatype class DataInvStore(val types: HashSMap[String, TypeInv]) extends StoreValue
 
@@ -60,6 +68,47 @@ object GumboRustDataInv {
 
   @strictpure def clausePredicateName(simpleTypeName: String, clauseId: String): String =
     s"${simpleTypeName}_${clauseId}_spec"
+
+  @strictpure def witnessLemmaName(simpleTypeName: String): String = s"lemma_${simpleTypeName}_witness_inv"
+
+  @strictpure def witnessHintName(simpleTypeName: String): String = s"lemma_${simpleTypeName}_witness_hint"
+
+  // The Makefile of a spec/proof library crate (data_inv, and data when it has witness
+  // defaults): `make verus` verifies `what`; `make check` builds with plain cargo (spec and proof
+  // functions are erased there)
+  @pure def verusCrateMakefile(crate: String, what: String): ST = {
+    return (
+      st"""${CommentTemplate.doNotEditComment_hash}
+          |
+          |# `make verus` verifies $what; `make check` builds the crate with
+          |# plain cargo (spec and proof functions are erased there).
+          |
+          |ENV_VARS = RUSTC_BOOTSTRAP=1
+          |
+          |CARGO_FLAGS = -Z build-std=core,alloc,compiler_builtins \
+          |              -Z build-std-features=compiler-builtins-mem \
+          |              --target aarch64-unknown-none
+          |
+          |${RustUtil.cargoVerusOptsMakeVar}
+          |
+          |${RustUtil.smtOptsMakeVar}
+          |
+          |${RustUtil.verusFreshMakeVar(crate)}
+          |
+          |.PHONY: verus
+          |verus:
+          |${TAB}$$(VERUS_FRESH)
+          |${TAB}$$(ENV_VARS) cargo-verus verify $$(CARGO_VERUS_OPTS) $$(CARGO_FLAGS) -- $$(SMT_OPTS)
+          |
+          |.PHONY: check
+          |check:
+          |${TAB}$$(ENV_VARS) cargo check $$(CARGO_FLAGS)
+          |
+          |.PHONY: clean
+          |clean:
+          |${TAB}cargo clean
+          |""")
+  }
 
   @pure def gclInfo(t: AadlType, symbolTable: SymbolTable): Option[GclAnnexClauseInfo] = {
     symbolTable.annexClauseInfos.get(ISZ(t.name)) match {
@@ -117,6 +166,14 @@ object GumboRustDataInv {
     var infos: HashSMap[String, TypeInv] = HashSMap.empty
     // the predicates of each data_inv module, in generation order (dependencies first)
     var moduleItems: HashSMap[String, ISZ[ST]] = HashSMap.empty
+    // the editable witness-hint files each module includes, and their resources
+    var moduleHints: HashSMap[String, ISZ[String]] = HashSMap.empty
+    var hintResources: ISZ[Resource] = ISZ()
+
+    val witnesses: HashSMap[String, GumboRustWitness.Witness] = GumboRustWitness.getWitnesses(store) match {
+      case Some(ws) => ws.witnesses
+      case _ => HashSMap.empty
+    }
 
     // the generated function names of each module, and what each one is for: the names follow
     // the design (`<T>_<clause>_spec`, `D_Inv_<T>_spec`, `D_Inv_Guard_<T>_spec`), and valid type
@@ -159,7 +216,7 @@ object GumboRustDataInv {
       val module: String = if (np.qualifiedRustNameS.size >= 2) np.qualifiedRustNameS(0) else ""
       var info = TypeInv(
         aadlTypeName = t.name, module = module, rustTypeName = np.qualifiedRustName,
-        clausePredicates = ISZ(), hasDInv = F)
+        clausePredicates = ISZ(), hasDInv = F, witness = None())
 
       t match {
         case r: RecordType =>
@@ -178,6 +235,7 @@ object GumboRustDataInv {
             val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
             claimAggregates(t, info)
             addItems(module, (for (c <- clauses) yield c._2) :+ dInvItems(info, ownConjuncts ++ fieldConjuncts))
+            info = witnessLemma(t, info)
           }
 
         case a: ArrayType =>
@@ -200,6 +258,7 @@ object GumboRustDataInv {
             val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
             claimAggregates(t, info)
             addItems(module, (for (c <- clauses) yield c._2) :+ dInvItems(info, ownConjuncts ++ conjuncts))
+            info = witnessLemma(t, info)
           }
 
         case _ =>
@@ -207,6 +266,71 @@ object GumboRustDataInv {
       }
       infos = infos + t.name ~> info
       return info
+    }
+
+    // lemma_<T>_witness_inv, and for a candidate witness the editable hint it calls
+    @pure def witnessLemma(t: AadlType, info: TypeInv): TypeInv = {
+      witnesses.get(t.name) match {
+        case Some(w) =>
+          val simple = simpleName(info)
+          val pos: Option[Position] = t.container match {
+            case Some(c) => c.identifier.pos
+            case _ => None()
+          }
+          claim(info.module, witnessLemmaName(simple), s"the witness lemma of ${t.name}", pos)
+          var calls: ISZ[ST] = ISZ()
+          for (n <- w.nestedWitnesses) {
+            infos.get(n) match {
+              case Some(ni) => calls = calls :+ st"${qualified(ni, witnessLemmaName(simpleName(ni)))}();"
+              case _ => halt(s"Infeasible: no data_inv entry for $n, whose witness ${t.name}'s uses")
+            }
+          }
+          if (!w.solved) {
+            claim(info.module, witnessHintName(simple), s"the witness hint of ${t.name}", pos)
+            calls = calls :+ st"${witnessHintName(simple)}();"
+            val hintFile = s"$simple.witness_hint.rs"
+            val existing: ISZ[String] = moduleHints.get(info.module) match {
+              case Some(hs) => hs
+              case _ => ISZ()
+            }
+            moduleHints = moduleHints + info.module ~> (existing :+ hintFile)
+            hintResources = hintResources :+ ResourceUtil.createResourceH(
+              path = s"${options.sel4OutputDir.get}/crates/$crateName/src/${info.module}/$hintFile",
+              content =
+                st"""${CommentTemplate.safeToEditComment_slash}
+                    |
+                    |// Proof help for lemma_${simple}_witness_inv, which proves that data's candidate
+                    |// witness ${w.qualifiedConstName} (in its editable ${simple}.witness.rs) satisfies
+                    |// ${dInvName(simple)}.  That lemma calls this one first: add `ensures` clauses
+                    |// and their proof here if Verus needs help.  Written once, never overwritten.
+                    |
+                    |verus! {
+                    |
+                    |  pub proof fn ${witnessHintName(simple)}()
+                    |  {
+                    |  }
+                    |
+                    |}
+                    |""",
+              overwrite = F, isDatatype = T)
+          }
+          val body: ST = if (calls.isEmpty) st"" else st"${(calls, "\n")}"
+          addItems(info.module, ISZ(
+            st"""// the witness default of ${info.aadlTypeName} satisfies its D-Inv
+                |pub proof fn ${witnessLemmaName(simple)}()
+                |  ensures ${dInvName(simple)}(data::${w.qualifiedConstName}),
+                |{
+                |  $body
+                |}"""))
+          return info(witness = Some(w.qualifiedConstName))
+        case _ =>
+          // only when its derivation failed, which was reported
+          if (!reporter.hasError) {
+            reporter.error(None(), MicrokitCodegen.toolName,
+              s"Internal error: ${t.name} has a data invariant but no witness default")
+          }
+          return info
+      }
     }
 
     @pure def claimAggregates(t: AadlType, info: TypeInv): Unit = {
@@ -302,7 +426,20 @@ object GumboRustDataInv {
     val rootDir = s"${options.sel4OutputDir.get}/crates/$crateName"
     var resources: ISZ[Resource] = ISZ()
 
+    resources = resources ++ hintResources
+
     for (m <- moduleItems.entries) {
+      val hints: ISZ[ST] = moduleHints.get(m._1) match {
+        case Some(hs) => for (h <- hs) yield st"""include!("${m._1}/$h");"""
+        case _ => ISZ()
+      }
+      val hintIncludes: Option[ST] =
+        if (hints.isEmpty) None()
+        else Some(
+          st"""
+              |// the editable proof hints of the candidate witnesses
+              |${(hints, "\n")}
+              |""")
       val content =
         st"""${CommentTemplate.doNotEditComment_slash}
             |
@@ -314,7 +451,7 @@ object GumboRustDataInv {
             |  ${(m._2, "\n\n")}
             |
             |}
-            |"""
+            |$hintIncludes"""
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/${m._1}.rs", content, T)
     }
 
@@ -359,38 +496,8 @@ object GumboRustDataInv {
     }
 
     { // Makefile: the system `verus` target runs `make -C crates/data_inv verus`
-      val content =
-        st"""${CommentTemplate.doNotEditComment_hash}
-            |
-            |# `make verus` verifies the data-invariant predicates; `make check` builds them with
-            |# plain cargo (spec functions are erased there).
-            |
-            |ENV_VARS = RUSTC_BOOTSTRAP=1
-            |
-            |CARGO_FLAGS = -Z build-std=core,alloc,compiler_builtins \
-            |              -Z build-std-features=compiler-builtins-mem \
-            |              --target aarch64-unknown-none
-            |
-            |${RustUtil.cargoVerusOptsMakeVar}
-            |
-            |${RustUtil.smtOptsMakeVar}
-            |
-            |${RustUtil.verusFreshMakeVar(crateName)}
-            |
-            |.PHONY: verus
-            |verus:
-            |${TAB}$$(VERUS_FRESH)
-            |${TAB}$$(ENV_VARS) cargo-verus verify $$(CARGO_VERUS_OPTS) $$(CARGO_FLAGS) -- $$(SMT_OPTS)
-            |
-            |.PHONY: check
-            |check:
-            |${TAB}$$(ENV_VARS) cargo check $$(CARGO_FLAGS)
-            |
-            |.PHONY: clean
-            |clean:
-            |${TAB}cargo clean
-            |"""
-      resources = resources :+ ResourceUtil.createResource(s"$rootDir/Makefile", content, T)
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/Makefile",
+        verusCrateMakefile(crateName, "the data-invariant predicates and the witness lemmas"), T)
     }
 
     return (localStore, resources, T)

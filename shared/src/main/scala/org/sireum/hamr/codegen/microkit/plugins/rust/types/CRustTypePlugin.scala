@@ -10,6 +10,8 @@ import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types._
 import org.sireum.hamr.codegen.common.util.HamrCli.CodegenHamrPlatform
 import org.sireum.hamr.codegen.common.util.{HamrCli, ResourceUtil}
+import org.sireum.hamr.codegen.microkit.MicrokitCodegen
+import org.sireum.hamr.codegen.microkit.plugins.gumbo.{GumboRustDataInv, GumboRustPlugin, GumboRustWitness}
 import org.sireum.hamr.codegen.microkit.plugins.linters.MicrokitLinterPlugin
 import org.sireum.hamr.codegen.microkit.plugins.{MicrokitFinalizePlugin, MicrokitPlugin, MicrokitTypePlugin}
 import org.sireum.hamr.codegen.microkit.rust.Visibility
@@ -60,13 +62,26 @@ object CRustTypePlugin {
   @pure def getRepresentativeType(aadlType: AadlType): AadlType
 
   @pure def rustTypeDefs: HashSMap[String, ISZ[RAST.Item]]
+
+  // The qualified witness constant of a type with a data invariant (`data`'s
+  // `<Pkg>::<T>_WITNESS`, GumboVerusInvariants-design.md §4.2a), which every default value of
+  // the type must use; None for the others
+  @pure def witnessConstOpt(aadlType: AadlType): Option[String] = {
+    return None()
+  }
 }
 
 @datatype class DefaultCRustTypeProvider(val rustTypeDefs: HashSMap[String, ISZ[RAST.Item]],
 
                                          // use getTypeNameProvider rather than the following fields
                                          val PRIVATE_typeNameProvider: Map[String, CRustTypeNameProvider],
-                                         val PRIVATE_substitutions: Map[String, AadlType]) extends CRustTypeProvider {
+                                         val PRIVATE_substitutions: Map[String, AadlType],
+                                         // AADL type name ~> qualified witness constant
+                                         val PRIVATE_witnesses: Map[String, String]) extends CRustTypeProvider {
+
+  @pure override def witnessConstOpt(aadlType: AadlType): Option[String] = {
+    return PRIVATE_witnesses.get(getRepresentativeType(aadlType).name)
+  }
 
   @pure override def getRepresentativeType(aadlType: AadlType): AadlType = {
     return PRIVATE_substitutions.getOrElse(aadlType.name, aadlType)
@@ -118,12 +133,32 @@ object CRustTypePlugin {
       MicrokitTypeUtil.eventPortTypeName ~> getTypeNameProvider(MicrokitTypeUtil.eventPortType, touchedTypes.substitutionTypeMap, reporter) +
       MicrokitTypeUtil.eventPortType.name ~> getTypeNameProvider(MicrokitTypeUtil.eventPortType, touchedTypes.substitutionTypeMap, reporter)
 
+    // Witness defaults of the types with data invariants (plan step 2), only when the GUMBO Rust
+    // plugin is integrating contracts (its init recorded the datatypes with contracts, and ran
+    // the float lint): that plugin generates data_inv, whose lemmas prove the witnesses
+    val witnesses: GumboRustWitness.WitnessStore =
+      if (store.contains(GumboRustPlugin.KEY_dwc))
+        GumboRustWitness.derive(
+          touchedTypes = touchedTypes.orderedDependencies,
+          types = types,
+          symbolTable = symbolTable,
+          substitutions = touchedTypes.substitutionTypeMap,
+          nameProviders = typeNameProvider,
+          reporter = reporter)
+      else GumboRustWitness.WitnessStore(HashSMap.empty)
+
     val rustItems = HashSMap.empty[String, ISZ[RAST.Item]] ++ (
       for (aadlTypeName <- touchedTypes.orderedDependencies if !TypeUtil.isBaseTypeS(aadlTypeName) || TypeUtil.isBaseTypesStringS(aadlTypeName)) yield
-        aadlTypeName ~> getRustItems(types.typeMap.get(aadlTypeName).get, options, typeNameProvider, touchedTypes.substitutionTypeMap))
+        aadlTypeName ~> getRustItems(types.typeMap.get(aadlTypeName).get, options, typeNameProvider, touchedTypes.substitutionTypeMap, witnesses.witnesses))
 
-    val ret = DefaultCRustTypeProvider(rustItems, typeNameProvider, touchedTypes.substitutionTypeMap)
-    return (CRustTypePlugin.putCRustTypeProvider(ret, store), resources)
+    val witnessConsts: Map[String, String] = Map.empty[String, String] ++
+      (for (w <- witnesses.witnesses.values) yield w.aadlTypeName ~> w.qualifiedConstName)
+    val ret = DefaultCRustTypeProvider(
+      rustTypeDefs = rustItems,
+      PRIVATE_typeNameProvider = typeNameProvider,
+      PRIVATE_substitutions = touchedTypes.substitutionTypeMap,
+      PRIVATE_witnesses = witnessConsts)
+    return (CRustTypePlugin.putCRustTypeProvider(ret, GumboRustWitness.putWitnesses(witnesses, store)), resources)
   }
 
   @pure override def finalizeMicrokit(model: Aadl, options: HamrCli.CodegenOption, types: AadlTypes, symbolTable: SymbolTable, store: Store, reporter: Reporter): (Store, ISZ[Resource]) = {
@@ -135,6 +170,11 @@ object CRustTypePlugin {
 
     val rootDataDir = CRustTypePlugin.dataDirectory(options)
     val rootDataSrcDir = s"$rootDataDir/src"
+
+    val witnesses: HashSMap[String, GumboRustWitness.Witness] = GumboRustWitness.getWitnesses(store) match {
+      case Some(ws) => ws.witnesses
+      case _ => HashSMap.empty
+    }
 
       var modIncludes: Map[IdPath, ISZ[ST]] = Map.empty
       for(e <- typeProvider.rustTypeDefs.entries) {
@@ -150,6 +190,53 @@ object CRustTypePlugin {
         modIncludes = modIncludes +
           nameProvider.packageRustNames ~> (
             modIncludes.getOrElse(nameProvider.packageRustNames, ISZ()) :+ st"""include!("$fname");""")
+
+        // a candidate witness lives in an editable file, written once and never overwritten.  A
+        // dot can't occur in a type's file name, so no type's file can collide with it (Codex
+        // step 2 review)
+        witnesses.get(typeProvider.getRepresentativeType(types.typeMap.get(e._1).get).name) match {
+          case Some(w) if !w.solved =>
+            val wname = s"${nameProvider.simpleRustName}.witness.rs"
+            val wcontent =
+              st"""${CommentTemplate.safeToEditComment_slash}
+                  |
+                  |// The witness default of ${w.aadlTypeName}: a value that satisfies its data invariant.
+                  |// HAMR could not derive it from every clause (${(w.unrecognized, ", ")}), so it wrote this
+                  |// candidate once and never overwrites it: edit the value if data_inv's
+                  |// lemma_${nameProvider.simpleRustName}_witness_inv fails (`make verus` in crates/data_inv).
+                  |// If the lemma needs proof help, add it to lemma_${nameProvider.simpleRustName}_witness_hint in
+                  |// data_inv's ${nameProvider.simpleRustName}.witness_hint.rs.
+                  |
+                  |verus! {
+                  |
+                  |  pub const ${w.constName}: ${nameProvider.simpleRustName} = ${w.literal};
+                  |
+                  |}
+                  |"""
+            resources = resources :+ ResourceUtil.createResourceH(
+              path = st"$rootDataSrcDir/${(nameProvider.packageRustNames, "/")}/$wname".render,
+              content = wcontent, overwrite = F, isDatatype = T)
+            modIncludes = modIncludes +
+              nameProvider.packageRustNames ~> (
+                modIncludes.getOrElse(nameProvider.packageRustNames, ISZ()) :+ st"""include!("$wname");""")
+          case _ =>
+        }
+      }
+
+      // every witness must be proved: data_inv (GumboRustPlugin) has a lemma for each one
+      if (witnesses.nonEmpty) {
+        val lemmas: HashSMap[String, GumboRustDataInv.TypeInv] = GumboRustDataInv.getDataInv(store) match {
+          case Some(d) => d.types
+          case _ => HashSMap.empty
+        }
+        for (w <- witnesses.values) {
+          lemmas.get(w.aadlTypeName) match {
+            case Some(ti) if ti.witness == Some(w.qualifiedConstName) =>
+            case _ =>
+              reporter.error(w.posOpt, MicrokitCodegen.toolName,
+                s"Internal error: the witness default of ${w.aadlTypeName} has no lemma in data_inv to prove it")
+          }
+        }
       }
 
       for(p <- modIncludes.entries) { // src/data/<package>/mod.rs
@@ -245,6 +332,11 @@ object CRustTypePlugin {
       resources = resources :+ ResourceUtil.createResourceH(path = rusttoolchain, content = content, overwrite = F, isDatatype = T)
     }
 
+    if (witnesses.nonEmpty) { // Makefile: verifies the witness Defaults' `ensures` (plan step 2)
+      resources = resources :+ ResourceUtil.createResource(s"$rootDataDir/Makefile",
+        GumboRustDataInv.verusCrateMakefile("data", "the witness defaults' Default impls"), T)
+    }
+
     return (store + s"FINALIZED_$name" ~> BoolValue(true), resources)
   }
 
@@ -263,7 +355,9 @@ object CRustTypePlugin {
   @pure def getRustItems(aadlType: AadlType,
                          options: HamrCli.CodegenOption,
                          typeNameProvider: Map[String, CRustTypeNameProvider],
-                         substitutions: Map[String, AadlType]): ISZ[RAST.Item] = {
+                         substitutions: Map[String, AadlType],
+                         // the witness defaults of the types with data invariants, by AADL type name
+                         witnesses: HashSMap[String, GumboRustWitness.Witness]): ISZ[RAST.Item] = {
     @pure def getTypeSimpleName(a: AadlType): String = {
       return typeNameProvider.get(substitutions.getOrElse(a.name, a).name).get.simpleRustName
     }
@@ -280,7 +374,11 @@ object CRustTypePlugin {
           val dim0 = CRustTypePlugin.getArrayDimName(np, 0)
           val baseTypeDefault = getCRustTypeDefaultValue(at.baseType)
           val dimConst = st"${(ops.ISZOps(np.qualifiedRustNameS).dropRight(1), "::")}".render
-          return s"[$baseTypeDefault; $dimConst::$dim0]"
+          // an array with a D-Inv is an alias, with no Default of its own to return its witness
+          witnesses.get(at.name) match {
+            case Some(_) => return s"${np.qualifiedRustName}_default()"
+            case _ => return s"[$baseTypeDefault; $dimConst::$dim0]"
+          }
         case _ => return s"${typeNameProvider.get(a.name).get.qualifiedRustName}::default()"
       }
     }
@@ -388,7 +486,41 @@ object CRustTypePlugin {
     for (u <- uses.elements) {
       ret = ret :+ RAST.Use(ISZ(), u)
     }
-    if (implBody.nonEmpty) {
+
+    // the witness default (plan step 2): the constant (unless it is a candidate, kept in the
+    // editable <T>.witness.rs), and a Default that returns it
+    val witnessOpt = witnesses.get(substituteType.name)
+    witnessOpt match {
+      case Some(w) =>
+        if (w.solved) {
+          inVerusItems = inVerusItems :+ RAST.ItemST(
+            st"""// A value that satisfies the data invariant of ${substituteType.name}
+                |// (proved by data_inv's lemma_${getTypeSimpleName(substituteType)}_witness_inv)
+                |pub const ${w.constName}: ${getTypeSimpleName(substituteType)} = ${w.literal};""")
+        }
+        if (substituteType.isInstanceOf[ArrayType]) {
+          // an array type is an alias: no Default impl of its own, so a function
+          inVerusItems = inVerusItems :+ RAST.ItemST(
+            st"""// the witness default of ${getTypeSimpleName(substituteType)} (an array type, which can't have a Default)
+                |pub fn ${getTypeSimpleName(substituteType)}_default() -> (r: ${getTypeSimpleName(substituteType)})
+                |  ensures r == ${w.constName},
+                |{
+                |  ${w.constName}
+                |}""")
+        }
+        if (implBody.nonEmpty) {
+          inVerusItems = inVerusItems :+ RAST.ItemST(
+            st"""impl Default for ${getTypeSimpleName(aadlType)} {
+                |  fn default() -> (r: Self)
+                |    ensures r == ${w.constName},
+                |  {
+                |    ${w.constName}
+                |  }
+                |}""")
+        }
+      case _ =>
+    }
+    if (implBody.nonEmpty && witnessOpt.isEmpty) {
       inVerusItems = inVerusItems :+
         RAST.ImplBase(
           implIdent = Some(RAST.IdentString("Default")),

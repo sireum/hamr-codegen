@@ -448,9 +448,15 @@ object GumboRustPlugin {
         reporter = reporter)
     localStore = dataInvStore
 
+    // data_inv's lemmas prove the witness defaults, and verifying data checks their Defaults'
+    // `ensures` (plan step 2; nothing else verifies data, a plain Cargo dependency)
+    val hasWitnesses: B = GumboRustWitness.getWitnesses(localStore) match {
+      case Some(ws) => ws.witnesses.nonEmpty
+      case _ => F
+    }
     var makefileVerusItems: ISZ[ST] =
-      if (hasDataInv) ISZ(st"make -C $${CRATES_DIR}/${GumboRustDataInv.crateName} verus")
-      else ISZ()
+      (if (hasWitnesses) ISZ[ST](st"make -C $${CRATES_DIR}/data verus") else ISZ[ST]()) ++
+        (if (hasDataInv) ISZ[ST](st"make -C $${CRATES_DIR}/${GumboRustDataInv.crateName} verus") else ISZ[ST]())
 
     var libraryAnnexes: Map[String, GumboRustPlugin.LibraryAnnex] = Map.empty
     for(gclLib <-  GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) {

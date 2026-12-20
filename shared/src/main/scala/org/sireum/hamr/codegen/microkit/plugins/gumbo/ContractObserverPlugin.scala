@@ -40,7 +40,10 @@ import org.sireum.message.Reporter
                                val underlying: String,
                                val isEvent: B)
 
-@datatype class ContractObserverInfo(val threads: ISZ[String],
+@datatype class ContractObserverInfo(// the Rust types whose Default is a witness default, not zeros
+                                     // (GumboRustWitness): see zeroValueOf
+                                     val witnessRustTypes: ISZ[String],
+                                     val threads: ISZ[String],
                                      val hasComponentLayer: B,
                                      val compositionIds: ISZ[String],
                                      // the (non-abstract) property ids of each composition, in
@@ -58,6 +61,16 @@ import org.sireum.message.Reporter
                                      val receivedGetters: ISZ[ReceivedGetter]) extends StoreValue {
   @strictpure def receivedNames: ISZ[String] = for (g <- receivedGetters) yield g.name
   @strictpure def hasLayers: B = hasComponentLayer || compositionIds.nonEmpty
+
+  // The value a harness uses for a data port nothing was written to, given its Rust type: what
+  // the thread itself reads there, zero-initialized memory.  That is Default::default() except
+  // for a type with a witness default (GumboVerusInvariants-design.md §4.2a), whose Default
+  // returns the witness, so it gets the zeros explicitly.  Generated types are repr(C) over
+  // integers, bools, enums whose first literal is 0, and arrays of these, so all-zero bits are a
+  // valid value.
+  @strictpure def zeroValueOf(rustTypeName: String): String =
+    if (ops.ISZOps(witnessRustTypes).contains(rustTypeName)) "unsafe { core::mem::zeroed() }"
+    else "Default::default()"
 }
 
 object ContractObserverPlugin {
@@ -291,7 +304,7 @@ object ContractObserverPlugin {
         if (!rg.isEvent)
           st"""match &RECV_${rg.name} {
               |  Some((_, v)) => v.clone(),
-              |  None => Default::default(),
+              |  None => ${info.zeroValueOf(ty)},
               |}"""
         else
           st"""match &RECV_${rg.name} {
@@ -1487,6 +1500,7 @@ object ContractObserverPlugin {
       overwrite = F)
 
     val info = ContractObserverInfo(
+      witnessRustTypes = GumboRustWitness.witnessRustTypes(store),
       threads = threads,
       hasComponentLayer = hasComponentLayer,
       compositionIds = compositionIds,

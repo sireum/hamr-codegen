@@ -2097,7 +2097,15 @@ object VerusVCSerializer {
   //
   // ENV_VARS/CARGO_FLAGS mirror the component crates' Makefile (the proof crate is
   // also no_std and built for aarch64 with build-std).
-  @pure def genSysProofMakefile(crateName: String, properties: ISZ[(String, ISZ[String])], trusted: ISZ[TrustedComponent]): ST = {
+  //
+  // witnessCrates: when the model's data types have witness defaults, the crates that prove them
+  // (data, data_inv; GumboVerusInvariants-design.md §4.2a).  `cargo-verus` verifies neither as a
+  // dependency, so `all` and every property target first run their `make verus` (target
+  // `verify-witnesses`): a partial run checks the witnesses too.  The hyphen keeps the name apart
+  // from every property target, whose names are lowercased identifiers (Codex step 2 reviews).
+  @pure def genSysProofMakefile(crateName: String, properties: ISZ[(String, ISZ[String])], trusted: ISZ[TrustedComponent],
+                                witnessCrates: ISZ[String]): ST = {
+    val witnessDep: String = if (witnessCrates.nonEmpty) " verify-witnesses" else ""
     val propTargets: ISZ[ST] =
       for (p <- properties) yield
         if (p._2.isEmpty)
@@ -2108,14 +2116,14 @@ object VerusVCSerializer {
         else
           st"""# verify only property '${p._1}'
               |.PHONY: ${p._1}
-              |${p._1}:
+              |${p._1}:$witnessDep
               |${TAB}$$(VERUS_FRESH_FOCUS)
               |${TAB}$$(ENV_VARS) cargo-verus focus $$(CARGO_VERUS_OPTS) $$(CARGO_FLAGS) -- $$(SMT_OPTS) ${(for (m <- p._2) yield st"--verify-module ${p._1}::$m", " ")}"""
 
     // re-surface the trusted (non-Rust) component contracts on every `make`/`make all`
     // so the assumption is not overlooked (single quotes: no shell/Make expansion needed)
     val hasTrusted: B = trusted.nonEmpty
-    val allDeps: String = if (hasTrusted) " trust-notice" else ""
+    val allDeps: String = s"${if (hasTrusted) " trust-notice" else ""}$witnessDep"
     val trustNoticeLines: ISZ[ST] =
       for (tc <- trusted) yield
         st"${TAB}@echo '  - ${tc.alias} (${(tc.componentPath, ".")}): not Rust; GUMBO contract assumed, not verified by Verus'"
@@ -2133,10 +2141,17 @@ object VerusVCSerializer {
 
     // fold the notice target in with the property targets so its absence adds no
     // whitespace (keeps all-Rust proof crates' Makefiles byte-identical)
-    val allTargets: ISZ[ST] = trustNoticeTarget match {
+    val withNotice: ISZ[ST] = trustNoticeTarget match {
       case Some(tn) => propTargets :+ tn
       case _ => propTargets
     }
+    val allTargets: ISZ[ST] =
+      if (witnessCrates.isEmpty) withNotice
+      else withNotice :+
+        st"""# the witness defaults of the data types, proved in crates the targets above only compile
+            |.PHONY: verify-witnesses
+            |verify-witnesses:
+            |${(for (c <- witnessCrates) yield st"${TAB}$$(MAKE) -C ../$c verus", "\n")}"""
 
     return (
       st"""${CommentTemplate.doNotEditComment_hash}

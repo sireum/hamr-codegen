@@ -85,7 +85,16 @@ object MicrokitTypeUtil {
         |"""
 
 
+  // An executable default value of `a`.  A type with a data invariant gets its witness
+  // (GumboVerusInvariants-design.md §4.2a): a record through its Default, which returns it, and
+  // an array (an alias, which can't have a Default of its own) through `<A>_default()`.  Not the
+  // witness constant itself: callers borrow the value mutably, and `&mut` of a const is a rustc
+  // warning (a fresh temporary each time).
   @pure def getCRustTypeDefaultValue(a: AadlType, cRustTypeProvider: CRustTypeProvider): String = {
+    (cRustTypeProvider.witnessConstOpt(a), cRustTypeProvider.getRepresentativeType(a)) match {
+      case (Some(_), _: ArrayType) => return s"${cRustTypeProvider.getTypeNameProvider(a).qualifiedRustName}_default()"
+      case _ =>
+    }
     cRustTypeProvider.getRepresentativeType(a) match {
       case b: BaseType => return MicrokitTypeUtil.getRustPrimitiveDefaultValue(a.name)
       case _ if a.name == "Base_Types::String" => return "[0; Base_Types::Base_Types_String_DIM_0]"
@@ -100,7 +109,13 @@ object MicrokitTypeUtil {
     }
   }
 
+  // A default value of `a` written as a literal, for the ghost initializers of init_api() and
+  // compute_api().  A type with a data invariant gets its witness constant (§4.2a).
   @pure def getCRustTypeDefaultVerusValue(a: AadlType, cRustTypeProvider: CRustTypeProvider): ST = {
+    cRustTypeProvider.witnessConstOpt(a) match {
+      case Some(w) => return st"$w"
+      case _ =>
+    }
     cRustTypeProvider.getRepresentativeType(a) match {
       case b: BaseType => return st"${MicrokitTypeUtil.getRustPrimitiveDefaultValue(a.name)}"
       case _ if a.name == "Base_Types::String" => return st"[0; Base_Types::Base_Types_String_DIM_0]"

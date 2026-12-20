@@ -3652,7 +3652,7 @@ object StaticContent {
             if (!r.isEvent)
               st"""match &self.$cell {
                   |  Some(v) => v.clone(),
-                  |  None => Default::default(),
+                  |  None => ${info.zeroValueOf(r.rustTypeName)},
                   |}"""
             else st"self.$cell.visible(self.sys_start)"
           getters = getters :+
@@ -3724,7 +3724,7 @@ object StaticContent {
             else
               st"""match &self.last_$acc {
                   |  Some(v) => v.clone(),
-                  |  None => Default::default(),
+                  |  None => ${info.zeroValueOf(r.rustTypeName)},
                   |}"""
           val read: ST =
             st"""let mut v: ${r.rustTypeName} = Default::default();

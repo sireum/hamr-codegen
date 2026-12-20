@@ -174,7 +174,11 @@ import org.sireum.message.Reporter
       add(rootDir, "src/vc_integration.rs", integrationVCsRs)
 
       // per-property `make <property>` targets that verify only that property's VCs
-      add(rootDir, "Makefile", VerusVCSerializer.genSysProofMakefile(crateName, propertyVcModules, trusted))
+      val witnessCrates: ISZ[String] = GumboRustWitness.getWitnesses(store) match {
+        case Some(ws) if ws.witnesses.nonEmpty => ISZ("data", GumboRustDataInv.crateName)
+        case _ => ISZ()
+      }
+      add(rootDir, "Makefile", VerusVCSerializer.genSysProofMakefile(crateName, propertyVcModules, trusted, witnessCrates))
 
       reporter.info(None(), name,
         s"Generated $totalVCs system VCs (${propertyModIds.size} properties) in $rootDir")

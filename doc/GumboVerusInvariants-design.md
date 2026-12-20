@@ -289,9 +289,11 @@ by `impl Default`, the ghost initializers in `init_api()` / `compute_api()`, and
   literal-generation path (`CRustApiUtil.scala` ~172, `MicrokitTypeUtil.scala` ~103).
 - **Fallback.** For relational invariants the derivation can't solve (e.g.
   `low.degrees <= high.degrees` combined with bounds), codegen warns and emits the witness
-  literal into a marker-delimited, user-editable region **in `data`** (not overwritten). The
-  lemma in `data_inv` checks it. An earlier draft put the editable values in `data_inv`, but
-  then `data::T::default()` could not see them without a reverse dependency.
+  literal into a user-editable file **in `data`** (`<T>.witness.rs`, written once, never
+  overwritten; step 2 chose a separate file over a marker region in the do-not-edit type file).
+  The lemma in `data_inv` checks it, and calls an editable proof hint there in case Verus needs
+  help. An earlier draft put the editable values in `data_inv`, but then `data::T::default()`
+  could not see them without a reverse dependency.
 - **What this does not fix:**
   - The initial value a consumer actually *receives* comes from the C transport (W3, item O3),
     not from the Rust default.
@@ -874,7 +876,10 @@ Part A design:
     - Before enabling notes on `ensures`, add a regression test that callers can still use them.
 
 - **O8. Witness details** (§4.2a): the derivation rules, the shape of the editable fallback
-  region in `data`, and switching both initial-value generators.
+  region in `data`, and switching both initial-value generators. Decided and implemented in
+  step 2 (§7): the fallback is a separate editable file per type, not a region, plus an editable
+  proof hint in `data_inv`. The harness sites that mirror a never-written port keep mirroring
+  zeros (§7, step 2).
 - **O9. Manifest migration** for existing projects, the system-proof crate dependency, and the
   lemma-verification policy (§4.2).
 - **O10. Q5. DECIDED 2026-12-18 (§6.1):** option (b) with the layout below.
@@ -1029,6 +1034,68 @@ Part A design:
      `data_inv` are positioned codegen errors.
 2. Witness defaults (O8): the constant in `data`, `Default` `ensures`, lemma in `data_inv`, both
    initial-value generators.
+   **Implemented 2026-12-19, as revised after Codex's review of the plan
+   (`codex-step2-review.md`):**
+   - Derivation (`GumboRustWitness`, in `CRustTypePlugin.handle`, only when the GUMBO Rust
+     plugin's init ran, so `data_inv` is generated to prove the witnesses): every type with a
+     D-Inv gets `<T>_WITNESS`. It reads the clauses' resolved AST: integer bounds (`path op lit`,
+     either side), relations between two integer fields (`x op y`), enum and bool equalities,
+     `not path`, `&`/`&&`, `|`/`||`, as a DNF per clause (at most 64 alternatives), with one
+     disjunct per clause chosen by a backtracking search over all clauses together (at most 10000
+     steps). Relations are met after the bounds, by moving one side onto the other within its
+     bounds (temp-control's SetPoint, `(low.degrees >= 50) & (high.degrees <= 110) &
+     (low.degrees <= high.degrees)`, gets low = high = 50). A clause can be recognized in part:
+     the recognized conjuncts of `a & b` still constrain the value, and a recognized disjunct of
+     `a | b` still solves it when it is complete, but then a failed search no longer proves the
+     invariant unsatisfiable. A record field keeps its type's witness unless
+     the type's own clauses constrain a path under it; then that type's clauses (recursively)
+     join the problem. A leaf takes 0 if allowed, else the bound nearest 0 (within the Rust
+     type's range); an enum its fixed literal, else the first; a bool its fixed value, else
+     false. Outcomes: solved (the constant in the do-not-edit type file); candidate (a clause not
+     recognized: the value satisfies the others, a positioned warning, and the constant goes to
+     the editable `data/src/<Pkg>/<T>.witness.rs`, written once, `include!`d only while the type
+     is a candidate); infeasible (the recognized clauses admit no value: a positioned error).
+     Arrays are written out element by element (`[E_W; N]` is exec, not allowed in a `const`).
+   - `data`: `impl Default for T { fn default() -> (r: Self) ensures r == T_WITNESS {..} }`; an
+     array (an alias) gets `pub fn A_default() -> (r: A) ensures r == A_WITNESS` instead. `data`
+     gets a Makefile (`verus`, `check`) when it has witnesses.
+   - `data_inv`: `lemma_<T>_witness_inv() ensures D_Inv_<T>_spec(data::<Pkg>::<T>_WITNESS)`,
+     calling the lemmas of the witnesses its value uses and, for a candidate, the editable
+     `lemma_<T>_witness_hint` (`src/<module>/<T>.witness_hint.rs`, written once) where the
+     developer adds proof help. `TypeInv.witness` records the constant; `CRustTypePlugin`'s
+     finalize reports an error if a witness has no lemma.
+   - Initial values: the ghost initializers use the constants; executable defaults
+     (`getCRustTypeDefaultValue`) use `T::default()` / `A_default()`, not the constant, since
+     callers borrow them mutably and `&mut` of a `const` is a rustc warning.
+   - Verification: the system `verus` target runs `make -C data verus` then `data_inv`; the
+     system-proof crate's `all` and per-property (`cargo-verus focus`) targets depend on a
+     `verify-witnesses` target (a hyphen, so no property target, a lowercased identifier, can take its name) that does the same, since cargo-verus doesn't verify dependencies.
+     Component crates don't use the witnesses' proofs until step 3, which must wire their
+     `make verus` the same way.
+   - Harness sites that read a never-written data port (`TestSchedulerPlugin` ~3655, ~3727,
+     `ContractObserverPlugin` ~294) mirror the zero-initialized value the thread itself reads
+     (decided 2026-12-19 by the user): `ContractObserverInfo.zeroValueOf` gives
+     `unsafe { core::mem::zeroed() }` for a type with a witness, whose `Default` is no longer
+     zeros, and `Default::default()` for the others. The other harness `Default` uses are
+     scratch buffers a getter overwrites.
+   - Tests: `DataInvariantTests` (new models `DataInvariants/sysml-witness`,
+     `sysml-witness-infeasible`): each derivation rule, the candidate files and their survival
+     across regeneration, Verus on `data` and `data_inv` with a bad edited witness and a bad
+     `Default` body rejected, the infeasible error, no witnesses without the GUMBO Rust plugin,
+     and the system-proof Makefile's `verify-witnesses` target.
+   - Regression run: only the models with invariants change (Isolette AADL and SysML,
+     isolate-ethernet, temp-control and its test-scheduler variants); their generated `data` and
+     `data_inv` verify with Verus (Isolette, isolate-ethernet, temp-control checked), none of
+     them needing a candidate.
+   - Codex's review of the implementation (`codex-step2-impl-review.md`), fixed and tested
+     (model types Top3, Wide): constrained paths are inherited down every level, so a clause on
+     `child.grand.n` brings in Grand's clauses; the values that meet an enclosing type's
+     relations no longer leak into an array element's same-named fields; the helper target is
+     `verify-witnesses`, which no property target can be named. Untested still: candidate ↔
+     solved transitions and renamed types across regenerations, a bad witness failing an actual
+     per-property target, an array type's own invariant (this jar rejects indexing in
+     invariants), and the zero-mirror sites end to end (no system-testing model with
+     invariants).
 3. Contracts: getter `ensures`, setter `requires`, state-var and in-port ghost clauses, out-port
    init/preservation (O4) (§4.3).
 4. B1: in-port `I_Assm` in compute `requires`. Reconsider here the precondition on the raw
