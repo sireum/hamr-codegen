@@ -430,7 +430,7 @@ invariants.
   - The low-level functions become private, with one private seal per capability.
   - Not in 0b (decided 2026-12-18): a precondition on the trusted raw getter's ghost argument.
     The rest of the design already keeps component code from choosing the ghost value;
-    reconsider it with B1 (§7 step 4).
+    reconsider it with B1 (§7 step 4). Closed there 2026-12-20: not added.
   - This also closes O1b and O2 (§6.3). It ships as its own change, before the invariant
     work, because it hardens today's integration guarantees as well.
 - **O10 / Q5 (2026-12-18): option (b), verified exec library functions, with the common
@@ -607,7 +607,8 @@ hold:
     - Level 1 stays as part of the design: private low-level functions, per-capability seals.
     - Defense in depth: give the trusted raw getter a precondition on its ghost argument (the
       admissibility predicate, i.e. the port's integration assumption), established at the
-      public getter. DEFERRED 2026-12-18 to B1 (§7 step 4), not in 0b:
+      public getter. DEFERRED 2026-12-18 to B1 (§7 step 4), not in 0b; CLOSED there
+      2026-12-20, not added (§7 step 4):
       - The raw getter's `ensures res == value@, I_Assm(res)` is a trusted claim about the
         caller's ghost argument; `requires I_Assm(value@)` would make it conditional.
       - The public getter could then only call it with a generated `requires I_Assm(old(self).p)`
@@ -1177,6 +1178,32 @@ Part A design:
      handler that breaks the state variable is rejected).
 4. B1: in-port `I_Assm` in compute `requires`. Reconsider here the precondition on the raw
    getter's ghost argument (§6.3, O1, "Defense in depth").
+   **Implemented 2026-12-20** (no plan review, decided with the user as a small step):
+   - Each in port's integration assume also becomes a compute `requires` on `old(api).p`
+     (`old(api).p.is_none() || ..` for an event data port), after the AADL requirement and the
+     GUMBO compute assumes and before the D-Inv clauses (`GumboRustPlugin.
+     integrationComputeAssumes`). Rendered like the getter's `ensures`, with the port
+     substituted by its ghost state. Sound for the same reason: sys-VC already takes
+     integration assumes as dispatch premises, discharged per connection.
+   - The raw getter's ghost-argument precondition: **not added, item closed (decided
+     2026-12-20 by the user).** Since O1, component code can't write, build or copy the ghost
+     port state or get a second handle, so the public getter always passes the
+     bridge-maintained value, and a helper can't derive `false` from the getter's trusted
+     `ensures` (integration assume or D-Inv). The precondition would add plumbing to every
+     helper that reads a port for almost no protection.
+   - Not extended to the R2U2 verdict handler, which gets only the D-Inv of the in ports
+     (step 3): the getters give it the integration assume when it reads a port.
+   - Tests: `DataInvariantTests` (the contracts model's watcher gets an integration assume on
+     its in event data port: the clause and its place in the region; Verus proves the assume
+     on `api.alarm` in compute without calling the getter). MicrokitTests: 8 models change,
+     additions to compute `requires` only (Isolette AADL/SysML/sys_assert, temp-control and
+     its test-scheduler variants, the gumbo-verus `pure_event_port` and `structs_arrays`).
+     INSPECTA component code verifies exactly as at step 3.
+   - Codex's review of the implementation (`codex-step4-impl-review.md`): no defect; the
+     clauses match the getters' and the sys-VC's rendering of the same assumes, and closing the
+     raw-getter precondition holds. Follow-ups done: the producer of the watcher's alarm now
+     guarantees what the watcher assumes (`HotAlarmSent`). Left for step 6: a test that the
+     connection's integration VC discharges such an assume (and fails without the guarantee).
 5. Rust GUMBOX: replace the `halt`s and wire `datatypeInvariants`. With them, the exec
    checkers in `data_inv_exec` under the O6 safety rules (moved here from step 1).
 6. sys-VC: D-Inv premises; out-port guarantees only once O1, O3 and O4 are closed; mark

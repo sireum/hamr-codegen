@@ -519,6 +519,17 @@ object GumboRustPlugin {
       var moduleLevelEntries = threadContributions.moduleLevelEntries
       val crateDependencies = threadContributions.crateDependencies ++ crateDeps
 
+      // the in ports' integration assumes as compute `requires` (B1, plan step 4)
+      val integrationAssumes: ISZ[RAST.Expr] =
+        if (genVerus && subclauseInfo.annex.integration.nonEmpty) integrationComputeAssumes(
+          thread = thread,
+          subclauseInfo = subclauseInfo,
+          types = types,
+          tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
+          store = localStore,
+          reporter = reporter)
+        else ISZ()
+
       // the thread's data-invariant clauses (plan step 3), for Verus-verified components only
       val dinv: GumboRustDInvContracts.ThreadDInv =
         if (genVerus) GumboRustDInvContracts.threadDInv(
@@ -834,6 +845,7 @@ object GumboRustPlugin {
                   fn = f,
                   thread = thread,
                   subclauseInfo = subclauseInfo,
+                  integrationAssumes = integrationAssumes,
                   dinv = dinv,
                   types = types,
                   tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
@@ -841,7 +853,7 @@ object GumboRustPlugin {
                   store = localStore,
                   reporter = reporter)
               } else {
-                handleComputePlaceholder(f, thread, subclauseInfo, dinv)
+                handleComputePlaceholder(f, thread, subclauseInfo, integrationAssumes, dinv)
               }
               markers = markers ++ compute._1
 
@@ -1058,6 +1070,49 @@ object GumboRustPlugin {
     return (requires, ensures)
   }
 
+  // B1 (GumboVerusInvariants-design.md §5.2, plan step 4): each in port's integration assume
+  // also becomes a compute `requires` on the port's ghost state, `old(api).p` (an event data
+  // port: none, or the assume of its value), so contracts that name the port without calling its
+  // getter can rely on it.  Sound for the same reason as the getter's `ensures`: sys-VC treats
+  // integration assumes as dispatch premises, discharged per connection.
+  @pure def integrationComputeAssumes(thread: AadlThread,
+                                      subclauseInfo: GclAnnexClauseInfo,
+                                      types: AadlTypes,
+                                      tp: CRustTypeProvider,
+                                      store: Store,
+                                      reporter: Reporter): ISZ[RAST.Expr] = {
+    var ret: ISZ[RAST.Expr] = ISZ()
+    for (p <- thread.getPorts() if p.direction == Direction.In) {
+      subclauseInfo.gclSymbolTable.integrationMap.get(p) match {
+        case Some(a: GclAssume) =>
+          val isEvent: B = p.isInstanceOf[AadlEventDataPort]
+          val ghost = s"old(api).${p.identifier}"
+          val rspec: RAST.Expr = GumboRustUtil.processGumboSpecH(
+            spec = a,
+            component = thread,
+            context = Context.integration_constraint,
+            // as for the getter's `ensures`: an integration constraint names only its port, which
+            // the substitution replaces (with isAssumeRequires the renderer would take the port
+            // for a state variable, old(self).p, before substituting)
+            isAssumeRequires = F,
+            isGuaranteeEnsures = T,
+            substitutions = Map.empty[String, String] + p.identifier ~> s"$ghost${if (isEvent) ".unwrap()" else ""}",
+            types = types,
+            tp = tp,
+            gclSymbolTable = subclauseInfo.gclSymbolTable,
+            store = store,
+            reporter = reporter)
+          ret = ret :+ (
+            if (isEvent) RAST.ExprST(
+              st"""($ghost.is_none() ||
+                  |  ${rspec.prettyST})""")
+            else rspec)
+        case _ =>
+      }
+    }
+    return ret
+  }
+
   @pure def handleInitialize(fn: RAST.FnImpl,
                              thread: AadlThread,
                              subclauseInfo: GclAnnexClauseInfo,
@@ -1234,7 +1289,9 @@ object GumboRustPlugin {
   @pure def handleCompute(fn: RAST.FnImpl,
                           thread: AadlThread,
                           subclauseInfo: GclAnnexClauseInfo,
-                          // the D-Inv clauses (plan step 3), after the GUMBO ones
+                          // the in ports' integration assumes (B1, plan step 4), after the GUMBO assumes
+                          integrationAssumes: ISZ[RAST.Expr],
+                          // the D-Inv clauses (plan step 3), after those
                           dinv: GumboRustDInvContracts.ThreadDInv,
 
                           types: AadlTypes,
@@ -1257,7 +1314,7 @@ object GumboRustPlugin {
           tp = tp,
           gclSymbolTable = subclauseInfo.gclSymbolTable,
           store = store,
-          reporter = reporter)) ++ dinv.computeRequires
+          reporter = reporter)) ++ integrationAssumes ++ dinv.computeRequires
 
     val ensures: ISZ[RAST.Expr] = {
       // general ensures clauses
@@ -1347,11 +1404,14 @@ object GumboRustPlugin {
   @pure def handleComputePlaceholder(fn: RAST.FnImpl,
                                      thread: AadlThread,
                                      subclauseInfo: GclAnnexClauseInfo,
+                                     integrationAssumes: ISZ[RAST.Expr],
                                      dinv: GumboRustDInvContracts.ThreadDInv): (ISZ[Marker], RAST.FnImpl) = {
     // don't add the AADL requirements (i.e. outgoing ports are empty) when there is no monitor or gumbo
-    // compute clause in the model; the D-Inv clauses (plan step 3) whenever there are any
+    // compute clause in the model; the in ports' integration assumes (B1, plan step 4) and the
+    // D-Inv clauses (plan step 3) whenever there are any
     val requires: ISZ[RAST.Expr] =
-      (if (subclauseInfo.annex.monitor.nonEmpty) getAadlRequires(thread) else ISZ[RAST.Expr]()) ++ dinv.computeRequires
+      (if (subclauseInfo.annex.monitor.nonEmpty) getAadlRequires(thread) else ISZ[RAST.Expr]()) ++
+        integrationAssumes ++ dinv.computeRequires
     val requiresMarker: Marker = if (requires.nonEmpty) {
       Marker.createSlashMarker(GumboRustUtil.GumboMarkers.timeTriggeredRequires)
     } else {
