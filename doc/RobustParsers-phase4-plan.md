@@ -352,9 +352,10 @@ What the parser does not do, and how each case shows in the index (`CSyntax`'s S
   with an error is read and its errors are reported.
 - **Joins are conservative.** Typedef names and tags are joined per path after `#endif`. A name that is a typedef on some
   paths only is `CondTypedef`, and a construct depending on it is recorded with both readings. A tag declared on some
-  paths only is declared again at a later mention. Whether one condition implies another is decided syntactically
-  (conjuncts, and De Morgan for `!(a || b)`), so a mention under an equivalent condition written differently declares
-  the tag again: a guessed, redundant declaration, not a missing one. An include guard is a group like any other, so a
+  paths only is declared again at a later mention. Whether one condition implies another is decided syntactically,
+  over the conditions' preprocessing tokens (conjuncts at the top level, with `||` binding weaker than `&&`, De Morgan
+  for `!(a || b)`, and `defined X` as `defined(X)`), and claimed only when it holds. So a mention under an equivalent
+  condition written differently declares the tag again: a guessed, redundant declaration, never a missing one. An include guard is a group like any other, so a
   typedef inside one is `CondTypedef` with `!defined(G)` after it.
 - **Damage before a group.** A construct damaged at its end (a missing `;`) right before a group can read into the
   group (C lets a group continue a declaration); the group then joins the damage and is read with fallback, uncertain.
@@ -365,9 +366,14 @@ What the parser does not do, and how each case shows in the index (`CSyntax`'s S
   invocation; the names inside it are not indexed. The manifest counts these regions by kind (`macro invocation used
   as a declaration`: 9,476 in sDDF/Microkit, and so on).
 - **What decides a macro's role.** An unknown name the file itself defines is read by its definition: expanding to
-  nothing, to qualifiers, storage classes or attributes, to a type, to `, …`, or to the name of a type. Only definitions
-  before the use, and not in another branch of a group around it, count. Otherwise its spelling (all capitals) and
-  position decide, by the §6.2 heuristics; the symbols that depend on such a reading are marked `guessed`.
+  nothing, to qualifiers, storage classes or attributes, to a type, to `, …`, or to the name of a type. What applies at
+  a use: the `#define`s and `#undef`s before it, the last one on every path to the use deciding and later ones in groups
+  the use is not in adding their roles; not those in another branch of a group around the use, nor those in an `#if 0`
+  branch. A name defined as another resolves through the same rules at the use. A function-like macro applies only
+  when called (and then also where the file declares the name); an object-like one never takes the parentheses after
+  it. Otherwise its spelling (all capitals) and position decide, by the §6.2 heuristics; the symbols that depend on
+  such a reading are marked `guessed`. Conditions are not evaluated here either: a definition on some paths only is
+  taken as possible.
 - **Headers are not read.** A macro defined in a header the file includes is judged by spelling and position. So
   `extern` hidden in such a macro (libxml's `XMLPUBVAR`) is not seen, and the declaration is taken as a definition
   (7 in the oracle run). Unknown type names are guessed as types where only a declarator can follow them, also
@@ -418,3 +424,56 @@ CParserSpikeTest 6/6, MicrokitTests with the robust C reader 39/39. No tracked f
 Phase 4's exit criterion (§11) is met: criteria 1–3, 5–7, and 9 for C (4 does not apply), criterion 2 from this
 recorded run, and the conditional and macro limitations above. A last review of the p4b fixes and this step comes
 before closing.
+
+## Codex review of the p4b fixes and step 11 (p4c)
+
+Brief, snapshot, and review: `codex-p4c-*` in the review archive. 13 findings (11 P2, 2 P3), all fixed (2026-12-20):
+
+1. `condImplies` claimed false implications (`A || B && C` implied `C`; deleting spaces made `defined X` into
+   `definedX`): conditions are normalized over their preprocessing tokens, `||` is split before `&&`, `defined X` is
+   `defined(X)`, and a target is implied only when it, or one of its disjuncts with all its conjuncts, is among the
+   implied conjuncts. Step 11's claim (redundant, never missing, declarations) now holds.
+2. Macro roles ignored `#undef`, applied `#if 0` definitions, and resolved aliases with later definitions: the
+   directives of a name are walked back from the use to the last one on every path to it, `#undef` included, `#if 0`
+   branches skipped, and an alias resolved the same way at the use.
+3. A declaration of the name hid a called function-like macro (`int align;` … `align(16) void f(void)`): no longer.
+4. An empty object-like macro took the parentheses after it (`g E((…))`): only a function-like macro takes arguments,
+   at every site that skips them.
+5. Quadratic paths: repeated identical definitions are kept once and a lookup stops at the last decisive directive;
+   enclosing parentheses of a condition are stripped in one pass; the projection scans a declaration's prefix once for
+   all its declarators. Tests: 5,000 repeated definitions, 20,000 nested parentheses, and the projection with a prefix
+   as long as its variables (x8 input: x5.5 to x8.9 time).
+6. The projection started at a `void` inside `ATTR(void)`: a `bool`, `void`, or `volatile` counts only as the old
+   scanner matches it (whitespace before it, whitespace or a comment after it). Fixture `attr_arg.c`.
+7. Parity excused a missing definition after its own prototype, and a projected end past the body: the prototype
+   category needs every definition of the name projected, and the literal-brace categories need the projection to end
+   at the definition's own `}`. Negative tests for both.
+8. The oracle's tag excusals did not prove their cases: the conditional-mention excusal is gone (only a mention clang
+   marks invalid remains); a guessed tag a header declares is excused only when no earlier robust declaration of it is
+   in a scope around it (the dumper now gives each symbol's scope and the scopes around it); the hidden-`extern` limit
+   needs no `extern` written and a macro-cased word the file neither typedefs nor defines; an attribute suffix must
+   end on a token boundary. `selftest` now requires p4b 3's and p4b 4's wrong results to fail.
+9. The grids excused the next item for punctuation inside an item: only a `;` or a bracket at the item's own level
+   excuses it.
+10. Bundle entries were labelled by the bundle's file name alone: by its path under `expected/`, labels checked
+   unique, and the texts passed in order.
+11. The corpus test counted parser errors only: lexer and directive errors count too (still none outside the known
+   defects).
+12. Token categories overlapped: each token is in one (recovered, else opaque, else uncertain, else parsed); bytes are
+   UTF-8 bytes.
+13. The manifest named no inputs: each corpus writes an inventory (every input with its SHA-256 and counts, every file
+   left out with its reason) whose digest the log prints; the recorded inventories are in the archive's
+   `phase4-tools/corpus-inventory/`. The Microkit install tree and `results/` have no revision; the inventory's hashes
+   pin them.
+
+Recorded run after the fixes (clones of one core, own temp folders; `p4/runs9`): CParserUnitTest 48/48,
+CParserRecoveryTest 6/6 (fuzz 1,200, inside 300, outside 60, grids 362, no failure), CReporterParityTest 4/4
+(2,175 methods and 1,128 fields equal), CParserSpikeTest 6/6, CParserCorpusTest 8/8, MicrokitTests with the robust C
+reader 39/39 (4 ignored; reports as in step 9). The corpus symbols are those of the run before the fixes, file for
+file. Manifest (disjoint categories): resources 4,592 files, 1,195,944 tokens, 98.54% parsed, 0.98% uncertain, 0.47%
+opaque, inventory sha256 `3d1d2baa…`; bundles 3,479 entries, 833,831 tokens, 98.08% parsed, 1.05% uncertain, 0.88%
+opaque, `ffb12981…`; `results/` 16,597 files, 4,487,366 tokens, 98.19% parsed, `1dfa9a6c…`; sDDF/Microkit 6,903 files,
+14,893,697 tokens, 98.16% parsed, 0.96% uncertain, 0.88% opaque, 118 recovered, `e130d789…`. Oracle with the stricter
+excusals: every category as before, all with their evidence (archive `phase4-tools/oracle/recorded-run.*`). The
+benchmark ran under load 27 (resources 5.8 s, old scanner's files 3.7 s against 1.3 s, a 10,043-line file 107 ms,
+lookups 0.1–0.6 µs); the step 11 numbers above are from a quieter machine. No tracked file was changed by the runs.

@@ -273,36 +273,89 @@ object CSyntax {
     return ("other", "")
   }
 
-  /** `c` without whitespace and without parentheses around all of it */
+  /** `c` in a canonical spelling: its preprocessing tokens without the space between them except between two words
+    * (so `defined X` and `definedX` stay apart), `defined X` written `defined(X)`, and without parentheses around all
+    * of it (one pass) */
   @pure def condNorm(c: String): String = {
-    var cs = ISZ[C]()
-    for (ch <- conversions.String.toCis(c) if ch != ' ' && ch != '\t') {
-      cs = cs :+ ch
-    }
-    var more = T
-    while (more && cs.size >= 2 && cs(0) == '(' && cs(cs.size - 1) == ')') {
-      // (only when the first `(` closes at the end)
-      var d: Z = 0
-      var i: Z = 0
-      var closesEarly = F
-      while (i < cs.size - 1) {
-        if (cs(i) == '(') {
-          d = d + 1
-        } else if (cs(i) == ')') {
-          d = d - 1
-          if (d == 0) {
-            closesEarly = T
-          }
-        }
+    val cs = conversions.String.toCis(c)
+    @strictpure def isWordC(ch: C): B = ('a' <= ch && ch <= 'z') || ('A' <= ch && ch <= 'Z') || ('0' <= ch && ch <= '9') ||
+      ch == '_' || ch == '.'
+    // the tokens: words (identifiers and numbers) and punctuators (two-character operators kept whole)
+    val toks = Buffer.create[String]()
+    val isWord = Buffer.create[B]()
+    var i: Z = 0
+    while (i < cs.size) {
+      val ch = cs(i)
+      if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') {
         i = i + 1
-      }
-      if (closesEarly) {
-        more = F
+      } else if (isWordC(ch)) {
+        val b = i
+        while (i < cs.size && isWordC(cs(i))) {
+          i = i + 1
+        }
+        toks.append(conversions.String.fromCis(ops.ISZOps(cs).slice(b, i)))
+        isWord.append(T)
       } else {
-        cs = ops.ISZOps(cs).slice(1, cs.size - 1)
+        val two: B = i + 1 < cs.size && ((ch == '&' && cs(i + 1) == '&') || (ch == '|' && cs(i + 1) == '|') ||
+          (cs(i + 1) == '=' && (ch == '=' || ch == '!' || ch == '<' || ch == '>')) || (ch == '<' && cs(i + 1) == '<') ||
+          (ch == '>' && cs(i + 1) == '>'))
+        val n: Z = if (two) 2 else 1
+        toks.append(conversions.String.fromCis(ops.ISZOps(cs).slice(i, i + n)))
+        isWord.append(F)
+        i = i + n
       }
     }
-    return conversions.String.fromCis(cs)
+    // `defined X` as `defined(X)`
+    val t2 = Buffer.create[String]()
+    val w2 = Buffer.create[B]()
+    var k: Z = 0
+    while (k < toks.size) {
+      if (toks.data(k) == "defined" && k + 1 < toks.size && isWord.data(k + 1)) {
+        t2.append("defined")
+        w2.append(T)
+        t2.append("(")
+        w2.append(F)
+        t2.append(toks.data(k + 1))
+        w2.append(T)
+        t2.append(")")
+        w2.append(F)
+        k = k + 2
+      } else {
+        t2.append(toks.data(k))
+        w2.append(isWord.data(k))
+        k = k + 1
+      }
+    }
+    // the parentheses around all of it: each `(` matched once, then stripped from both ends while they match
+    val n = t2.size
+    val matchOf = MSZ.create[Z](n, -1)
+    val stack = Buffer.create[Z]()
+    var j: Z = 0
+    while (j < n) {
+      if (t2.data(j) == "(") {
+        stack.append(j)
+      } else if (t2.data(j) == ")" && stack.size > 0) {
+        matchOf(stack.data(stack.size - 1)) = j
+        stack.len = stack.size - 1
+      }
+      j = j + 1
+    }
+    var lo: Z = 0
+    var hi: Z = n - 1
+    while (lo < hi && t2.data(lo) == "(" && matchOf(lo) == hi) {
+      lo = lo + 1
+      hi = hi - 1
+    }
+    val out = Buffer.create[String]()
+    var q = lo
+    while (q <= hi) {
+      if (q > lo && w2.data(q) && w2.data(q - 1)) {
+        out.append(" ")
+      }
+      out.append(t2.data(q))
+      q = q + 1
+    }
+    return st"${(out.toIS, "")}".render
   }
 
   /** the operands of the top-level `op` (`&&` or `||`) of normalized `c` (`c` itself when there is none) */
@@ -332,6 +385,10 @@ object CSyntax {
     * recursively (a condition with a top-level `||` is one conjunct) */
   @pure def condConjuncts(c: String, depth: Z): ISZ[String] = {
     if (depth > 8) {
+      return ISZ(c)
+    }
+    // (`||` binds weaker than `&&`: `A || B && C` is one disjunction, which implies none of its parts)
+    if (condSplit(c, '|').size > 1) {
       return ISZ(c)
     }
     val ands = condSplit(c, '&')
@@ -376,11 +433,14 @@ object CSyntax {
     return st"!($c)".render
   }
 
-  /** a path with condition `m` certainly has condition `t` (both as `#if` conditions are written): some top-level
-    * `||` operand of `t` has all its conjuncts among those `m` implies (`condConjuncts`); syntactic, so `F` means
-    * only "not shown" */
+  /** a path with condition `m` certainly has condition `t` (both as `#if` conditions are written): `t` itself, or some
+    * top-level `||` operand of `t` with all its conjuncts, is among the conjuncts `m` implies (`condConjuncts`);
+    * syntactic, so `F` means only "not shown" */
   @pure def condImplies(m: String, t: String): B = {
     val mc = condConjuncts(condNorm(m), 0)
+    if (ops.ISZOps(mc).contains(condNorm(t))) {
+      return T
+    }
     for (d <- condSplit(condNorm(t), '|')) {
       if (ops.ISZOps(condConjuncts(d, 0)).forall((x: String) => ops.ISZOps(mc).contains(x))) {
         return T
@@ -389,15 +449,21 @@ object CSyntax {
     return F
   }
 
-  /** the definitions of the macros `dirs` defines, by name: (the offset of the `#define`, the branch it is in, its role
-    * and word, `macroRoleOf`) */
-  def macroRoles(dirs: CDirectives): HashMap[String, ISZ[(Z, CCond, String, String)]] = {
-    var r = HashMap.empty[String, ISZ[(Z, CCond, String, String)]]
-    for (d <- dirs.directives if d.kind == CDirectiveKind.Define && d.name != "") {
-      val role = macroRoleOf(d.isFunctionLike, d.text)
-      val e: (Z, CCond, String, String) = (d.span.offset, d.encl, role._1, role._2)
+  /** the `#define`s and `#undef`s of the file, by name, in source order: (the offset of the directive, the branch it is
+    * in, its role and word (`macroRoleOf`; `undef` for `#undef`), whether the macro is function-like). A directive the
+    * same as the one before it for that name is left out (repeated definitions cost nothing at a lookup). */
+  def macroRoles(dirs: CDirectives): HashMap[String, ISZ[(Z, CCond, String, String, B)]] = {
+    var r = HashMap.empty[String, ISZ[(Z, CCond, String, String, B)]]
+    for (d <- dirs.directives if (d.kind == CDirectiveKind.Define || d.kind == CDirectiveKind.Undef) && d.name != "") {
+      val role: (String, String) = if (d.kind == CDirectiveKind.Undef) ("undef", "") else macroRoleOf(d.isFunctionLike, d.text)
+      val fl: B = d.kind == CDirectiveKind.Define && d.isFunctionLike
+      val e: (Z, CCond, String, String, B) = (d.span.offset, d.encl, role._1, role._2, fl)
       r.get(d.name) match {
-        case Some(es) => r = r + d.name ~> (es :+ e)
+        case Some(es) =>
+          val last = es(es.size - 1)
+          if (!(last._2 == e._2 && last._3 == e._3 && last._4 == e._4 && last._5 == e._5)) {
+            r = r + d.name ~> (es :+ e)
+          }
         case _ => r = r + d.name ~> ISZ(e)
       }
     }
@@ -586,55 +652,116 @@ object CSyntaxParser {
                             var fbSeen: Z,
                             var standaloneTrial: B,
                             var protoTags: HashMap[Z, ISZ[(String, CNameClass.Type, String, B)]],
-                            val roles: HashMap[String, ISZ[(Z, CCond, String, String)]]) {
+                            val roles: HashMap[String, ISZ[(Z, CCond, String, String, B)]]) {
 
-  /** the role of the unknown name at token `k` as a macro the file defines (`CSyntax.macroRoleOf`; an alias resolved
-    * against the typedef names now), from the definitions that apply there: those before `k`, and not in another branch
-    * of a group `k` is in (`#ifdef A` `void f(void) {…}` `#else` `#define f()`); defined as `empty` and as `attr` it is
-    * `attr`, as `empty` and as `comma` it is `comma`, with other different roles `other`. `empty`, `attr`, `type`,
-    * `comma`, or `other` (also for a name the file does not define there, or one it declares) */
-  def roleAt(k: Z): String = {
+  /** the role of the name at token `k` as a macro the file defines (`CSyntax.macroRoleOf`), and whether it is
+    * function-like: `roleOf` of the name there. A name the file also declares (a variable, a typedef) has none, except a
+    * function-like macro followed by `(` (C declarations do not hide macros, and only a call expands one). */
+  def roleInfoAt(k: Z): (String, B) = {
     val t = tokAt(k)
-    if (roles.isEmpty || t.kind != CTokenKind.Ident || names.classOf(t.text) != CNameClass.Unknown) {
-      return "other"
+    if (roles.isEmpty || t.kind != CTokenKind.Ident) {
+      return ("other", F)
     }
-    roles.get(t.text) match {
-      case Some(defs) =>
+    val r = roleOf(t.text, k, 0)
+    if (names.classOf(t.text) != CNameClass.Unknown && !(r._2 && tokIsP(tokAt(nextIdx(k)), "("))) {
+      return ("other", F)
+    }
+    return r
+  }
+
+  def roleAt(k: Z): String = {
+    return roleInfoAt(k)._1
+  }
+
+  /** the role of macro `name` at token `k`, from the `#define`s and `#undef`s before `k` (`macroRoles`): the last one on
+    * every path to `k` (a branch `k` is in, or none) decides, and those after it in groups `k` is not in add the roles
+    * they may give; directives in another branch of a group `k` is in, or in an `#if 0` branch, do not apply. Undefined
+    * on some paths only, the defined roles decide. Defined as `empty` and as `attr` it is `attr`, as `empty` and as
+    * `comma` it is `comma`, with other different roles `other`. An alias is resolved by the same rules at `k`
+    * (`depth` bounds its chain). `empty`, `attr`, `type`, `comma`, or `other` (also for a name not defined there), and
+    * whether every applicable definition is function-like. */
+  def roleOf(name: String, k: Z, depth: Z): (String, B) = {
+    roles.get(name) match {
+      case Some(evs) =>
+        val useOff = tokAt(k).span.offset
+        // the last directive before `k`
+        var lo: Z = 0
+        var hi: Z = evs.size
+        while (lo < hi) {
+          val mid = (lo + hi) / 2
+          if (evs(mid)._1 < useOff) {
+            lo = mid + 1
+          } else {
+            hi = mid
+          }
+        }
+        val ks = useChain(k)
+        // backwards to the last one on every path to `k`
+        val picked = Buffer.create[Z]()
+        var i = lo - 1
+        var decided = F
+        while (i >= 0 && !decided) {
+          val e = evs(i)
+          if (!inZeroBranch(e._2) && !otherBranch(e._2, ks)) {
+            picked.append(i)
+            if (onPath(e._2, ks)) {
+              decided = T
+            }
+          }
+          i = i - 1
+        }
         var r: String = ""
         var w: String = ""
-        for (d <- defs if d._1 < t.span.offset && !otherBranch(d._2, k)) {
-          if (r == "") {
-            r = d._3
-            w = d._4
-          } else if ((r == "empty" || r == "attr") && (d._3 == "empty" || d._3 == "attr")) {
-            if (r != d._3) {
-              r = "attr"
+        var fl: B = T
+        var j = picked.size - 1
+        while (j >= 0) {
+          val e = evs(picked.data(j))
+          if (e._3 == "undef") {
+            if (onPath(e._2, ks)) {
+              r = ""
+              w = ""
+              fl = T
             }
-          } else if ((r == "empty" || r == "comma") && (d._3 == "empty" || d._3 == "comma")) {
-            if (r != d._3) {
-              r = "comma"
+          } else if (r == "") {
+            r = e._3
+            w = e._4
+            fl = e._5
+          } else {
+            fl = fl && e._5
+            if ((r == "empty" || r == "attr") && (e._3 == "empty" || e._3 == "attr")) {
+              if (r != e._3) {
+                r = "attr"
+              }
+            } else if ((r == "empty" || r == "comma") && (e._3 == "empty" || e._3 == "comma")) {
+              if (r != e._3) {
+                r = "comma"
+              }
+            } else if (r != e._3 || w != e._4) {
+              r = "other"
+              w = ""
             }
-          } else if (r != d._3 || w != d._4) {
-            r = "other"
-            w = ""
           }
+          j = j - 1
+        }
+        if (r == "") {
+          return ("other", F)
         }
         if (r == "alias") {
           if (isKnownType(names.classOf(w))) {
-            return "type"
+            return ("type", F)
           }
-          roles.get(w) match {
-            case Some(defs2) => return if (ops.ISZOps(defs2).forall((d2: (Z, CCond, String, String)) => d2._3 == "type")) "type" else "other"
-            case _ => return "other"
+          if (depth < 4 && roleOf(w, k, depth + 1)._1 == "type") {
+            return ("type", F)
           }
+          return ("other", F)
         }
-        return if (r == "") "other" else r
-      case _ => return "other"
+        return (r, fl)
+      case _ => return ("other", F)
     }
   }
 
-  /** branch `c` (with the branches around it) and token `k` are in different branches of one group */
-  def otherBranch(c: CCond, k: Z): B = {
+  /** the branches token `k` is in, innermost first */
+  def useChain(k: Z): ISZ[CCond] = {
     val ks = Buffer.create[CCond]()
     var u = condOf(k)
     var n: Z = 0
@@ -643,20 +770,58 @@ object CSyntaxParser {
       u = dirs.groups(u.group).parent
       n = n + 1
     }
+    return ks.toIS
+  }
+
+  /** branch `c` (with the branches around it) and the branches `ks` are different branches of one group */
+  def otherBranch(c: CCond, ks: ISZ[CCond]): B = {
     var d = c
-    n = 0
+    var n: Z = 0
     while (!d.isNone && n < limits.maxNesting) {
-      var i: Z = 0
-      while (i < ks.size) {
-        if (ks.data(i).group == d.group && ks.data(i).branch != d.branch) {
+      for (u <- ks) {
+        if (u.group == d.group && u.branch != d.branch) {
           return T
         }
-        i = i + 1
       }
       d = dirs.groups(d.group).parent
       n = n + 1
     }
     return F
+  }
+
+  /** every branch around `c` (and `c`) is one of `ks`: a directive there is on every path to the token of `ks` */
+  def onPath(c: CCond, ks: ISZ[CCond]): B = {
+    var d = c
+    var n: Z = 0
+    while (!d.isNone && n < limits.maxNesting) {
+      if (!ops.ISZOps(ks).exists((u: CCond) => u.group == d.group && u.branch == d.branch)) {
+        return F
+      }
+      d = dirs.groups(d.group).parent
+      n = n + 1
+    }
+    return T
+  }
+
+  /** `c` or a branch around it is `#if 0` */
+  def inZeroBranch(c: CCond): B = {
+    var d = c
+    var n: Z = 0
+    while (!d.isNone && n < limits.maxNesting) {
+      if (d.branch >= 0 && isZero(dirs.groups(d.group).branches(d.branch).own)) {
+        return T
+      }
+      d = dirs.groups(d.group).parent
+      n = n + 1
+    }
+    return F
+  }
+
+  /** after a macro name at `k` the parser consumed: whether a following `(` is its argument list (not for an
+    * object-like macro the file defines as an attribute, a qualifier, nothing, a type, or `, …`) */
+  def macroTakesArgs(k: Z): B = {
+    val r = roleInfoAt(k)
+    return r._2 || !(r._1 == "attr" || r._1 == "empty" || r._1 == "comma" || r._1 == "type")
   }
 
   /** an unknown name the file defines as a macro expanding to nothing or to attributes and qualifiers only */
@@ -1643,9 +1808,10 @@ object CSyntaxParser {
       } else if (t.kind == CTokenKind.Ident && CSyntax.isAttrKeyword(t.text)) {
         k = skipFrom(nextIdx(k))
       } else if (isName(t) && attrRole(k)) {
-        // a macro the file defines as an attribute or qualifier
+        // a macro the file defines as an attribute or qualifier (with its arguments when it is function-like)
+        val fl = roleInfoAt(k)._2
         k = nextIdx(k)
-        if (tokIsP(tokAt(k), "(")) {
+        if (fl && tokIsP(tokAt(k), "(")) {
           k = skipFrom(k)
         }
       } else {
@@ -1893,6 +2059,14 @@ object CSyntaxParser {
           hasType = T
         } else if (CSyntax.isKeyword(s)) {
           done = T
+        } else if (names.classOf(s) != CNameClass.Unknown && tokIsP(la(1), "(") && attrRole(here())) {
+          // a function-like macro the file defines as an attribute, called, though the file also declares the name
+          // (`int align;` … `align(16) void f(void)`: a declaration does not hide a macro)
+          val k = here()
+          advance()
+          skipBalanced()
+          attrs.append(textOf(k, here(), -1))
+          guessed = T
         } else if (!hasType) {
           val c = names.classOf(s)
           if (isKnownType(c)) {
@@ -1917,7 +2091,7 @@ object CSyntaxParser {
             if (how == "macro") {
               val k = here()
               advance()
-              if (isP("(")) {
+              if (isP("(") && macroTakesArgs(k)) {
                 skipBalanced()
               }
               attrs.append(textOf(k, here(), -1))
@@ -1950,7 +2124,7 @@ object CSyntaxParser {
             (CSyntax.isMacroCase(s) || sRole == "attr" || sRole == "empty") && isName(tokAt(skipFrom(nextIdx(here()))))))) {
             val k = here()
             advance()
-            if (isP("(")) {
+            if (isP("(") && macroTakesArgs(k)) {
               skipBalanced()
             }
             attrs.append(textOf(k, here(), -1))
@@ -2327,13 +2501,13 @@ object CSyntaxParser {
     * then `env;`), and never for a macro the file defines as an attribute or a type (`roleAt`) */
   def standaloneMacro(ctx: CCtx.Type): B = {
     val t = cur()
-    if (standaloneTrial || !isName(t) || names.classOf(t.text) != CNameClass.Unknown) {
+    val role = roleAt(here())
+    if (standaloneTrial || !isName(t) || role == "attr" || role == "type") {
+      // (a macro the file defines as an attribute or a type belongs to the declaration after it: `align(16)` on its
+      // own line before `void f(void)`)
       return F
     }
-    val role = roleAt(here())
-    if (role == "attr" || role == "type") {
-      // a macro the file defines as an attribute or a type belongs to the declaration after it (`align(16)` on its
-      // own line before `void f(void)`)
+    if (names.classOf(t.text) != CNameClass.Unknown) {
       return F
     }
     val src = toks.source
@@ -2521,12 +2695,21 @@ object CSyntaxParser {
     }
     // a macro standing for an attribute before the rest of the declarator: `(LIBXML_ATTR_ALLOC_SIZE(1) *f)(…)` (§6.2;
     // a macro call with nothing after it is the declarator itself, below)
-    while (isName(cur()) && names.classOf(cur().text) == CNameClass.Unknown && tokIsP(la(1), "(") &&
-      (attrRole(here()) || (CSyntax.isMacroCase(cur().text) && macroArgsAt(nextIdx(here())) &&
-        declaratorAfter(skipFrom(nextIdx(here())))))) {
-      advance()
-      skipBalanced()
-      markGuess()
+    var attrMore = T
+    while (attrMore) {
+      if (isName(cur()) && tokIsP(la(1), "(") && ((attrRole(here()) && roleInfoAt(here())._2) ||
+        (names.classOf(cur().text) == CNameClass.Unknown && CSyntax.isMacroCase(cur().text) && macroArgsAt(nextIdx(here())) &&
+          declaratorAfter(skipFrom(nextIdx(here())))))) {
+        advance()
+        skipBalanced()
+        markGuess()
+      } else if (isName(cur()) && attrRole(here()) && !roleInfoAt(here())._2 && declaratorAfter(nextIdx(here()))) {
+        // an object-like one: only its name (`API (*f)(void)`)
+        advance()
+        markGuess()
+      } else {
+        attrMore = F
+      }
     }
     var hasPointer = F
     while (isP("*") || isP("^")) {
@@ -2546,8 +2729,9 @@ object CSyntaxParser {
           // (`* A B`: A is the macro unless B is spelled like one and A is not: `cte_t *rootSlot UNUSED;`; macros the
           // file defines decide by their definitions)
           // a macro standing for a qualifier or attribute: `tcb_t *UNUSED p`, `char *__nonnull((1)) f(…)` (§6.2)
+          val k = here()
           advance()
-          if (isP("(")) {
+          if (isP("(") && macroTakesArgs(k)) {
             skipBalanced()
           }
           markGuess()
@@ -3356,10 +3540,12 @@ object CSyntaxParser {
         advance()
       } else if (isName(cur()) && (roleAt(here()) == "empty" || roleAt(here()) == "comma")) {
         // a macro the file defines as nothing or as `, …` after an expression (`f(conn WRITE_DELAYED)`, an element
-        // list ending in `EXTRA_OPTIONS`, §6.2): read as its definition says, opaque
+        // list ending in `EXTRA_OPTIONS`, §6.2): read as its definition says, opaque (the arguments of a function-like
+        // one with it; after an object-like one, a `(` is the expression's own)
         val k = here()
+        val fl = roleInfoAt(k)._2
         advance()
-        if (isP("(")) {
+        if (fl && isP("(")) {
           skipBalanced()
         }
         markGuess()

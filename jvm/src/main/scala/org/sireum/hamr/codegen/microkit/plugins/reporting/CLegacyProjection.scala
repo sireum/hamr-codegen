@@ -12,23 +12,49 @@ import org.sireum.message.{FlatPos, Position}
   * variable after each, and `bool` variables: C4, the projection gives more). Positions are the old scanner's extents
   * computed from the index (DC1). The old scanner reads variables up to the first `#define` (`defineAt`) and functions
   * and `bool` variables after it:
-  *  - a function: from the first `bool` or `void` of its declaration before its name, whatever qualifiers come before
-  *    it (another return type: its first type word), through its body; the end line and column are the closing `}`'s,
+  *  - a function: from the first `bool` or `void` of its declaration before its name that the old scanner would match
+  *    (after whitespace or at the start of the file, and before whitespace or a comment: not `ATTR(void)`), whatever
+  *    qualifiers come before it (otherwise: its first type word), through its body; the end line and column are the closing `}`'s,
   *    and the length stops before it;
-  *  - before the first `#define`, a `volatile` variable: from `volatile` to its `;` (the end the `;`'s, the length
+  *  - before the first `#define`, a `volatile` variable: from `volatile` (matched the same way) to its `;` (the end the `;`'s, the length
   *    before it); after it, a `bool` variable likewise from `bool`, and a `volatile` one from `volatile`;
   *  - another variable (before the first `#define`, the queue variable after a `volatile` one, whatever its type): from
   *    its first type word through its name (the end just after the name). */
 object CLegacyProjection {
 
+  /** the projection of `idx`. The declarators of one declaration share its prefix: the words before each name are
+    * scanned once for the whole declaration, so a declaration of many variables is projected in linear time, however
+    * long its prefix */
   @pure def project(idx: CIndex, uriOpt: Option[String]): CFile = {
     val p = Projector(idx, uriOpt, defineAt(idx))
+    val ts = idx.tokens.tokens
     val items = Buffer.create[CItem]()
+    var declStart: Z = -1
+    var scan: Z = 0
+    var firstVolatile: Z = -1
+    var firstBool: Z = -1
+    var fallback: Z = 0
     for (s <- idx.items) {
       if (s.kind == CSymbolKind.Function && s.isDefinition && s.bodySpanOpt.nonEmpty) {
         items.append(p.method(s))
       } else if (s.kind == CSymbolKind.Global) {
-        items.append(p.field(s))
+        if (s.span.offset != declStart) {
+          declStart = s.span.offset
+          scan = p.tokenAt(declStart)
+          firstVolatile = -1
+          firstBool = -1
+          fallback = p.legacyBegin(s, "")
+        }
+        // (the words before this declarator's name not yet seen)
+        while (scan < ts.size && ts(scan).span.offset < s.nameSpan.offset) {
+          if (p.legacyWord(scan, "volatile") && firstVolatile < 0) {
+            firstVolatile = scan
+          } else if (p.legacyWord(scan, "bool") && firstBool < 0) {
+            firstBool = scan
+          }
+          scan = scan + 1
+        }
+        items.append(p.field(s, firstVolatile, firstBool, fallback))
       }
     }
     return CFile(items = items.toIS)
@@ -73,14 +99,33 @@ object CLegacyProjection {
       return lo
     }
 
-    /** the first token in the declaration of `s` before its name that is one of `words`, -1 if none */
+    @strictpure def isSpace(c: C): B = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\u000B'
+
+    /** token `k` is `word` as the old scanner matches it: after whitespace or at the start of the file, and before
+      * whitespace or a comment */
+    @pure def legacyWord(k: Z, word: String): B = {
+      val t = idx.tokens.tokens(k)
+      if (t.kind != CTokenKind.Ident || t.text != word) {
+        return F
+      }
+      val cs = idx.source.cis
+      val b = t.span.offset
+      val e = t.span.end
+      return (b == 0 || isSpace(cs(b - 1))) && e < cs.size &&
+        (isSpace(cs(e)) || (cs(e) == '/' && e + 1 < cs.size && (cs(e + 1) == '/' || cs(e + 1) == '*')))
+    }
+
+    /** the first token in the declaration of `s` before its name that is one of `words` as the old scanner matches it
+      * (`legacyWord`), -1 if none */
     @pure def wordBefore(s: CSymbol, words: ISZ[String]): Z = {
       val ts = idx.tokens.tokens
       val until = s.nameSpan.offset
       var k = tokenAt(s.span.offset)
       while (k < ts.size && ts(k).span.offset < until) {
-        if (ts(k).kind == CTokenKind.Ident && ops.ISZOps(words).contains(ts(k).text)) {
-          return k
+        for (w <- words) {
+          if (legacyWord(k, w)) {
+            return k
+          }
         }
         k = k + 1
       }
@@ -140,7 +185,9 @@ object CLegacyProjection {
       return CMethod(identifier = s.name, returnType = s.typeText, pos = toClose(legacyBegin(s, ""), body.end - 1))
     }
 
-    @pure def field(s: CSymbol): CItem = {
+    /** variable `s` with the first `volatile` and `bool` before its name (`legacyWord`; -1 if none) and the
+      * declaration's first type word (`legacyBegin` without a word) */
+    @pure def field(s: CSymbol, firstVolatile: Z, firstBool: Z, fallback: Z): CItem = {
       val isVolatile = ops.ISZOps(s.qualifiers).contains("volatile")
       val isBool = isWord(s.typeText, "bool") || isWord(s.typeText, "volatile bool")
       // (the declaration's `;`: its last character)
@@ -148,12 +195,12 @@ object CLegacyProjection {
       val endsAtSemi = semi >= 0 && semi < idx.source.size && idx.source.cis(semi) == ';'
       val globalsPhase: B = s.span.offset < defineAt
       if (endsAtSemi && ((globalsPhase && isVolatile) || (!globalsPhase && (isBool || isVolatile)))) {
+        val w: Z = if (!globalsPhase && isBool) firstBool else firstVolatile
         return CField(identifier = s.name, typ = s.typeText, isVolatile = isVolatile,
-          pos = toClose(legacyBegin(s, if (!globalsPhase && isBool) "bool" else "volatile"), semi))
+          pos = toClose(if (w >= 0) idx.tokens.tokens(w).span.offset else fallback, semi))
       }
       // just after the name: the end is the next character's line and column
-      return CField(identifier = s.name, typ = s.typeText, isVolatile = isVolatile,
-        pos = toClose(legacyBegin(s, ""), s.nameSpan.end))
+      return CField(identifier = s.name, typ = s.typeText, isVolatile = isVolatile, pos = toClose(fallback, s.nameSpan.end))
     }
   }
 }
