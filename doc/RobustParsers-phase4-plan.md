@@ -334,3 +334,87 @@ run alone; 16.4 for nesting when four classes ran together under load 50), CPars
 envelope 300 cases, outside 60 files, grids 362 cases, no failure), CReporterParityTest 4/4, MicrokitTests with the
 robust C reader 39/39 (4 ignored), its 61 reports as in step 9 (41 identical to the old reader's, 20 differing only by
 the parser note). No tracked file changed by the runs.
+
+## Step 11: limitations and the recorded run (2026-12-20)
+
+### Limitations: conditional compilation
+
+What the parser does not do, and how each case shows in the index (`CSyntax`'s Scaladoc states the same envelope):
+
+- **No configuration.** Conditions are kept as text, never evaluated (only a literal `#if 0` is known false), and no
+  combination of nested groups is enumerated. Each symbol carries its innermost branch (`cond`), and
+  `CDirectives.conditionOf` gives the full condition.
+- **Branch by branch only where it fits.** A group is read branch by branch only at a list boundary (file, `extern "C"`,
+  members, block, enumerators), and only when each branch is a whole list of items. Otherwise one branch is read with the
+  source around it, and what was read across it is `uncertain`; the other branches are opaque regions with their
+  conditions. The recorded run has 2,394 such skipped branches: 2,206 in sDDF/Microkit, 182 in `results/`, 6 in the
+  resources. No branch at all is taken only when every branch may hold no C (`#if 0`, `#ifdef __cplusplus`); a C branch
+  with an error is read and its errors are reported.
+- **Joins are conservative.** Typedef names and tags are joined per path after `#endif`. A name that is a typedef on some
+  paths only is `CondTypedef`, and a construct depending on it is recorded with both readings. A tag declared on some
+  paths only is declared again at a later mention. Whether one condition implies another is decided syntactically
+  (conjuncts, and De Morgan for `!(a || b)`), so a mention under an equivalent condition written differently declares
+  the tag again: a guessed, redundant declaration, not a missing one. An include guard is a group like any other, so a
+  typedef inside one is `CondTypedef` with `!defined(G)` after it.
+- **Damage before a group.** A construct damaged at its end (a missing `;`) right before a group can read into the
+  group (C lets a group continue a declaration); the group then joins the damage and is read with fallback, uncertain.
+
+### Limitations: macros
+
+- **Nothing is expanded.** A declaration a macro produces (`DECLARE_X(name);`, `LIST_HEAD(h, e) head;`) is an opaque
+  invocation; the names inside it are not indexed. The manifest counts these regions by kind (`macro invocation used
+  as a declaration`: 9,476 in sDDF/Microkit, and so on).
+- **What decides a macro's role.** An unknown name the file itself defines is read by its definition: expanding to
+  nothing, to qualifiers, storage classes or attributes, to a type, to `, …`, or to the name of a type. Only definitions
+  before the use, and not in another branch of a group around it, count. Otherwise its spelling (all capitals) and
+  position decide, by the §6.2 heuristics; the symbols that depend on such a reading are marked `guessed`.
+- **Headers are not read.** A macro defined in a header the file includes is judged by spelling and position. So
+  `extern` hidden in such a macro (libxml's `XMLPUBVAR`) is not seen, and the declaration is taken as a definition
+  (7 in the oracle run). Unknown type names are guessed as types where only a declarator can follow them, also
+  marked `guessed`.
+- **Function-like macros.** These are only an attribute (`__attribute__` and the like) or opaque: one producing
+  parameters (`MCS_COND(…)`), a declarator (`EXFUN(f, (double))`), or statements passed as arguments is an opaque
+  region with its reason.
+- **K&R definitions** (not required by §6.2) are recovered: the declaration list types the parameters.
+
+### The recorded run
+
+Runs per class in clones of one compiled core, each with its own temp folder (`--java -Xmx6g`), on an Apple M3 Max
+under other sessions' load (load average 12 to 50). Corpora: the test resources at test-submodule revision `f64abea0`
+(the tree also held another session's uncommitted gumboc files); sDDF at `2d68c4acbd7f`; the Microkit install tree
+under `~/devel/git/microkit` (the SDK, libvmm, seL4, the kernel build trees, the toolchain headers; not a git checkout).
+
+| Criterion | Result |
+|---|---|
+| 1 No crash | Every corpus file parses without a crash; the seeded fuzz runs 1,200 mutations of 60 files with no crash and nothing lossy (`CParserRecoveryTest`) |
+| 2 Coverage | Test resources: 4,592 files, 1,195,850 tokens, 0 errors; 0.47% of tokens opaque, 0.98% uncertain, nothing recovered. Bundles: 3,479 entries, 833,831 tokens, 0 errors; 0.88% opaque. `results/`: 16,597 files, 4,487,366 tokens, 0 errors; 0.84% opaque; 374 rosidl FastRTPS headers left out as C++. sDDF/Microkit: 6,903 files, 14,893,697 tokens; 0.88% opaque, 118 tokens recovered. Errors only in the 4 known lwIP defect files, on exactly their lines; 776 C++ headers and 198 seL4 preprocessor inputs left out. Opaque regions by reason: the manifest lines of `CParserCorpusTest` |
+| 2 Oracle (DC2) | 11,484 files against libclang: 3,552 compared in full and 7,932 for recall; every remaining category carries checked evidence (archive `phase4-tools/oracle/recorded-run.*`, `oracle.py selftest`) |
+| 3 Recovery | Inside the envelope: 300 cases with 0 failures. Outside it: 60 files with 0 failures. Grids: 362 cases with 0 failures. The conditional case damages one branch and leaves the rest exact |
+| 4 GUMBO | Not applicable: C carries no GUMBO ids (§6.3) |
+| 5 Parity | 2,098 files the old scanner accepts: 2,175 methods and 1,128 fields at equal positions; every other difference in a category of the matrix; 61 Microkit reports as in step 9 (MicrokitTests 39/39 with the robust reader) |
+| 6 Round trip | Every resource, sDDF/Microkit, and bundle file round-trips exactly (`CParserSpikeTest`; Unicode, NUL, and physical slices in `CParserRecoveryTest`) |
+| 7 Positions | `CParserUnitTest` 45 fixtures, the criterion 7 fixture of step 10 among them |
+| 9 Speed | Below |
+
+**Speed (criterion 9).** Two warm-up rounds, then five timed ones, on one thread, including file reads.
+
+| Measure | Result |
+|---|---|
+| Test resources (4,592 files, 10.9 MB) | New parser 3.7–4.3 s (medians of two runs); the spike's lex and top-level scan 1.75–2.2 s |
+| The 3,423 files the old scanner accepts | New parser 2.5–3.1 s; old scanner 0.74–0.89 s |
+| Largest file (`arm_neon.h`, 31,900 lines, no I/O) | 339–391 ms |
+| `insn-flags.h` (the spike's largest file, 20,460 lines) | About 470 ms; the spike's scan 127–181 ms |
+| Generated 10,043-line file (copies of a Microkit component) | 95–102 ms, against the one-second target |
+| Lookups on a built index (314 symbols) | `function` 258 ns, `global` 370 ns, `symbolAt` 432 ns, `bindings` 281 ns, `fields` 213 ns per call |
+| Scaling (×8 input, linear 8) | Branches 8.8, nesting 9.0, `#elif` chain 8.9, file size 7.9 |
+
+The new parser does more than either comparison point: the spike only scanned top-level declarations, and the old
+scanner only matches `bool`, `void`, and `volatile`. It is about 2–3 times the spike's time per byte, and linear. The
+nesting ratio reached 16.4 once, when four classes ran together under load 50; run alone it was 9.0–9.8.
+
+Runs (`p4/runs8`): CParserUnitTest 45/45, CParserCorpusTest 8/8, CParserRecoveryTest 6/6, CReporterParityTest 4/4,
+CParserSpikeTest 6/6, MicrokitTests with the robust C reader 39/39. No tracked file was changed by the runs.
+
+Phase 4's exit criterion (§11) is met: criteria 1–3, 5–7, and 9 for C (4 does not apply), criterion 2 from this
+recorded run, and the conditional and macro limitations above. A last review of the p4b fixes and this step comes
+before closing.

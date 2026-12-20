@@ -1240,10 +1240,10 @@ explicit approval; report the diffs instead.
 | 8. Build + CAmkES | CMake, Makefile, CAmkES ADL (§7.7, §7.8, §7.10) | Criteria 1–3, 6, 7, 9 for each |
 | 9. Switch-over | Per consumer (Rust/C reporter, AADL report, MSD), each through its own selector (§8 step 4): new parsers become that consumer's default and its old reader is deleted | For that consumer's parsers, all applicable criteria (criterion 2 from a recorded corpus run); its frozen oracle baseline persisted, owner-reviewed, and replaying cleanly (§8 step 8); then owner sign-off. A consumer may switch over before later phases finish |
 
-Progress (2026-12-19): Phases 0 to 3 are done; the phase plans record each step, review, and decision
-(`RobustParsers-phase2-plan.md`, `RobustParsers-phase3-plan.md`). Phase 4 is in progress: steps 0–6 (the C
-lexer, directive structure, typedef table, parser, and symbol table) and their Codex review are done
-(`RobustParsers-phase4-plan.md`). Phases 5 to 9 have not started.
+Progress (2026-12-20): Phases 0 to 3 are done; the phase plans record each step, review, and decision
+(`RobustParsers-phase2-plan.md`, `RobustParsers-phase3-plan.md`). Phase 4 (C) has done all its steps, the two Codex
+reviews and their fixes, the documented conditional and macro limitations, and the recorded run
+(`RobustParsers-phase4-plan.md`); a last review closes it. Phases 5 to 9 have not started.
 
 Artifact lookups for locals become complete with full body parsing in Phase 1; Phase 2
 extends them to Verus proof containers. Rust performance acceptance (criterion 9) is
