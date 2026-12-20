@@ -9,16 +9,22 @@ import org.sireum.message.Reporter
 /** The AADL declarations parser (`RobustParsers-requirements.md` §7.1): packages (`public`/`private` sections, `with`,
   * `renames`, annex libraries, package properties), property sets (property types, definitions, constants), and
   * classifiers of every category (types and implementations, `extends` with prototype bindings, feature group types
-  * with `inverse of`) with their sections: prototypes, features, subcomponents (arrays), internal and processor
-  * features, calls, connections, flows (specifications, implementations, end-to-end flows), modes and mode
-  * transitions, property associations (values kept as opaque spans; the `{ … }` lists of a feature, subcomponent, or
-  * connection owned by it), and annex subclauses (bodies opaque, the GUMBO ones read by the GUMBO parser).
+  * with `inverse of`) with their sections: prototypes (component, feature group, and `in`/`out` `feature` ones),
+  * features, subcomponents (prototype bindings, arrays of any dimension, element implementations), internal and
+  * processor features, calls, connections, flows (specifications, implementations, end-to-end flows), modes and mode
+  * transitions, property associations (values kept as opaque spans; the `{ … }` lists of a feature, subcomponent,
+  * connection, mode, transition, or call sequence owned by it), and annex subclauses (bodies opaque, the GUMBO ones read
+  * by the GUMBO parser). Names are the tokens' texts joined (`P::T.i`, whatever trivia lies between them).
   *
-  * Recovery envelope (§4). A damaged item is skipped to its `;` (at its own bracket depth), or up to the next section
-  * keyword or the classifier's `end`, and kept as an `Error` symbol with a recovered region; the section goes on with
-  * its next item. A classifier missing its `end` closes where the next classifier, package, or property set starts
-  * (reported; what it holds is uncertain). Lexical damage (an unterminated string or annex body) runs to the end of the
-  * file, as the lexer reports. Never halts: no recursion but one level for call sequences; linear in the tokens. */
+  * Recovery envelope (§4). A damaged item is skipped to its `;` (outside any `{ … }` or `[ … ]` it opened), or up to the
+  * next section keyword, `end`, or classifier start, whichever comes first, counted from the item's first token (so the
+  * boundary where the damage shows is kept), and kept as an `Error` symbol with a recovered region; the section goes on
+  * with its next item. An unclosed `(`, `[`, or `{` is reported where a `;` (for `(`), or a section keyword, `end`, or
+  * classifier start first on its line, shows it cannot continue. A classifier, package, or property set missing its
+  * `end` is reported, where the next one starts or at the end of the file, and is uncertain. Lexical damage (an
+  * unterminated string or annex body) runs to the end of the file, as the lexer reports; an unterminated annex and
+  * what its GUMBO parser reads in it are uncertain. Never halts: no recursion but one level for call sequences; linear
+  * in the tokens. */
 object AadlSyntax {
 
   val kind: String = "AadlParser"
@@ -48,7 +54,8 @@ object AadlSyntax {
     val gumbo = Buffer.create[(Z, GumboAnnex)]()
     var gumboErrors: Z = 0
     for (s <- p.syms.toIS if s.isAnnex && s.lower == "gumbo" && s.valueSpanOpt.nonEmpty) {
-      val g = GumboSyntax.parse(source, s.valueSpanOpt.get, GumboDialect.Aadl, s.kind == AadlSymbolKind.AnnexLibrary, reporter)
+      val g = GumboSyntax.parse(source = source, body = s.valueSpanOpt.get, dialect = GumboDialect.Aadl,
+        isLibrary = s.kind == AadlSymbolKind.AnnexLibrary, uncertain = s.uncertain, reporter = reporter)
       gumbo.append((s.id, g))
       gumboErrors = gumboErrors + g.lexErrors + g.parseErrors
     }
@@ -125,6 +132,11 @@ object AadlSyntax {
     return conversions.String.fromCis(ops.ISZOps(cis).slice(ts(from).span.offset, ts(to - 1).span.end))
   }
 
+  /** the texts of tokens `from until to` joined without what lies between them (names) */
+  def joined(from: Z, to: Z): String = {
+    return st"${(for (k <- from until to) yield ts(k).text, "")}".render
+  }
+
   def err(span: Span, msg: String): Unit = {
     errs.append((span, msg))
   }
@@ -156,7 +168,11 @@ object AadlSyntax {
     syms.data(id) = s
   }
 
-  // ------------------------------------------------------------------------------------------------ recovery
+  def markUncertain(id: Z): Unit = {
+    setSym(id, syms.data(id)(uncertain = T))
+  }
+
+  // ------------------------------------------------------------------------------------------------ boundaries
 
   /** a section keyword (or the classifier's `end`) at the cursor: where items stop */
   def atSectionStart(): B = {
@@ -179,17 +195,13 @@ object AadlSyntax {
     return i < 0 || cis(i) == '\n' || cis(i) == '\r'
   }
 
-  /** the start of a classifier, package, or property set, first on its line (a classifier missing its `end` closes
-    * there; the same words inside an item, `in data port`, do not count) */
-  def atUnitStart(): B = {
-    val w = cur().lower
-    if (cur().kind != AadlTokenKind.Ident || !firstOnLine(pos)) {
+  /** a classifier, package, or property set starts at the cursor (in a package, where nothing else can) */
+  def atUnitHead(): B = {
+    if (cur().kind != AadlTokenKind.Ident) {
       return F
     }
-    if (w == "package" || (w == "property" && laW(1, "set"))) {
-      return T
-    }
-    if (w == "feature" && laW(1, "group")) {
+    val w = cur().lower
+    if (w == "package" || (w == "property" && laW(1, "set")) || (w == "feature" && laW(1, "group"))) {
       return T
     }
     if (AadlSyntax.isSingleCategory(w)) {
@@ -199,24 +211,60 @@ object AadlSyntax {
     return F
   }
 
-  /** past the next `;` at this bracket depth, stopping before a section keyword, `end`, or a unit start at depth 0 */
-  def sync(): Unit = {
+  /** a unit start first on its line: where a classifier missing its `end`, or an item, stops (the same words inside an
+    * item, `in data port`, do not count) */
+  def atUnitStart(): B = {
+    return atUnitHead() && firstOnLine(pos)
+  }
+
+  /** a boundary first on its line: a section keyword, `end`, or a unit start (where an unclosed bracket stops) */
+  def atLineBoundary(): B = {
+    return firstOnLine(pos) && (atSectionStart() || atUnitHead())
+  }
+
+  // ------------------------------------------------------------------------------------------------ recovery
+
+  /** from the cursor, past the `;` that ends the item starting at token `itemStart` (outside any `{ … }` or `[ … ]`
+    * opened since), stopping before a section keyword, `end`, or unit start (at the item's own level, or first on its
+    * line at any depth), and before a `}` that closes a list around the item; never before `itemStart`'s own token */
+  def sync(itemStart: Z): Unit = {
     val start = pos
-    var depth: Z = 0
+    var braces: Z = 0
+    var brackets: Z = 0
+    var parens: Z = 0
     var done = F
     while (!done && !atEnd()) {
-      val t = cur()
-      if (depth == 0 && pos > start && (atSectionStart() || atUnitStart())) {
+      val boundary: B = pos > itemStart && ((braces + brackets + parens == 0 && (atSectionStart() || atUnitStart())) ||
+        atLineBoundary())
+      if (boundary) {
         done = T
-      } else if (t.isPunct("(") || t.isPunct("[") || t.isPunct("{")) {
-        depth = depth + 1
+      } else if (isP("{")) {
+        braces = braces + 1
         advance()
-      } else if (t.isPunct(")") || t.isPunct("]") || t.isPunct("}")) {
-        if (depth > 0) {
-          depth = depth - 1
+      } else if (isP("[")) {
+        brackets = brackets + 1
+        advance()
+      } else if (isP("(")) {
+        parens = parens + 1
+        advance()
+      } else if (isP("}")) {
+        if (braces == 0) {
+          done = T
+        } else {
+          braces = braces - 1
+          advance()
+        }
+      } else if (isP("]")) {
+        if (brackets > 0) {
+          brackets = brackets - 1
         }
         advance()
-      } else if (t.isPunct(";") && depth == 0) {
+      } else if (isP(")")) {
+        if (parens > 0) {
+          parens = parens - 1
+        }
+        advance()
+      } else if (isP(";") && braces == 0 && brackets == 0) {
         advance()
         done = T
       } else {
@@ -228,20 +276,49 @@ object AadlSyntax {
     }
   }
 
-  /** a damaged item from token `start`: reported at the cursor, skipped, kept as an `Error` symbol */
+  /** a damaged item starting at token `start`: reported at the cursor, skipped, kept as an `Error` symbol */
   def damaged(start: Z, owner: Z, section: String, msg: String): Unit = {
     errHere(msg)
-    sync()
+    sync(start)
     if (pos == start) {
       advance()
     }
-    val id = add(AadlSymbolKind.Error, "", Span(ts(start).span.offset, 0), spanFrom(start), owner, section)
-    setSym(id, syms.data(id)(uncertain = T))
+    val id = add(kind = AadlSymbolKind.Error, name = "", nameSpan = Span(ts(start).span.offset, 0), span = spanFrom(start),
+      owner = owner, section = section)
+    markUncertain(id)
+  }
+
+  /** past a bracketed group at the cursor (`(`, `[`, or `{`) and what it holds, balanced by depth; an unclosed one is
+    * reported where a `;` or a boundary first on its line shows it cannot continue (and the cursor stays there). T when
+    * it closed. */
+  def skipBalanced(): B = {
+    val opener = cur()
+    var depth: Z = 0
+    var first = T
+    while (!atEnd() && (first || depth > 0)) {
+      if (!first && depth > 0 && (isP(";") || atLineBoundary())) {
+        err(opener.span, s"Unclosed '${opener.text}'")
+        return F
+      }
+      first = F
+      val t = cur()
+      if (t.isPunct("(") || t.isPunct("[") || t.isPunct("{")) {
+        depth = depth + 1
+      } else if (t.isPunct(")") || t.isPunct("]") || t.isPunct("}")) {
+        depth = depth - 1
+      }
+      advance()
+    }
+    if (depth > 0) {
+      err(opener.span, s"Unclosed '${opener.text}'")
+      return F
+    }
+    return T
   }
 
   // ------------------------------------------------------------------------------------------------ names
 
-  /** `A::B::C` (a package or property name); the token index after it */
+  /** `A::B::C` (a package or property name): the tokens' texts joined */
   def qualifiedName(): String = {
     val b = pos
     if (cur().kind != AadlTokenKind.Ident) {
@@ -252,7 +329,7 @@ object AadlSyntax {
       advance()
       advance()
     }
-    return textOf(b, pos)
+    return joined(b, pos)
   }
 
   /** a classifier reference `A::B::T` or `A::B::T.i` */
@@ -266,7 +343,7 @@ object AadlSyntax {
       advance()
       advance()
     }
-    return textOf(b, pos)
+    return joined(b, pos)
   }
 
   // ------------------------------------------------------------------------------------------------ units
@@ -297,7 +374,7 @@ object AadlSyntax {
     advance()
     val b = pos
     classifierRef()
-    val written = textOf(b, pos)
+    val written = joined(b, pos)
     if (AadlLexer.lowerAscii(written) != AadlLexer.lowerAscii(name)) {
       // (a check OSATE makes in validation, not in its grammar: a warning here)
       warns.append((if (pos > b) spanFrom(b) else cur().span, s"'end $written' does not match '$name'"))
@@ -313,9 +390,11 @@ object AadlSyntax {
     if (name == "") {
       errHere("Expected a package name")
     }
-    val pid = add(AadlSymbolKind.Package, name, if (pos > nb) spanFrom(nb) else cur().span, spanFrom(start), -1, "")
+    val pid = add(kind = AadlSymbolKind.Package, name = name, nameSpan = if (pos > nb) spanFrom(nb) else cur().span,
+      span = spanFrom(start), owner = -1, section = "")
     var section: String = ""
     var done = F
+    var closed = F
     while (!done && !atEnd()) {
       if (isW("public") || isW("private")) {
         section = cur().lower
@@ -332,38 +411,48 @@ object AadlSyntax {
       } else if (atEndKw()) {
         endOf(name)
         done = T
+        closed = T
       } else if (isW("package") || (isW("property") && laW(1, "set"))) {
         errHere(s"Expected 'end $name;' before the next unit")
         done = T
-      } else if (atUnitStart()) {
+      } else if (atUnitHead()) {
         classifier(pid, section)
       } else {
-        damaged(pos, pid, section, s"Expected a classifier, 'with', 'renames', an annex library, or 'end $name;'")
+        damaged(start = pos, owner = pid, section = section,
+          msg = s"Expected a classifier, 'with', 'renames', an annex library, or 'end $name;'")
       }
     }
-    setSym(pid, syms.data(pid)(span = spanFrom(start)))
+    if (!done) {
+      errHere(s"Expected 'end $name;' (the file ends first)")
+    }
+    setSym(pid, syms.data(pid)(span = spanFrom(start), uncertain = !closed || syms.data(pid).uncertain))
   }
 
   def withClause(owner: Z, section: String): Unit = {
     val start = pos
     advance()
+    val ids = Buffer.create[Z]()
     var more = T
     while (more && !atEnd()) {
       val nb = pos
       val nm = qualifiedName()
       if (nm == "") {
-        damaged(start, owner, section, "Expected a package or property set name after 'with'")
+        damaged(start = start, owner = owner, section = section, msg = "Expected a package or property set name after 'with'")
         return
       }
-      val id = add(AadlSymbolKind.With, nm, spanFrom(nb), spanFrom(nb), owner, section)
-      setSym(id, syms.data(id)(span = spanFrom(start)))
+      ids.append(add(kind = AadlSymbolKind.With, name = nm, nameSpan = spanFrom(nb), span = spanFrom(nb), owner = owner,
+        section = section))
       if (isP(",")) {
         advance()
       } else {
         more = F
       }
     }
-    expectP(";")
+    val ok = expectP(";")
+    // (each name's span is the whole clause, through its `;`)
+    for (id <- ids.toIS) {
+      setSym(id, syms.data(id)(span = spanFrom(start), uncertain = !ok))
+    }
   }
 
   def renames(owner: Z, section: String): Unit = {
@@ -375,14 +464,15 @@ object AadlSyntax {
       nameSpan = cur().span
       advance()
     }
-    sync()
-    val id = add(AadlSymbolKind.Renames, name, nameSpan, spanFrom(start), owner, section)
+    sync(start)
+    val id = add(kind = AadlSymbolKind.Renames, name = name, nameSpan = nameSpan, span = spanFrom(start), owner = owner,
+      section = section)
     setSym(id, syms.data(id)(detail = textOf(start, pos)))
   }
 
   // ------------------------------------------------------------------------------------------------ classifiers
 
-  /** a component category at the cursor: (its words in lower case, how many tokens), ("", 0) if none */
+  /** a component category at token `pos + k`: (its words in lower case, how many tokens), ("", 0) if none */
   def categoryAt(k: Z): (String, Z) = {
     val t = la(k)
     if (t.kind != AadlTokenKind.Ident) {
@@ -426,7 +516,7 @@ object AadlSyntax {
     val nb = pos
     val name: String = if (kind == AadlSymbolKind.ComponentImplementation) classifierRef() else qualifiedName()
     if (name == "") {
-      damaged(start, owner, section, s"Expected the name of a $category")
+      damaged(start = start, owner = owner, section = section, msg = s"Expected the name of a $category")
       return
     }
     val nameSpan = spanFrom(nb)
@@ -441,7 +531,7 @@ object AadlSyntax {
         extendsText = st"$extendsText ${textOf(pb, pos)}".render
       }
     }
-    val id = add(kind, name, nameSpan, spanFrom(start), owner, section)
+    val id = add(kind = kind, name = name, nameSpan = nameSpan, span = spanFrom(start), owner = owner, section = section)
     setSym(id, syms.data(id)(headerSpan = spanFrom(start), category = category, extendsText = extendsText))
     var done = F
     var closed = F
@@ -475,6 +565,7 @@ object AadlSyntax {
         sec = "properties"
       } else if (isW("annex")) {
         annexDecl(id, "annex", AadlSymbolKind.AnnexSubclause)
+        sec = "annex"
       } else if (kind == AadlSymbolKind.FeatureGroupType && isW("inverse") && laW(1, "of")) {
         advance()
         advance()
@@ -486,35 +577,16 @@ object AadlSyntax {
       } else if (isW("none") && la(1).isPunct(";")) {
         advance()
         advance()
-      } else if (sec == "") {
-        damaged(pos, id, sec, "Expected a section or 'end'")
+      } else if (sec == "" || sec == "annex" || sec == "properties") {
+        damaged(start = pos, owner = id, section = sec, msg = "Expected a section or 'end'")
       } else {
         item(id, sec, kind)
       }
     }
-    setSym(id, syms.data(id)(span = spanFrom(start), uncertain = !closed || syms.data(id).uncertain))
-  }
-
-  /** past a bracketed group at the cursor (`(`, `[`, or `{`) and what it holds, balanced by depth */
-  def skipBalanced(): Unit = {
-    var depth: Z = 0
-    var first = T
-    while (!atEnd() && (first || depth > 0)) {
-      first = F
-      val t = cur()
-      if (t.isPunct("(") || t.isPunct("[") || t.isPunct("{")) {
-        depth = depth + 1
-      } else if (t.isPunct(")") || t.isPunct("]") || t.isPunct("}")) {
-        depth = depth - 1
-      } else if (t.isPunct(";") && depth > 0 && (la(1).kind == AadlTokenKind.Eof)) {
-        depth = 0
-      }
-      advance()
-      if (depth > 0 && atSectionStart() && !atEndKw()) {
-        // (a section keyword inside brackets: the bracket was not closed)
-        depth = 0
-      }
+    if (!done) {
+      errHere(s"Expected 'end $name;' (the file ends first)")
     }
+    setSym(id, syms.data(id)(span = spanFrom(start), uncertain = !closed || syms.data(id).uncertain))
   }
 
   // ------------------------------------------------------------------------------------------------ items
@@ -527,7 +599,7 @@ object AadlSyntax {
       return
     }
     if (cur().kind != AadlTokenKind.Ident || !la(1).isPunct(":")) {
-      damaged(start, owner, sec, "Expected 'name :'")
+      damaged(start = start, owner = owner, section = sec, msg = "Expected 'name :'")
       return
     }
     val nameTok = pos
@@ -553,7 +625,11 @@ object AadlSyntax {
       else if (sec == "flows" && ckind == AadlSymbolKind.ComponentImplementation) AadlSymbolKind.FlowImpl
       else if (sec == "flows") AadlSymbolKind.FlowSpec
       else AadlSymbolKind.Error
-    val id = add(kind, name, ts(nameTok).span, spanFrom(start), owner, sec)
+    if (kind == AadlSymbolKind.Error) {
+      damaged(start = start, owner = owner, section = sec, msg = s"Unexpected item in section '$sec'")
+      return
+    }
+    val id = add(kind = kind, name = name, nameSpan = ts(nameTok).span, span = spanFrom(start), owner = owner, section = sec)
     setSym(id, syms.data(id)(refined = refined))
     // the kind words
     val kb = pos
@@ -581,6 +657,14 @@ object AadlSyntax {
       if (c._2 == 0 && isW("feature") && laW(1, "group")) {
         advance()
         advance()
+      } else if (c._2 == 0 && kind == AadlSymbolKind.Prototype && (isW("in") || isW("out") || isW("feature"))) {
+        // a feature prototype `[in|out] feature`
+        if (isW("in") || isW("out")) {
+          advance()
+        }
+        if (isW("feature")) {
+          advance()
+        }
       }
     } else {
       while (cur().kind == AadlTokenKind.Ident && AadlSyntax.isFeatureWord(cur().lower) &&
@@ -595,28 +679,36 @@ object AadlSyntax {
     var classifierText: String = ""
     var inverseOf: String = ""
     var detail: String = ""
+    var ok = T
     if (kind == AadlSymbolKind.Feature || kind == AadlSymbolKind.Subcomponent || kind == AadlSymbolKind.Prototype) {
+      // (no classifier read at a boundary: a missing `;` before `flows` or `end` leaves them be)
+      val atBoundary: B = atSectionStart() || atEndKw() || atUnitHead()
       if (ops.StringOps(category).endsWith("inverse of")) {
         inverseOf = classifierRef()
         category = ops.StringOps(category).substring(0, category.size - " inverse of".size)
-      } else if (cur().kind == AadlTokenKind.Ident && !isW("in") && !isW("applies")) {
+      } else if (cur().kind == AadlTokenKind.Ident && !isW("in") && !isW("applies") && !atBoundary) {
         classifierText = classifierRef()
       }
-      if (isP("[")) {
-        val ab = pos
-        skipBalanced()
+      // prototype bindings, array dimensions, element implementations
+      if (isP("(")) {
+        ok = skipBalanced() && ok
+      }
+      val ab = pos
+      while (isP("[")) {
+        ok = skipBalanced() && ok
+      }
+      if (pos > ab) {
         detail = textOf(ab, pos)
       }
       if (isP("(")) {
-        // prototype bindings of a subcomponent
-        skipBalanced()
+        ok = skipBalanced() && ok
       }
     } else {
       // a connection's `src -> dst`, a flow's path: as written, up to `{`, `in modes`, or `;`
       val db = pos
       while (!atEnd() && !isP(";") && !isP("{") && !(isW("in") && laW(1, "modes")) && !atSectionStart() && !atUnitStart()) {
         if (isP("(") || isP("[")) {
-          skipBalanced()
+          ok = skipBalanced() && ok
         } else {
           advance()
         }
@@ -632,7 +724,7 @@ object AadlSyntax {
       advance()
       advance()
       if (isP("(")) {
-        skipBalanced()
+        ok = skipBalanced() && ok
       }
       detail = if (detail == "") textOf(mb, pos) else st"$detail ${textOf(mb, pos)}".render
     }
@@ -640,14 +732,14 @@ object AadlSyntax {
       advance()
     } else {
       errHere("Expected ';'")
-      sync()
-      setSym(id, syms.data(id)(uncertain = T))
+      sync(start)
+      ok = F
     }
     setSym(id, syms.data(id)(span = spanFrom(start), category = category, classifier = classifierText,
-      inverseOf = inverseOf, detail = detail))
+      inverseOf = inverseOf, detail = detail, uncertain = !ok))
   }
 
-  /** a mode `m: [initial] mode [{…}];` or a transition `[t:] src -[ triggers ]-> dst;` */
+  /** a mode `m: [initial] mode [{…}];` or a transition `[t:] src -[ triggers ]-> dst [{…}];` */
   def modeItem(owner: Z, sec: String): Unit = {
     val start = pos
     var name: String = ""
@@ -662,42 +754,58 @@ object AadlSyntax {
       while (isW("initial") || isW("mode")) {
         advance()
       }
-      val id = add(AadlSymbolKind.Mode, name, nameSpan, spanFrom(start), owner, sec)
+      val id = add(kind = AadlSymbolKind.Mode, name = name, nameSpan = nameSpan, span = spanFrom(start), owner = owner,
+        section = sec)
       if (isP("{")) {
         advance()
         propertyList(id)
       }
-      if (!isP(";")) {
-        damaged(start, owner, sec, "Expected ';'")
-        return
+      if (isP(";")) {
+        advance()
+      } else {
+        errHere("Expected ';'")
+        sync(start)
+        markUncertain(id)
       }
-      advance()
       setSym(id, syms.data(id)(span = spanFrom(start)))
       return
     }
-    // a transition: tokens up to `;`
+    // a transition: tokens up to `{` or `;`
     val db = pos
-    while (!atEnd() && !isP(";") && !atSectionStart() && !atUnitStart()) {
+    while (!atEnd() && !isP(";") && !isP("{") && !atSectionStart() && !atUnitStart()) {
       advance()
     }
-    if (!isP(";") || pos == db) {
-      damaged(start, owner, sec, "Expected a mode or a mode transition")
+    if (pos == db || !(isP(";") || isP("{"))) {
+      damaged(start = start, owner = owner, section = sec, msg = "Expected a mode or a mode transition")
       return
     }
-    val id = add(AadlSymbolKind.ModeTransition, name, nameSpan, spanFrom(start), owner, sec)
+    val id = add(kind = AadlSymbolKind.ModeTransition, name = name, nameSpan = nameSpan, span = spanFrom(start),
+      owner = owner, section = sec)
     setSym(id, syms.data(id)(detail = textOf(db, pos)))
-    advance()
+    if (isP("{")) {
+      advance()
+      propertyList(id)
+    }
+    if (isP(";")) {
+      advance()
+    } else {
+      errHere("Expected ';'")
+      sync(start)
+      markUncertain(id)
+    }
     setSym(id, syms.data(id)(span = spanFrom(start)))
   }
 
-  /** `seq : { c1 : subprogram X; … } [in modes (…)];` */
+  /** `seq : { c1 : subprogram X; … } [{…}] [in modes (…)];` */
   def callSequence(owner: Z, start: Z, nameTok: Z, refined: B): Unit = {
-    val id = add(AadlSymbolKind.CallSequence, ts(nameTok).text, ts(nameTok).span, spanFrom(start), owner, "calls")
     if (!isP("{")) {
-      damaged(start, owner, "calls", "Expected '{' starting a call sequence")
+      damaged(start = start, owner = owner, section = "calls", msg = "Expected '{' starting a call sequence")
       return
     }
+    val id = add(kind = AadlSymbolKind.CallSequence, name = ts(nameTok).text, nameSpan = ts(nameTok).span,
+      span = spanFrom(start), owner = owner, section = "calls")
     advance()
+    var ok = T
     while (!atEnd() && !isP("}") && !atSectionStart() && !atUnitStart()) {
       val cb = pos
       if (cur().kind == AadlTokenKind.Ident && la(1).isPunct(":")) {
@@ -712,26 +820,36 @@ object AadlSyntax {
             advance()
           }
         }
-        val cid = add(AadlSymbolKind.Call, ts(cn).text, ts(cn).span, spanFrom(cb), id, "calls")
+        val cid = add(kind = AadlSymbolKind.Call, name = ts(cn).text, nameSpan = ts(cn).span, span = spanFrom(cb),
+          owner = id, section = "calls")
         setSym(cid, syms.data(cid)(detail = textOf(db, pos)))
         if (isP(";")) {
           advance()
+        } else {
+          errHere("Expected ';'")
+          markUncertain(cid)
+          ok = F
         }
         setSym(cid, syms.data(cid)(span = spanFrom(cb)))
       } else {
-        damaged(cb, id, "calls", "Expected a call 'name : subprogram …;'")
+        damaged(start = cb, owner = id, section = "calls", msg = "Expected a call 'name : subprogram …;'")
+        ok = F
       }
     }
-    expectP("}")
+    ok = expectP("}") && ok
+    if (isP("{")) {
+      advance()
+      propertyList(id)
+    }
     if (isW("in") && laW(1, "modes")) {
       advance()
       advance()
       if (isP("(")) {
-        skipBalanced()
+        ok = skipBalanced() && ok
       }
     }
-    expectP(";")
-    setSym(id, syms.data(id)(span = spanFrom(start), refined = refined))
+    ok = expectP(";") && ok
+    setSym(id, syms.data(id)(span = spanFrom(start), refined = refined, uncertain = !ok))
   }
 
   // ------------------------------------------------------------------------------------------------ properties
@@ -743,26 +861,31 @@ object AadlSyntax {
         advance()
         advance()
       } else {
-        propertyAssociation(owner, sec, ";")
+        propertyAssociation(owner, sec)
       }
     }
   }
 
-  /** `{ P => v; Q => w; }` after a feature, subcomponent, connection, or mode (the `{` consumed) */
+  /** `{ P => v; Q => w; }` after a feature, subcomponent, connection, mode, transition, or call sequence (the `{`
+    * consumed) */
   def propertyList(owner: Z): Unit = {
     while (!atEnd() && !isP("}") && !atSectionStart() && !atUnitStart()) {
-      propertyAssociation(owner, "properties", ";")
+      propertyAssociation(owner, "properties")
     }
-    expectP("}")
+    if (!expectP("}")) {
+      markUncertain(owner)
+    }
   }
 
-  /** `P => v [applies to …] [in binding (…)] [in modes (…)];` with `P` or `S::P`, `=>` or `+=>`, optional `constant` */
-  def propertyAssociation(owner: Z, sec: String, term: String): Unit = {
+  /** `P => v [applies to …] [in binding (…)] [in modes (…)];` with `P` or `S::P`, `=>` or `+=>`, optional `constant`.
+    * The value runs to a `;` outside any `[ … ]` (records hold `;`), a `}`, `applies to`, or `in modes`/`in binding`,
+    * or to a boundary first on its line (an unclosed bracket, reported). */
+  def propertyAssociation(owner: Z, sec: String): Unit = {
     val start = pos
     val nb = pos
     val name = qualifiedName()
     if (name == "" || !(isP("=>") || isP("+=>"))) {
-      damaged(start, owner, sec, "Expected a property association 'Name => value;'")
+      damaged(start = start, owner = owner, section = sec, msg = "Expected a property association 'Name => value;'")
       return
     }
     val nameSpan = spanFrom(nb)
@@ -772,26 +895,49 @@ object AadlSyntax {
       advance()
     }
     val vb = pos
-    var depth: Z = 0
-    while (!atEnd() && !(depth == 0 && (isP(term) || isP("}") || isW("applies") ||
-      (isW("in") && (laW(1, "modes") || laW(1, "binding"))))) && !(depth == 0 && (atSectionStart() || atUnitStart()))) {
-      if (isP("(") || isP("[")) {
-        depth = depth + 1
-      } else if ((isP(")") || isP("]")) && depth > 0) {
-        depth = depth - 1
+    var parens: Z = 0
+    var brackets: Z = 0
+    var ok = T
+    var done = F
+    while (!done && !atEnd()) {
+      val level0: B = parens == 0 && brackets == 0
+      if (isP(";") && brackets == 0) {
+        done = T
+      } else if (level0 && (isP("}") || isW("applies") || (isW("in") && (laW(1, "modes") || laW(1, "binding"))) ||
+        atSectionStart() || atUnitStart())) {
+        done = T
+      } else if (!level0 && atLineBoundary()) {
+        done = T
+      } else if (isP("(")) {
+        parens = parens + 1
+        advance()
+      } else if (isP("[")) {
+        brackets = brackets + 1
+        advance()
+      } else if (isP(")") && parens > 0) {
+        parens = parens - 1
+        advance()
+      } else if (isP("]") && brackets > 0) {
+        brackets = brackets - 1
+        advance()
+      } else {
+        advance()
       }
-      advance()
+    }
+    if (parens > 0 || brackets > 0) {
+      err(ts(vb).span, s"Unclosed '${if (parens > 0) "(" else "["}' in the value of '$name'")
+      ok = F
     }
     val valueSpan: Span = if (pos > vb) spanFrom(vb) else Span(cur().span.offset, 0)
     // `applies to …`, `in binding (…)`, `in modes (…)`
     val tb = pos
     var tailDone = F
-    while (!tailDone && !atEnd() && !isP(term) && !isP("}")) {
+    while (!tailDone && !atEnd() && !isP(";") && !isP("}")) {
       if (isW("in") && (laW(1, "modes") || laW(1, "binding"))) {
         advance()
         advance()
       } else if (isP("(") || isP("[")) {
-        skipBalanced()
+        ok = skipBalanced() && ok
       } else if (atSectionStart() || atUnitStart()) {
         tailDone = T
       } else {
@@ -799,35 +945,41 @@ object AadlSyntax {
       }
     }
     val tail = textOf(tb, pos)
-    val id = add(AadlSymbolKind.PropertyAssociation, name, nameSpan, spanFrom(start), owner, sec)
-    if (isP(term)) {
+    val id = add(kind = AadlSymbolKind.PropertyAssociation, name = name, nameSpan = nameSpan, span = spanFrom(start),
+      owner = owner, section = sec)
+    if (isP(";")) {
       advance()
     } else {
-      errHere(s"Expected '$term'")
-      setSym(id, syms.data(id)(uncertain = T))
+      errHere("Expected ';'")
+      ok = F
     }
-    setSym(id, syms.data(id)(span = spanFrom(start), category = op, detail = tail, valueSpanOpt = Some(valueSpan)))
+    setSym(id, syms.data(id)(span = spanFrom(start), category = op, detail = tail, valueSpanOpt = Some(valueSpan),
+      uncertain = !ok))
   }
 
   // ------------------------------------------------------------------------------------------------ annexes
 
-  /** `annex Name {** … **} [in modes (…)];` */
+  /** `annex Name {** … **} [in modes (…)];` (an unterminated body: the rest of the file, the annex uncertain) */
   def annexDecl(owner: Z, sec: String, kind: AadlSymbolKind.Type): Unit = {
     val start = pos
     advance()
     if (cur().kind != AadlTokenKind.Ident) {
-      damaged(start, owner, sec, "Expected an annex name")
+      damaged(start = start, owner = owner, section = sec, msg = "Expected an annex name")
       return
     }
     val nameTok = pos
     advance()
     var body: Option[Span] = None()
+    var ok = T
     if (cur().kind == AadlTokenKind.Annex) {
       val b = cur().span
-      body = Some(Span(b.offset + 3, if (b.length >= 6) b.length - 6 else 0))
+      val closed: B = b.length >= 6 && ops.StringOps(cur().text).endsWith("**}")
+      body = Some(Span(b.offset + 3, if (closed) b.length - 6 else if (b.length >= 3) b.length - 3 else 0))
+      ok = closed
       advance()
     } else if (!isW("none")) {
       errHere("Expected '{** … **}' or 'none'")
+      ok = F
     } else {
       advance()
     }
@@ -835,12 +987,13 @@ object AadlSyntax {
       advance()
       advance()
       if (isP("(")) {
-        skipBalanced()
+        ok = skipBalanced() && ok
       }
     }
-    expectP(";")
-    val id = add(kind, ts(nameTok).text, ts(nameTok).span, spanFrom(start), owner, sec)
-    setSym(id, syms.data(id)(category = ts(nameTok).text, valueSpanOpt = body))
+    ok = expectP(";") && ok
+    val id = add(kind = kind, name = ts(nameTok).text, nameSpan = ts(nameTok).span, span = spanFrom(start), owner = owner,
+      section = sec)
+    setSym(id, syms.data(id)(category = ts(nameTok).text, valueSpanOpt = body, uncertain = !ok))
   }
 
   // ------------------------------------------------------------------------------------------------ property sets
@@ -854,32 +1007,39 @@ object AadlSyntax {
     if (name == "") {
       errHere("Expected a property set name")
     }
-    val sid = add(AadlSymbolKind.PropertySet, name, if (pos > nb) spanFrom(nb) else cur().span, spanFrom(start), -1, "")
+    val sid = add(kind = AadlSymbolKind.PropertySet, name = name, nameSpan = if (pos > nb) spanFrom(nb) else cur().span,
+      span = spanFrom(start), owner = -1, section = "")
     if (isW("is")) {
       advance()
     } else {
       errHere("Expected 'is'")
     }
     var done = F
+    var closed = F
     while (!done && !atEnd()) {
       if (isW("with")) {
         withClause(sid, "")
       } else if (atEndKw()) {
         endOf(name)
         done = T
+        closed = T
       } else if (isW("package") || (isW("property") && laW(1, "set"))) {
         errHere(s"Expected 'end $name;' before the next unit")
         done = T
       } else if (cur().kind == AadlTokenKind.Ident && la(1).isPunct(":")) {
         propertyDecl(sid)
       } else {
-        damaged(pos, sid, "", "Expected a property type, definition, or constant")
+        damaged(start = pos, owner = sid, section = "", msg = "Expected a property type, definition, or constant")
       }
     }
-    setSym(sid, syms.data(sid)(span = spanFrom(start)))
+    if (!done) {
+      errHere(s"Expected 'end $name;' (the file ends first)")
+    }
+    setSym(sid, syms.data(sid)(span = spanFrom(start), uncertain = !closed || syms.data(sid).uncertain))
   }
 
-  /** `N : type …;`, `N : constant T => v;`, or `N : [inherit] T applies to (…);` */
+  /** `N : type …;`, `N : constant T => v;`, or `N : [inherit] T applies to (…);` (to its `;` outside brackets, or
+    * `end` or, outside brackets, the next `N :`, first on its line: record fields `a: T;` are inside parentheses) */
   def propertyDecl(owner: Z): Unit = {
     val start = pos
     val nameTok = pos
@@ -893,26 +1053,35 @@ object AadlSyntax {
     var valueSpan: Option[Span] = None()
     var depth: Z = 0
     var vb: Z = -1
-    while (!atEnd() && !(depth == 0 && isP(";")) && !atEndKw() && !(depth == 0 && cur().kind == AadlTokenKind.Ident && la(1).isPunct(":") && pos > db && !ts(pos - 1).isPunct("=>"))) {
-      if (isP("(") || isP("[") || isP("{")) {
-        depth = depth + 1
-      } else if ((isP(")") || isP("]") || isP("}")) && depth > 0) {
-        depth = depth - 1
-      } else if (isP("=>") && depth == 0 && kind == AadlSymbolKind.PropertyConstant) {
-        vb = pos + 1
+    var done = F
+    while (!done && !atEnd()) {
+      if (depth == 0 && isP(";")) {
+        done = T
+      } else if (pos > db && firstOnLine(pos) && (atEndKw() || (depth == 0 && cur().kind == AadlTokenKind.Ident &&
+        la(1).isPunct(":") && !ts(pos - 1).isPunct("=>")))) {
+        done = T
+      } else {
+        if (isP("(") || isP("[") || isP("{")) {
+          depth = depth + 1
+        } else if ((isP(")") || isP("]") || isP("}")) && depth > 0) {
+          depth = depth - 1
+        } else if (isP("=>") && depth == 0 && kind == AadlSymbolKind.PropertyConstant) {
+          vb = pos + 1
+        }
+        advance()
       }
-      advance()
     }
     if (vb >= 0 && pos > vb) {
       valueSpan = Some(spanFrom(vb))
     }
-    val id = add(kind, ts(nameTok).text, ts(nameTok).span, spanFrom(start), owner, "")
+    val id = add(kind = kind, name = ts(nameTok).text, nameSpan = ts(nameTok).span, span = spanFrom(start), owner = owner,
+      section = "")
     setSym(id, syms.data(id)(detail = textOf(db, pos), valueSpanOpt = valueSpan))
     if (isP(";")) {
       advance()
     } else {
       errHere("Expected ';'")
-      setSym(id, syms.data(id)(uncertain = T))
+      markUncertain(id)
     }
     setSym(id, syms.data(id)(span = spanFrom(start)))
   }

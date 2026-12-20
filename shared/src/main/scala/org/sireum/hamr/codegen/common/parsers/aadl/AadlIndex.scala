@@ -108,8 +108,9 @@ import org.sireum.hamr.codegen.common.parsers.rust.{ChainIndex, SpanTree}
     return None()
   }
 
-  /** the GUMBO clauses with id `id` (any case) in the GUMBO annexes of `ownerId` (a classifier's subclauses, a
-    * package's libraries), in source order */
+  /** the GUMBO clauses whose own id is `id` (any case; not alerts, handlers, bindings, or schema references, which
+    * are named by what they refer to: `GumboAnnex.alerts`, `handlers`, `bindings`) in the GUMBO annexes of `ownerId` (a
+    * classifier's subclauses, a package's libraries), in source order */
   @pure def gumboClause(ownerId: Z, id: String): ISZ[GumboClause] = {
     var r = ISZ[GumboClause]()
     for (a <- annex(ownerId, "gumbo")) {

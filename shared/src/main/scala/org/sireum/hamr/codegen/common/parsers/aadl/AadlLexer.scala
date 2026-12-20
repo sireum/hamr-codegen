@@ -40,7 +40,7 @@ import org.sireum.message.Reporter
                            val errorCount: Z)
 
 /** The AADL lexer (§7.1): identifiers (a letter or `_`, then letters, digits, and `_`; any case), numbers (decimal with
-  * `_` separators, a fraction and an exponent, and based numerals `16#FF#`), strings `"…"` (with `\` escapes; they may
+  * `_` separators, a fraction and an exponent, and based numerals `16#FF#`), strings `"…"` or `'…'` (with `\` escapes; they may
   * span lines, and are scanned before comments, so a `--` inside one is text), `--` line comments, annex bodies
   * `{** … **}` as one raw token, and the punctuators `+=>`, `<->`, `::`, `->`, `=>`, `..`, and the single characters
   * `( ) [ ] { } ; : , . * + - = < > ! #`. Any other character is reported and kept as `Unknown` trivia. An unterminated
@@ -128,13 +128,14 @@ object AadlLexer {
           i = i + 1
         }
         trivia.append(Trivia(TriviaKind.LineComment, Span(b, i - b)))
-      } else if (c == '"') {
+      } else if (c == '"' || c == '\'') {
+        // (OSATE's STRING takes both quotes)
         i = i + 1
         var closed = F
         while (i < n && !closed) {
           if (cs(i) == '\\' && i + 1 < n) {
             i = i + 2
-          } else if (cs(i) == '"') {
+          } else if (cs(i) == c) {
             i = i + 1
             closed = T
           } else {
@@ -224,6 +225,6 @@ object AadlMeta {
   def scan(toks: AadlTokens, reporter: Reporter): CommentMetadata = {
     val cs: ISZ[LineComment] = for (tr <- toks.trivia if tr.kind == TriviaKind.LineComment)
       yield LineComment(tr.span, toks.source.text(Span(tr.span.offset + 2, tr.span.length - 2)))
-    return CommentMeta.scan(toks.source, cs, ParserLimits.default, reporter)
+    return CommentMeta.scan(source = toks.source, comments = cs, limits = ParserLimits.default, reporter = reporter)
   }
 }

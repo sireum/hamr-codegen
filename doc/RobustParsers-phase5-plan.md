@@ -169,3 +169,36 @@ Exit criterion (§11): criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9
   start), and a property's `in modes` tail is not a `modes` section. A mismatched `end` name is a warning, as in OSATE
   (its grammar accepts it; its validator flags it): the corpus now has no error. Type check clean; the class passes
   under proyek.
+
+## Review of steps 0–4 (p5a, a Claude subagent: Codex was out of credits)
+
+Brief, snapshot, and review: `review-p5a-*` in the review archive. 19 findings (4 P1, 8 P2, 7 P3), all fixed
+(2026-12-20), each with a fixture in `AadlParserUnitTest` (now 7):
+
+1. An unclosed `(` or `[` in a property value or GUMBO expression ran to the end of the file: `(`, `[`, and `{` are
+   counted apart; a value ends at a `;` outside `[ … ]`, an expression at a `;` outside `{ … }`, and an unclosed bracket
+   is reported where a `;` or a boundary first on its line shows it.
+2. A truncated file reported nothing: a package, property set, or classifier missing its `end` at the end of the file,
+   and a composition, schema, or property missing its `}`, are reported and uncertain.
+3. Recovery skipped the boundary where the damage showed: it is counted from the item's first token, so a section
+   keyword, `end`, or clause keyword where the damage shows is kept; a missing `;` no longer makes `flows` or `end` a
+   classifier.
+4. `gumboClause` returned alerts (named by the guarantee they refer to): it returns clauses named by their own id;
+   alerts, handlers, and bindings have their own lookups.
+5. Property lists after mode transitions and call sequences are read.
+6. Feature prototypes `[in|out] feature` are read.
+7. Subcomponents: prototype bindings, arrays of any dimension, element implementations.
+8. A classifier header not first on its line is read in a package (only recovery inside a classifier uses the line).
+9. A GUMBO section keyword ends an expression only first on its line and not after `.` or `::` (`Phase.Initialize`).
+10. Schema elements are indexed: `SchemaLabel` and `SchemaRef` clauses with their nesting.
+11. An unterminated annex keeps its body to the end of the file and is uncertain, with every GUMBO clause read in it.
+12. The fixtures pin the name and whole spans of every declaration kind, GUMBO clauses through the AADL index in file
+   coordinates, duplicates as candidates, and every recovery counterexample with its diagnostic.
+13. Function contracts are kept (`refs`). 14. Alias path spans are the path's tokens. 15. A `with`'s symbols span the
+   whole clause through `;`. 16. Names are the tokens' texts (`T . i` is `T.i`). 17. A damaged mode or call sequence
+   is uncertain, with no `Error` beside it. 18. An item after an annex subclause or properties is reported. 19.
+   Strings in single quotes; the SysML `library` keyword checked both ways; named arguments for calls with more than
+   three.
+
+Corpus after the fixes: the 334 files parse with no error; the same clause counts, and the 3 schemas' 1 label and 15
+references. Type check clean; `AadlParserUnitTest` 7/7 under proyek.
