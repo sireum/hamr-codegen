@@ -74,29 +74,46 @@ size_t hamr_fmt_f64(double x, char *buf) {
  * A token of the finite grammar (already lexed: libc sees no hex, inf, nan, sign or space), read in
  * the C locale's syntax whatever the process's locale. Where the C library reads under a given
  * locale (strtof_l/strtod_l on macOS and glibc, _strtof_l/_strtod_l on Windows) it reads under a
- * C locale made once (a race between threads on first use may make one more, which is not freed);
+ * C locale made exactly once, thread-safely (hamr_codec_init, or the first float read);
  * elsewhere, or with HAMR_CODEC_NO_STRTOD_L, the locale's decimal point string replaces "." first
  * (not thread-safe if another thread changes the locale meanwhile). ERANGE is not an error: the
  * result is the correctly rounded value (0, a subnormal, or an infinity); errno is left as it was. */
 #if !defined(HAMR_CODEC_NO_STRTOD_L) && (defined(__APPLE__) || (defined(__GLIBC__) && defined(_GNU_SOURCE)))
 #define HAMR_CODEC_STRTOD_L_POSIX 1
+#include <pthread.h>
+/* made exactly once (pthread_once orders it before every use, in every thread) */
+static locale_t hamr_c_locale_v = (locale_t) 0;
+static pthread_once_t hamr_c_locale_once = PTHREAD_ONCE_INIT;
+static void hamr_c_locale_make(void) {
+  hamr_c_locale_v = newlocale(LC_NUMERIC_MASK, "C", (locale_t) 0);
+}
 static locale_t hamr_c_locale(void) {
-  static locale_t c = (locale_t) 0;
-  if (c == (locale_t) 0) {
-    c = newlocale(LC_NUMERIC_MASK, "C", (locale_t) 0);
-  }
-  return c;
+  pthread_once(&hamr_c_locale_once, hamr_c_locale_make);
+  return hamr_c_locale_v;
 }
 #elif !defined(HAMR_CODEC_NO_STRTOD_L) && defined(_WIN32)
 #define HAMR_CODEC_STRTOD_L_WINDOWS 1
+#include <windows.h>
+static _locale_t hamr_c_locale_v = NULL;
+static INIT_ONCE hamr_c_locale_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK hamr_c_locale_make(PINIT_ONCE once, PVOID param, PVOID *context) {
+  (void) once;
+  (void) param;
+  (void) context;
+  hamr_c_locale_v = _create_locale(LC_NUMERIC, "C");
+  return TRUE;
+}
 static _locale_t hamr_c_locale(void) {
-  static _locale_t c = NULL;
-  if (c == NULL) {
-    c = _create_locale(LC_NUMERIC, "C");
-  }
-  return c;
+  InitOnceExecuteOnce(&hamr_c_locale_once, hamr_c_locale_make, NULL, NULL);
+  return hamr_c_locale_v;
 }
 #endif
+
+void hamr_codec_init(void) {
+#if defined(HAMR_CODEC_STRTOD_L_POSIX) || defined(HAMR_CODEC_STRTOD_L_WINDOWS)
+  (void) hamr_c_locale();
+#endif
+}
 
 /* the token with the locale's decimal point string for "." (at most one "." in a token) */
 static bool hamr_parse_localize(const char *tok, char *buf, size_t cap) {

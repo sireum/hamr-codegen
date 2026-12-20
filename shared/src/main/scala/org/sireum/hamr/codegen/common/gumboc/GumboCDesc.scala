@@ -399,6 +399,10 @@ object GumboCDesc {
           st"${if (r.isPre) "HAMR_ROLE_PRE" else "HAMR_ROLE_POST"}")
         case _ => (st"NULL", st"NULL", st"HAMR_ROLE_NONE")
       }
+      if (d.kind != Kind.Empty) {
+        // a descriptor's sizes and offsets are uint32_t: a larger C type is rejected at compile time
+        aux = aux :+ st"""HAMR_DESC_STATIC_ASSERT(sizeof(${d.cType}) <= UINT32_MAX, "${d.cType} is too large for a value descriptor");"""
+      }
       defs = defs :+
         st"""${(aux, "\n\n")}${if (aux.nonEmpty) "\n\n" else ""}const hamr_desc ${d.symbol} = {
             |  ${d.id}u, ${cKind(d.kind)}, "${GumboCGen.cString(d.key)}", $size,

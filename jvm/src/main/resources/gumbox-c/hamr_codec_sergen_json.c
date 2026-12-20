@@ -88,6 +88,10 @@ static void sj_put(sj *s, const char *t, size_t n) {
     return;
   }
   if (s->measure) {
+    if (n > SIZE_MAX - s->count) {
+      sj_fail(s, HAMR_CODEC_ERR_UNSUPPORTED, "the maximum size does not fit size_t");
+      return;
+    }
     s->count += n;
   } else if (!s->out->write(s->out->ctx, (const uint8_t *) t, n)) {
     sj_fail(s, HAMR_CODEC_ERR_FULL, "the writer is full");
@@ -271,7 +275,8 @@ static size_t sj_scalar_max(const hamr_desc *d) {
     case HAMR_K_U64: return 20;
     case HAMR_K_F32: return HAMR_FMT_F32_MAX; /* (the bare tokens are shorter) */
     case HAMR_K_F64: return HAMR_FMT_F64_MAX;
-    case HAMR_K_STRING: return 2u + 6u * (size_t) d->capacity; /* every byte a control: \u00XX */
+    case HAMR_K_STRING: /* every byte a control: \u00XX (SIZE_MAX: does not fit size_t) */
+      return (size_t) d->capacity > (SIZE_MAX - 2u) / 6u ? SIZE_MAX : 2u + 6u * (size_t) d->capacity;
     default: return 0;
   }
 }
@@ -367,9 +372,44 @@ static void sj_fields(sj *s, const hamr_desc *d, const uint8_t *v, uint32_t inde
 }
 
 /* an array object's elements, its "value" field's value; the field's line is at indent + 2 */
+/* a * b + c, or SIZE_MAX if it does not fit size_t */
+static size_t sj_mul_add(size_t a, size_t b, size_t c) {
+  if (a != 0 && b > (SIZE_MAX - c) / a) {
+    return SIZE_MAX;
+  }
+  return a * b + c;
+}
+
 static void sj_elements(sj *s, const hamr_desc *d, const uint8_t *v, uint32_t indent) {
   uint32_t line = indent + 2u;
   bool simple = sj_simple(d->elem);
+  if (s->measure) {
+    /* every element has the same longest text: measure one, then count (checked) */
+    sj one = *s;
+    one.count = 0;
+    sj_value(&one, d->elem, NULL, line + 2u, false);
+    if (one.status != HAMR_CODEC_OK) {
+      sj_fail(s, one.status, "the maximum size does not fit size_t");
+      return;
+    }
+    size_t n = d->length; /* >= 1 */
+    size_t open = 2u; /* "[", or "[\n" / "[ " */
+    if (simple) open = 1u;
+    size_t each = one.count + ((!simple && s->pretty) ? (size_t) line + 2u : 0u);
+    size_t sep = simple ? 2u : (s->pretty ? 2u : 1u);
+    size_t close = (!simple && s->pretty) ? 1u + (size_t) line + 1u : 1u;
+    size_t body = sj_mul_add(n, each, 0);
+    size_t seps = sj_mul_add(n - 1u, sep, 0);
+    if (body == SIZE_MAX || seps == SIZE_MAX || one.count == SIZE_MAX) {
+      sj_fail(s, HAMR_CODEC_ERR_UNSUPPORTED, "the maximum size does not fit size_t");
+      return;
+    }
+    sj_put(s, NULL, open);
+    sj_put(s, NULL, body);
+    sj_put(s, NULL, seps);
+    sj_put(s, NULL, close);
+    return;
+  }
   sj_puts(s, simple ? "[" : (s->pretty ? "[\n" : "[ "));
   for (uint32_t i = 0; i < d->length && s->status == HAMR_CODEC_OK; i++) {
     if (i > 0) {
@@ -394,8 +434,11 @@ static void sj_value(sj *s, const hamr_desc *d, const uint8_t *v, uint32_t inden
     return;
   }
   if (s->measure && d->kind >= HAMR_K_BOOL && d->kind <= HAMR_K_STRING) {
-    if (s->status == HAMR_CODEC_OK) {
-      s->count += sj_scalar_max(d);
+    size_t m = sj_scalar_max(d);
+    if (m == SIZE_MAX) {
+      sj_fail(s, HAMR_CODEC_ERR_UNSUPPORTED, "the maximum size does not fit size_t");
+    } else {
+      sj_put(s, NULL, m);
     }
     return;
   }
@@ -664,30 +707,42 @@ static bool sr_raw_string(sr *r, const char *t, hamr_codec_status kind, const ch
 }
 
 /* the index of a quoted enum name among names, or -1 (an error is reported) */
+static long sr_next_cp(sr *r, bool allow_lone);
+static size_t utf8_put(uint32_t c, uint8_t *b);
+
+/* the index of a quoted enum name among names, or -1 (an error is reported). The name is decoded as
+ * any JSON string (sergen and the writer escape a name's characters at U+00FF and above), then
+ * compared as UTF-8. */
 static long sr_enum_name(sr *r, const char *const *names, uint32_t n) {
   sr_ws(r);
   if (sr_peek(r) != '"') {
     sr_fail(r, HAMR_CODEC_ERR_SYNTAX, "an enum name expected");
     return -1;
   }
-  size_t start = r->pos + 1;
-  size_t p = start;
-  while (p < r->len && r->in[p] != '"' && r->in[p] != '\\') {
-    p++;
+  size_t start = r->pos;
+  r->pos++;
+  uint8_t name[256];
+  size_t len = 0;
+  bool fits = true;
+  for (;;) {
+    long c = sr_next_cp(r, false);
+    if (c == -1) break;
+    if (c == -2) return -1;
+    uint8_t b[4];
+    size_t k = utf8_put((uint32_t) c, b);
+    if (len + k > sizeof name) {
+      fits = false;
+    } else {
+      memcpy(name + len, b, k);
+      len += k;
+    }
   }
-  if (p >= r->len || r->in[p] != '"') {
-    r->pos = p;
-    sr_fail(r, p >= r->len ? HAMR_CODEC_ERR_SYNTAX : HAMR_CODEC_ERR_RANGE,
-            p >= r->len ? "an unterminated string" : "an escape in an enum name");
-    return -1;
-  }
-  for (uint32_t i = 0; i < n; i++) {
-    if (strlen(names[i]) == p - start && memcmp(r->in + start, names[i], p - start) == 0) {
-      r->pos = p + 1;
+  for (uint32_t i = 0; fits && i < n; i++) {
+    if (strlen(names[i]) == len && memcmp(name, names[i], len) == 0) {
       return (long) i;
     }
   }
-  r->pos = start;
+  r->pos = start + 1;
   sr_fail(r, HAMR_CODEC_ERR_RANGE, "an unknown enum name");
   return -1;
 }

@@ -13,7 +13,8 @@
  *   otherwise only whitespace the format allows may. On an error the value's contents are
  *   unspecified.
  * - max_size is the exact worst-case size of a value of a descriptor (0: the backend cannot
- *   encode the descriptor).
+ *   encode the descriptor, or the size does not fit size_t, as on a 32-bit target with a huge
+ *   String capacity).
  * - On an encode error, discard what was written; with a writer of max_size bytes, an error is
  *   always the value's, never HAMR_CODEC_ERR_FULL.
  * - err may be NULL (no details); consumed may be NULL when allow_trailing is false.
@@ -35,7 +36,7 @@ extern "C" {
 /* capabilities */
 #define HAMR_CAP_NAN_BITS 1u   /* every NaN's bits survive */
 #define HAMR_CAP_ANY_CHAR 2u   /* every Character value survives, Unicode or not */
-#define HAMR_CAP_NO_ALLOC 4u   /* never allocates */
+#define HAMR_CAP_NO_ALLOC 4u   /* never allocates once hamr_codec_init() has run */
 
 /* wire kinds: how the replay envelope embeds a payload */
 #define HAMR_WIRE_JSON 1u      /* a JSON value, embedded as is */
@@ -129,6 +130,11 @@ size_t hamr_fmt_f64(double x, char *buf);
 #define HAMR_PARSE_BUF 64
 bool hamr_parse_f32(const char *tok, float *x);
 bool hamr_parse_f64(const char *tok, double *x);
+
+/* Prepares the codec runtime once (the float reader's C locale, an allocation of the C library's):
+ * thread-safe and idempotent. Call it before a phase that must not allocate (HAMR_CAP_NO_ALLOC holds
+ * from then on); without it the first float read does it, also thread-safely. */
+void hamr_codec_init(void);
 
 static inline hamr_codec_status hamr_codec_encode(const hamr_codec *c, const hamr_desc *d, const void *value,
                                                   hamr_writer *out, hamr_codec_error *err) {

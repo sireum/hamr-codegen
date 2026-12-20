@@ -182,6 +182,10 @@ object GumboCCodecGen {
     }
   }
 
+  /** a maximum size as a C constant: 0 beyond 64 bits (and, through the macro, beyond size_t) */
+  @strictpure def sizeLit(n: Z): ST =
+    if (n > z"18446744073709551615") st"((size_t) 0)" else st"HAMR_SERGEN_JSON_SIZE(${n}ull)"
+
   @strictpure def tagEntry(d: GumboCDesc.Desc): ST = tag(d) match {
     case Some(t) => st"""/* ${d.id} */ "${GumboCGen.cString(t)}""""
     case _ => st"/* ${d.id} */ NULL"
@@ -197,11 +201,11 @@ object GumboCCodecGen {
     for (h <- annotationsHashes) {
       hashOf = hashOf + h._1 ~> h._2
     }
-    val maxCompact: ISZ[ST] = for (d <- m.descs) yield st"/* ${d.id} */ ${maxLen(m, d, 0, T, F)}u"
-    val maxPretty: ISZ[ST] = for (d <- m.descs) yield st"/* ${d.id} */ ${maxLen(m, d, 0, T, T)}u"
+    val maxCompact: ISZ[ST] = for (d <- m.descs) yield st"/* ${d.id} */ ${sizeLit(maxLen(m, d, 0, T, F))}"
+    val maxPretty: ISZ[ST] = for (d <- m.descs) yield st"/* ${d.id} */ ${sizeLit(maxLen(m, d, 0, T, T))}"
     val rootMax: ISZ[ST] = for (d <- m.roots) yield
-      st"""#define ${ops.StringOps(s"${d.rootOpt.get.prefix}_${if (d.rootOpt.get.isPre) "Pre" else "Post"}State").toUpper}_SERGEN_JSON_MAX_COMPACT ${maxLen(m, d, 0, T, F)}u
-          |#define ${ops.StringOps(s"${d.rootOpt.get.prefix}_${if (d.rootOpt.get.isPre) "Pre" else "Post"}State").toUpper}_SERGEN_JSON_MAX_PRETTY ${maxLen(m, d, 0, T, T)}u"""
+      st"""#define ${ops.StringOps(s"${d.rootOpt.get.prefix}_${if (d.rootOpt.get.isPre) "Pre" else "Post"}State").toUpper}_SERGEN_JSON_MAX_COMPACT ${sizeLit(maxLen(m, d, 0, T, F))}
+          |#define ${ops.StringOps(s"${d.rootOpt.get.prefix}_${if (d.rootOpt.get.isPre) "Pre" else "Post"}State").toUpper}_SERGEN_JSON_MAX_PRETTY ${sizeLit(maxLen(m, d, 0, T, T))}"""
     val rootHashes: ISZ[ST] = for (d <- m.descs) yield
       if (hashOf.contains(d.key)) st"""/* ${d.id} */ "${hashOf.get(d.key).get}"""" else st"/* ${d.id} */ NULL"
     val tags: ISZ[ST] = for (d <- m.descs) yield tagEntry(d)
@@ -222,6 +226,9 @@ object GumboCCodecGen {
           |#endif
           |
           |extern const hamr_sergen_json_annotations hamr_gumbox_sergen_json_annotations;
+          |
+          |/* a size as size_t, or 0 where it does not fit (as the codec's max_size on a 32-bit target) */
+          |#define HAMR_SERGEN_JSON_SIZE(n) ((n) <= (unsigned long long) SIZE_MAX ? (size_t) (n) : (size_t) 0)
           |
           |/* the exact worst-case text of each container (the codec's max_size), compact and pretty */
           |${(rootMax, "\n")}
@@ -268,6 +275,6 @@ object GumboCCodecGen {
       runtimeSources = ISZ("hamr_desc.c", "hamr_codec.c", "hamr_codec_sergen_json.c"),
       runtimeHeaders = ISZ("hamr_desc.h", "hamr_codec.h", "hamr_codec_sergen_json.h"),
       includeDirs = ISZ(),
-      libraries = ISZ(),
+      libraries = ISZ("pthread"), // the float reader's C locale is made once (pthread_once)
       buildFragments = ISZ())
 }

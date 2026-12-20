@@ -45,6 +45,13 @@ extern "C" {
 #define HAMR_ROLE_PRE 1u    /* the pre-state container: incoming ports, pre-state values */
 #define HAMR_ROLE_POST 2u   /* the post-state container: outgoing ports, post-state values */
 
+/* a compile-time check, in C11 and C++17 (the generated tables check that every size fits uint32_t) */
+#ifdef __cplusplus
+#define HAMR_DESC_STATIC_ASSERT(c, m) static_assert(c, m)
+#else
+#define HAMR_DESC_STATIC_ASSERT(c, m) _Static_assert(c, m)
+#endif
+
 /* an offset of nothing: a pure event's value, a field that is not an option's presence */
 #define HAMR_DESC_NO_STORAGE UINT32_MAX
 
