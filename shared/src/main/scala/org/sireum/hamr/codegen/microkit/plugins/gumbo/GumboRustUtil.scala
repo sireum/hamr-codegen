@@ -31,6 +31,10 @@ object GumboRustUtil {
     val timeTriggeredRequires: String = "MARKER TIME TRIGGERED REQUIRES"
     val timeTriggeredEnsures: String = "MARKER TIME TRIGGERED ENSURES"
 
+    // notify's state-variable D-Inv contract (plan step 3), only in models with data invariants
+    val notifyRequires: String = "MARKER NOTIFY REQUIRES"
+    val notifyEnsures: String = "MARKER NOTIFY ENSURES"
+
     val gumboMethods: String = "MARKER GUMBO METHODS"
 
     val gumboLibVerus: String = "MARKER GUMBO VERUS MARKER"

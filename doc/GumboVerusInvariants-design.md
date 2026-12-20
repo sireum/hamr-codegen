@@ -828,7 +828,11 @@ hold:
 
 Part A design:
 - **O4. Out-port ghost D-Inv initialization and preservation** (§4.3): exact contract shape, and
-  when sys-VC may list it as a guarantee (§4.5).
+  when sys-VC may list it as a guarantee (§4.5). **Contract shape DECIDED and implemented in step
+  3 (§7):** an out data port's D-Inv is an inductive invariant of its component (initialize
+  ensures it, compute assumes it at entry and ensures it at exit); an out event data port has no
+  entry-point clause (every value it carries was put, and its setter requires D-Inv); initialize
+  has no `requires`. When sys-VC may list it as a guarantee stays with step 6.
 - **O5. `this` → `value` normalization** for invariant receivers, including indexed fields
   (§4.1). This replaces the old Q6: the SysML invariant-index model needs it. DONE in step 1:
   a field-name → `<param>.<field>` substitution plus `this` → `<param>` in the invariant
@@ -881,7 +885,10 @@ Part A design:
   proof hint in `data_inv`. The harness sites that mirror a never-written port keep mirroring
   zeros (§7, step 2).
 - **O9. Manifest migration** for existing projects, the system-proof crate dependency, and the
-  lemma-verification policy (§4.2).
+  lemma-verification policy (§4.2). Step 2 settled the verification policy for the system and
+  system-proof targets; step 3 the component manifests: a `GUMBO CARGO DEPENDENCIES` marker
+  region holds `data_inv`, and an existing manifest without it gets codegen's missing-marker
+  error and a `Cargo.toml_fixme` (§7 step 3). Still open: library-crate manifests (step 8).
 - **O10. Q5. DECIDED 2026-12-18 (§6.1):** option (b) with the layout below.
   - **Layout for (b), DECIDED 2026-12-18** (Claude's proposal reviewed by Codex 2026-12-18,
     `codex-o10-review.md`). Codex picks its option 3, a common contract crate, with `data_inv`
@@ -1070,8 +1077,8 @@ Part A design:
    - Verification: the system `verus` target runs `make -C data verus` then `data_inv`; the
      system-proof crate's `all` and per-property (`cargo-verus focus`) targets depend on a
      `verify-witnesses` target (a hyphen, so no property target, a lowercased identifier, can take its name) that does the same, since cargo-verus doesn't verify dependencies.
-     Component crates don't use the witnesses' proofs until step 3, which must wire their
-     `make verus` the same way.
+     Component crates get them with their `data_inv` dependency in step 3 (`cargo-verus
+     verify` verifies `verify = true` path dependencies).
    - Harness sites that read a never-written data port (`TestSchedulerPlugin` ~3655, ~3727,
      `ContractObserverPlugin` ~294) mirror the zero-initialized value the thread itself reads
      (decided 2026-12-19 by the user): `ContractObserverInfo.zeroValueOf` gives
@@ -1098,6 +1105,76 @@ Part A design:
      invariants).
 3. Contracts: getter `ensures`, setter `requires`, state-var and in-port ghost clauses, out-port
    init/preservation (O4) (§4.3).
+   **Implemented 2026-12-20, as revised after Codex's review of the plan
+   (`codex-step3-review.md`; plan `3/plan-step3.md`):**
+   - Clauses (`GumboRustDInvContracts`, woven in `GumboRustPlugin.handle` for every Rust
+     component Verus verifies, with or without a GUMBO subclause), over `data_inv`'s predicates
+     with fully qualified paths:
+     - in ports: the raw and public getter, and an R2U2 input peek, ensure D-Inv of the value
+       (combined; `D_Inv_Guard` for an event data port); compute assumes it of `old(api).p`;
+     - out ports: the setter requires it, split per O7 (own clauses one per line, one combined
+       clause per field with a D-Inv; an array is one combined clause), after any integration
+       guarantee;
+     - out data ports (O4): initialize ensures D-Inv of `final(api).p`, compute requires it of
+       `old(api).p` and ensures it of `final(api).p` (split + summary); out event data ports
+       nothing beyond the setter;
+     - state variables: initialize ensures it; compute, `notify` and the R2U2 verdict handler
+       require it at entry and ensure it at exit (Codex P1: `notify` and the verdict handler
+       can change state between or inside dispatches). The verdict handler, called once per
+       property from the unverified monitor glue after compute, also requires the in-port
+       D-Inv and ensures it again for the next call.
+     - The clauses go into the existing marker regions after the GUMBO / AADL ones; a
+       placeholder becomes a block when there are clauses. `notify` gets new markers NOTIFY
+       REQUIRES / NOTIFY ENSURES.
+   - Witness proofs: a component crate's `cargo-verus verify` also verifies its path
+     dependencies with `verify = true` (probe, `3/probe-cargo-verus-deps.log`), so the
+     `data_inv` dependency makes a component's `make verus` check `data`'s `Default` ensures and
+     `data_inv`'s witness lemmas. No Makefile change.
+   - Manifests (O9): `data_inv = { path = "../data_inv" }` in a new `GUMBO CARGO DEPENDENCIES`
+     region of the component's `Cargo.toml` (a placeholder when the component needs nothing).
+     An existing user-editable manifest without the region gets the writer's missing-marker
+     error and a `Cargo.toml_fixme`; the same for an app file without the notify markers. Both
+     only in models that have `data_inv` at all, so models without data invariants are
+     unchanged (G5, Codex P3).
+   - Writer fix (Codex P2): when an expected marker is a placeholder and the existing file
+     still holds that id's BEGIN/END block, the block is replaced by the placeholder line
+     (`StringUtil.collectSectionsR`), so a region whose clauses went away (e.g. the last
+     invariant removed, or a removed GUMBO compute clause) no longer keeps stale content.
+     Remaining gap: a model that drops its last invariant generates no placeholders at all, so
+     its old blocks stay and fail to compile, pointing at the removed predicates.
+   - Found while testing: a verified helper function that takes `&mut api` must say it keeps
+     the out data ports (or their D-Inv), or compute can't re-establish their D-Inv at exit.
+   - Tests: `DataInvariantTests` (model `DataInvariants/sysml-contracts`: a GUMBO producer with
+     a state variable and an integration guarantee, a consumer without GUMBO, an R2U2-monitored
+     watcher): each clause site and port kind, the manifests, regeneration (a stale region is
+     replaced; an old manifest gets the error and `_fixme`), the writer's demotion and
+     promotion, and Verus on the producer and consumer crates: valid puts, an out data port
+     kept without a put and a helper getter verify; a bad put (the error names the clause), a
+     compute or `notify` that leaves a state variable invalid, and an initialize that doesn't
+     set it are rejected. The watcher crate is not run through Verus (its R2U2 build needs the
+     r2u2 tools).
+   - The DataInvariants models' checked-in AIR had absolute local `file:///` URIs (steps 1 and
+     2 too); all now use `/<dir>/<file>.sysml` and `/sysml-aadl-libraries/...`.
+   - Regression: only the 7 MicrokitTests models with invariants change (additions only, plus
+     compute `requires` placeholders that become blocks). INSPECTA component code, regenerated
+     regions merged in (`3/verify_3.py`): Isolette (AADL and SysML) and temp-control verify
+     exactly as before (only Isolette drf/dmf fail, O3), so every component already meets the
+     new obligations; temp-control's tcp_tct has an `assume(low <= high)` that the compute
+     `requires` now provides. MicrokitBehaviorTests, which regenerates INSPECTA in place, now
+     also fails isolate-ethernet and temp-control with the missing-marker `_fixme` (as Isolette
+     already did): regions INSPECTA's app files lack are TIME TRIGGERED REQUIRES (Isolette
+     mmm, mrm, oip_oit; isolate-ethernet ArduPilot, LowLevelEthernetDriver) and tcp_tct's
+     NOTIFY markers. ArduPilot and LowLevelEthernetDriver are plain Rust (an older template
+     without `verus!`), so they can't take the clause as is. INSPECTA's component manifests are
+     fully generated, so they get `data_inv` without a `_fixme`.
+   - Codex's review of the implementation (`codex-step3-impl-review.md`) found no contract
+     soundness defect; fixed and tested: an xml placeholder's id no longer keeps the comment's
+     `-->` (it crashed the writer once demotion looked for xml blocks); a block without its
+     end marker is an error instead of being kept silently; the writer doesn't write a file
+     whose existing and generated sections don't match (was a `None.get`), and on inverted
+     resources a placeholder the user deleted keeps the generated line; the initialize
+     negative test now fails only on the D-Inv; the R2U2 verdict handler has a Verus test (a
+     handler that breaks the state variable is rejected).
 4. B1: in-port `I_Assm` in compute `requires`. Reconsider here the precondition on the raw
    getter's ghost argument (§6.3, O1, "Defense in depth").
 5. Rust GUMBOX: replace the `halt`s and wire `datatypeInvariants`. With them, the exec

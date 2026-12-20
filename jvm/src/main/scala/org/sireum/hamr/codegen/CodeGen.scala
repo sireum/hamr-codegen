@@ -673,14 +673,27 @@ object CodeGen {
 
                 val existingContent = conversions.String.toCis(p.read)
                 val newContent = conversions.String.toCis(render(i))
+                val numErrors = reporter.errors.size
                 val existingSections = StringUtil.collectSectionsR(Some(p.toUri), existingContent, toolName, i.markers, reporter)
                 val newSections = StringUtil.collectSectionsR(Some(p.toUri), newContent, toolName, i.markers, reporter)
+                // A section that one side has and the other lacks can't be carried over: e.g. an
+                // existing block whose expected marker is now a placeholder the generated content
+                // doesn't hold, or one the collection rejected (reported above).  Don't write then.
+                val unmatched: ISZ[String] =
+                  if (i.invertMarkers) for (k <- newSections.keys if !existingSections.contains(k) &&
+                    !newSections.get(k).get.marker.isInstanceOf[PlaceholderMarker]) yield k
+                  else for (k <- existingSections.keys if !newSections.contains(k)) yield k
 
                 // note we allow the user to delete placeholder markers after they are generated
                 val missingMarkers = i.markers.filter((m: Marker) =>
                   !m.isInstanceOf[PlaceholderMarker] && !ops.ISZOps(existingSections.keys).contains(m.id))
 
-                if (missingMarkers.nonEmpty) {
+                if (reporter.errors.size > numErrors || unmatched.nonEmpty) {
+                  if (unmatched.nonEmpty) {
+                    reporter.error(None(), toolName,
+                      st"Not updating ${p.toUri}: the generated and the existing content disagree on the sections ${(unmatched, ", ")}".render)
+                  }
+                } else if (missingMarkers.nonEmpty) {
                   val fixme = p.up / s"${p.name}_fixme"
                   fixme.writeOver(conversions.String.fromCis(newContent))
                   val msg =
@@ -691,7 +704,8 @@ object CodeGen {
                   reporter.error(None(), toolName, msg.render)
                 } else {
                   if (i.invertMarkers) {
-                    val replacements: ISZ[(Z, Z, String)] = for (newEntry <- newSections.entries) yield
+                    // a placeholder the user deleted keeps the generated line
+                    val replacements: ISZ[(Z, Z, String)] = for (newEntry <- newSections.entries if existingSections.contains(newEntry._1)) yield
                       ((newEntry._2.beginOffset, newEntry._2.endOffset, existingSections.get(newEntry._1).get.content))
                     val content: String = StringUtil.replaceSectionsR(newContent, replacements, toolName, reporter)
                     p.writeOver(content)

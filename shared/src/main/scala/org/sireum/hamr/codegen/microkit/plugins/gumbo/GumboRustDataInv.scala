@@ -51,6 +51,13 @@ object GumboRustDataInv {
                           val rustTypeName: String,
                           // T's own clause predicates, in clause order
                           val clausePredicates: ISZ[String],
+                          // the GUMBO ids of those clauses, in the same order
+                          val clauseIds: ISZ[String],
+                          // a record's fields whose types have a D-Inv: (field name, the field type's
+                          // key in DataInvStore.types)
+                          val dInvFields: ISZ[(String, String)],
+                          // an array type (its D-Inv quantifies over the elements)
+                          val isArray: B,
                           // whether D_Inv_<T>_spec (and D_Inv_Guard_<T>_spec) exist
                           val hasDInv: B,
                           // data's witness default (qualified, e.g. Isolette_Data_Model::Temp_i_WITNESS),
@@ -216,21 +223,24 @@ object GumboRustDataInv {
       val module: String = if (np.qualifiedRustNameS.size >= 2) np.qualifiedRustNameS(0) else ""
       var info = TypeInv(
         aadlTypeName = t.name, module = module, rustTypeName = np.qualifiedRustName,
-        clausePredicates = ISZ(), hasDInv = F, witness = None())
+        clausePredicates = ISZ(), clauseIds = ISZ(), dInvFields = ISZ(), isArray = t.isInstanceOf[ArrayType],
+        hasDInv = F, witness = None())
 
       t match {
         case r: RecordType =>
           // contributions of the fields whose types have a D-Inv
           var fieldConjuncts: ISZ[ST] = ISZ()
+          var dInvFields: ISZ[(String, String)] = ISZ()
           for (f <- r.fields.entries) {
             val fi = process(f._2)
             if (fi.hasDInv) {
               fieldConjuncts = fieldConjuncts :+ st"${qualified(fi, dInvName(simpleName(fi)))}(value.${f._1})"
+              dInvFields = dInvFields :+ ((f._1, fi.aadlTypeName))
             }
           }
           val clauses = clausePredicates(t, info, r.fields.keys)
-          info = info(clausePredicates = for (c <- clauses) yield c._1,
-            hasDInv = clauses.nonEmpty || fieldConjuncts.nonEmpty)
+          info = info(clausePredicates = for (c <- clauses) yield c._1, clauseIds = for (c <- clauses) yield c._3,
+            dInvFields = dInvFields, hasDInv = clauses.nonEmpty || fieldConjuncts.nonEmpty)
           if (info.hasDInv) {
             val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
             claimAggregates(t, info)
@@ -252,7 +262,7 @@ object GumboRustDataInv {
             }
           }
           val clauses = clausePredicates(t, info, ISZ())
-          info = info(clausePredicates = for (c <- clauses) yield c._1,
+          info = info(clausePredicates = for (c <- clauses) yield c._1, clauseIds = for (c <- clauses) yield c._3,
             hasDInv = clauses.nonEmpty || conjuncts.nonEmpty)
           if (info.hasDInv) {
             val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
@@ -343,9 +353,9 @@ object GumboRustDataInv {
       claim(info.module, dInvGuardName(simple), s"the D-Inv guard of ${t.name}", pos)
     }
 
-    // one spec fn per GUMBO invariant clause of t: (predicate name, item)
-    @pure def clausePredicates(t: AadlType, info: TypeInv, fieldNames: ISZ[String]): ISZ[(String, ST)] = {
-      var ret: ISZ[(String, ST)] = ISZ()
+    // one spec fn per GUMBO invariant clause of t: (predicate name, item, clause id)
+    @pure def clausePredicates(t: AadlType, info: TypeInv, fieldNames: ISZ[String]): ISZ[(String, ST, String)] = {
+      var ret: ISZ[(String, ST, String)] = ISZ()
       val gclOpt = gclInfo(t, symbolTable)
       val compOpt = symbolTable.componentMap.get(ISZ(t.name))
       if (gclOpt.isEmpty || compOpt.isEmpty) {
@@ -385,7 +395,7 @@ object GumboRustDataInv {
               |${GumboRustUtil.processDescriptor(inv.descriptor, "//   ")}
               |pub open spec fn $name($recv: data::${info.rustTypeName}) -> bool {
               |  $rendered
-              |}"""))
+              |}""", inv.id))
       }
       return ret
     }

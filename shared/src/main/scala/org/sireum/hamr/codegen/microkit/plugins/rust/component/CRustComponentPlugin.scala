@@ -24,6 +24,8 @@ object CRustComponentPlugin {
   val MarkerR2U2MakeRules: String = "MARKER FOR R2U2_BUILD_DEPS RULE"
   val MarkerR2U2CargoDeps: String = "MARKER R2U2 CARGO DEPENDENCIES"
   val MarkerR2U2VerdictHandler: String = "MARKER R2U2 VERDICT HANDLER"
+  // the crates a component's GUMBO data-invariant contracts need (data_inv), in Cargo.toml
+  val MarkerGumboCargoDeps: String = "MARKER GUMBO CARGO DEPENDENCIES"
 
   @strictpure def hasCRustComponentContributions(store: Store): B = store.contains(KEY_CrustComponentPlugin)
 
@@ -87,7 +89,11 @@ object ComponentContributions {}
                                         val libComputePost: ISZ[RAST.BodyItem],
 
                                         // items for Cargo.toml's [dependencies] table
-                                        val crateDependencies: ISZ[ST])
+                                        val crateDependencies: ISZ[ST],
+                                        // items for the GUMBO CARGO DEPENDENCIES region of that table:
+                                        // None, no region (a model without data invariants, G5);
+                                        // Some(ISZ()), a placeholder; else a block holding the items
+                                        val gumboCrateDependencies: Option[ISZ[ST]])
 
 @sig trait CRustComponentContributions extends StoreValue {
   @pure def componentContributions: Map[IdPath, ComponentContributions]
@@ -287,7 +293,8 @@ object ComponentContributions {}
           libInitializePost = ISZ(),
           libComputePre = ISZ(),
           libComputePost = ISZ(),
-          crateDependencies = ISZ())
+          crateDependencies = ISZ(),
+          gumboCrateDependencies = None())
 
       if (genProfile.emitTestHarness) {
         makefileTestEntries = makefileTestEntries :+ st"make -C $${CRATES_DIR}/${CRustComponentPlugin.componentCrateName(thread, localStore)} test"
@@ -758,6 +765,28 @@ object ComponentContributions {}
               optLastItemSep = None()).prettyST
           else RAST.MarkerPlaceholder(r2u2CargoMarker.asInstanceOf[PlaceholderMarker]).prettyST
 
+        // The crates the GUMBO data-invariant contracts need (plan step 3, O9): a region only in
+        // models with data invariants (G5); a placeholder when this component needs none, so a
+        // later invariant fills it in place.  An existing manifest without the region gets the
+        // writer's missing-marker error and a Cargo.toml_fixme to copy it from.
+        val gumboCargoMarker: Option[Marker] = e._2.gumboCrateDependencies match {
+          case Some(deps) if deps.nonEmpty => Some(Marker.createHashMarker(CRustComponentPlugin.MarkerGumboCargoDeps))
+          case Some(_) => Some(Marker.createHashPlaceholderMarker(CRustComponentPlugin.MarkerGumboCargoDeps))
+          case _ => None()
+        }
+        val gumboCargoSection: Option[ST] = gumboCargoMarker match {
+          case Some(b: BlockMarker) =>
+            Some(RAST.MarkerWrap(
+              marker = b,
+              items = for (d <- e._2.gumboCrateDependencies.get) yield RAST.ItemST(d).asInstanceOf[RAST.Item],
+              sep = "\n",
+              optLastItemSep = None()).prettyST)
+          case Some(p: PlaceholderMarker) => Some(RAST.MarkerPlaceholder(p).prettyST)
+          case _ => None()
+        }
+        val allDepItems: ISZ[ST] = optDeps.toIS ++ gumboCargoSection.toIS
+        val allDeps: Option[ST] = if (allDepItems.isEmpty) None() else Some(st"${(allDepItems, "\n")}")
+
         // As for the app module: a fully-generated component's manifest is overwritten,
         // so dependencies codegen adds (e.g. crates/observers for the monitors) reach a
         // tree regenerated in place; a user-editable one keeps user edits.
@@ -777,7 +806,7 @@ object ComponentContributions {}
               |data = { path = "../data" }
               |linux-raw-sys = { version = "=${versions.get("linux-raw-sys").get}", default-features = false }
               |log = "${versions.get("log").get}"
-              |$optDeps
+              |$allDeps
               |
               |${RustUtil.sel4CargoDependencies(localStore)}
               |
@@ -805,7 +834,7 @@ object ComponentContributions {}
         resources = resources :+ ResourceUtil.createResourceWithMarkers(
           path = path,
           content = content,
-          markers = ISZ(r2u2CargoMarker),
+          markers = ISZ(r2u2CargoMarker) ++ gumboCargoMarker.toIS,
           invertMarkers = F,
           overwrite = !genProfile.userEditable)
       }

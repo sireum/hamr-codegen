@@ -497,6 +497,10 @@ object GumboRustPlugin {
 
     val crateDeps: ISZ[ST] = for (k <- libraryAnnexes.keys) yield st"""$k = { path = "../$k" }"""
 
+    // the D-Inv contract scaffolding (manifest region, notify markers) only in models with data
+    // invariants (G5; plan step 3)
+    val modelHasDInv: B = GumboRustDInvContracts.modelHasDInv(localStore)
+
     for (thread <- symbolTable.getThreads() if MicrokitUtil.isRusty(thread)) {
       var markers: ISZ[Marker] = ISZ()
       val threadPath = thread.path
@@ -514,6 +518,16 @@ object GumboRustPlugin {
       var r2u2MonitorMethods = threadContributions.appR2U2MonitorMethods
       var moduleLevelEntries = threadContributions.moduleLevelEntries
       val crateDependencies = threadContributions.crateDependencies ++ crateDeps
+
+      // the thread's data-invariant clauses (plan step 3), for Verus-verified components only
+      val dinv: GumboRustDInvContracts.ThreadDInv =
+        if (genVerus) GumboRustDInvContracts.threadDInv(
+          thread = thread,
+          stateVars = subclauseInfo.annex.state,
+          types = types,
+          tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
+          store = localStore)
+        else GumboRustDInvContracts.emptyThreadDInv
 
       appUses = appUses :+ RAST.Use(ISZ(), RAST.IdentString("vstd::prelude::*"))
 
@@ -752,6 +766,15 @@ object GumboRustPlugin {
         localStore = CRustApiPlugin.putCRustApiContributions(updated, localStore)
       }
 
+      // the D-Inv clauses of the getters, input peeks and setters, after the integration
+      // constraints' and once the peeks exist (Codex step 3 review)
+      if (dinv.getterEnsures.nonEmpty || dinv.putterRequires.nonEmpty) {
+        val crustApiContributions = CRustApiPlugin.getCRustApiContributions(localStore).get
+        val updated = crustApiContributions.addApiContributions(threadPath,
+          GumboRustDInvContracts.weaveApi(crustApiContributions.apiContributions.get(threadPath).get, dinv))
+        localStore = CRustApiPlugin.putCRustApiContributions(updated, localStore)
+      }
+
       var updatedImplItems: ISZ[RAST.Item] = ISZ()
       for (i <- structImpl.items) {
         i match {
@@ -784,13 +807,14 @@ object GumboRustPlugin {
                   fn = f,
                   thread = thread,
                   subclauseInfo = subclauseInfo,
+                  dInvEnsures = dinv.initializeEnsures,
                   types = types,
                   tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
                   symbolTable = symbolTable,
                   store = localStore,
                   reporter = reporter)
               } else {
-                handleInitializePlaceholder(f, initializationPutEnsures(thread, localStore))
+                handleInitializePlaceholder(f, initializationPutEnsures(thread, localStore) ++ dinv.initializeEnsures)
               }
               markers = markers :+ init._1
               val guarantees: ISZ[GclGuarantee] = subclauseInfo.annex.initializes match {
@@ -810,13 +834,14 @@ object GumboRustPlugin {
                   fn = f,
                   thread = thread,
                   subclauseInfo = subclauseInfo,
+                  dinv = dinv,
                   types = types,
                   tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
                   symbolTable = symbolTable,
                   store = localStore,
                   reporter = reporter)
               } else {
-                handleComputePlaceholder(f, thread, subclauseInfo)
+                handleComputePlaceholder(f, thread, subclauseInfo, dinv)
               }
               markers = markers ++ compute._1
 
@@ -826,6 +851,7 @@ object GumboRustPlugin {
                   fn = compute._2,
                   thread = thread,
                   subclauseInfo = subclauseInfo,
+                  dinv = dinv,
                   types = types,
                   tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
                   store = localStore,
@@ -837,6 +863,12 @@ object GumboRustPlugin {
                 r2u2MonitorMethods = ISZ()
               }
               updatedImplItems = updatedImplItems :+ timeTriggered
+            } else if (f.ident.string == "notify" && genVerus && modelHasDInv) {
+              // notify may change state variables between dispatches, so it keeps their D-Inv
+              // (Codex step 3 review); the markers only in models with data invariants (G5)
+              val (notifyMarkers, notifyFn) = handleNotify(f, dinv)
+              markers = markers ++ notifyMarkers
+              updatedImplItems = updatedImplItems :+ notifyFn
             } else {
               updatedImplItems = updatedImplItems :+ i
             }
@@ -873,7 +905,11 @@ object GumboRustPlugin {
               appR2U2SpecDef = r2u2SpecDef,
               appR2U2MonitorMethods = r2u2MonitorMethods,
               moduleLevelEntries = annotatedModuleLevelItems,
-              crateDependencies = crateDependencies)),
+              crateDependencies = crateDependencies,
+              gumboCrateDependencies =
+                if (!modelHasDInv) None()
+                else if (dinv.needsDataInv) Some(ISZ(st"""${GumboRustDataInv.crateName} = { path = "../${GumboRustDataInv.crateName}" }"""))
+                else Some(ISZ()))),
         localStore)
 
       // the test controller has no contracts to verify, and is not part of the shipped build
@@ -1025,6 +1061,8 @@ object GumboRustPlugin {
   @pure def handleInitialize(fn: RAST.FnImpl,
                              thread: AadlThread,
                              subclauseInfo: GclAnnexClauseInfo,
+                             // the D-Inv of the state variables and out data ports at exit (plan step 3)
+                             dInvEnsures: ISZ[RAST.Expr],
 
                              types: AadlTypes,
                              tp: CRustTypeProvider,
@@ -1054,11 +1092,11 @@ object GumboRustPlugin {
       optRequiresMarker = None(),
       requires = ISZ(),
       optEnsuresMarker = Some(ensuresMarker),
-      ensures = ensures ++ initializationPutEnsures(thread, store)))))
+      ensures = ensures ++ initializationPutEnsures(thread, store) ++ dInvEnsures))))
   }
 
-  // For a component without GUMBO initialize guarantees: just the put obligations, or a
-  // placeholder marker if it has no output data ports
+  // For a component without GUMBO initialize guarantees: just the put obligations and the
+  // D-Inv of its out data ports (and state variables), or a placeholder marker if there are none
   @pure def handleInitializePlaceholder(fn: RAST.FnImpl, putEnsures: ISZ[RAST.Expr]): (Marker, RAST.FnImpl) = {
     val m: Marker =
       if (putEnsures.isEmpty) Marker.createSlashPlaceholderMarker(GumboRustUtil.GumboMarkers.initializationEnsures)
@@ -1196,6 +1234,8 @@ object GumboRustPlugin {
   @pure def handleCompute(fn: RAST.FnImpl,
                           thread: AadlThread,
                           subclauseInfo: GclAnnexClauseInfo,
+                          // the D-Inv clauses (plan step 3), after the GUMBO ones
+                          dinv: GumboRustDInvContracts.ThreadDInv,
 
                           types: AadlTypes,
                           tp: CRustTypeProvider,
@@ -1217,7 +1257,7 @@ object GumboRustPlugin {
           tp = tp,
           gclSymbolTable = subclauseInfo.gclSymbolTable,
           store = store,
-          reporter = reporter))
+          reporter = reporter)) ++ dinv.computeRequires
 
     val ensures: ISZ[RAST.Expr] = {
       // general ensures clauses
@@ -1242,7 +1282,7 @@ object GumboRustPlugin {
             aadlTypes = types ,
             tp = tp,
             gclSymbolTable = subclauseInfo.gclSymbolTable,
-            reporter = reporter)) ++ getAlertEnsures(subclauseInfo)
+            reporter = reporter)) ++ getAlertEnsures(subclauseInfo) ++ dinv.computeEnsures
     }
 
     var optEnsuresMarker: Option[Marker] = None()
@@ -1306,16 +1346,18 @@ object GumboRustPlugin {
 
   @pure def handleComputePlaceholder(fn: RAST.FnImpl,
                                      thread: AadlThread,
-                                     subclauseInfo: GclAnnexClauseInfo): (ISZ[Marker], RAST.FnImpl) = {
+                                     subclauseInfo: GclAnnexClauseInfo,
+                                     dinv: GumboRustDInvContracts.ThreadDInv): (ISZ[Marker], RAST.FnImpl) = {
     // don't add the AADL requirements (i.e. outgoing ports are empty) when there is no monitor or gumbo
-    // compute clause in the model
-    val requires: ISZ[RAST.Expr] = if (subclauseInfo.annex.monitor.nonEmpty) getAadlRequires(thread) else ISZ()
+    // compute clause in the model; the D-Inv clauses (plan step 3) whenever there are any
+    val requires: ISZ[RAST.Expr] =
+      (if (subclauseInfo.annex.monitor.nonEmpty) getAadlRequires(thread) else ISZ[RAST.Expr]()) ++ dinv.computeRequires
     val requiresMarker: Marker = if (requires.nonEmpty) {
       Marker.createSlashMarker(GumboRustUtil.GumboMarkers.timeTriggeredRequires)
     } else {
       Marker.createSlashPlaceholderMarker(GumboRustUtil.GumboMarkers.timeTriggeredRequires)
     }
-    val ensures: ISZ[RAST.Expr] = getAlertEnsures(subclauseInfo)
+    val ensures: ISZ[RAST.Expr] = getAlertEnsures(subclauseInfo) ++ dinv.computeEnsures
     val ensuresMarker: Marker = if (ensures.nonEmpty) {
       Marker.createSlashMarker(GumboRustUtil.GumboMarkers.timeTriggeredEnsures)
     } else {
@@ -1330,9 +1372,29 @@ object GumboRustPlugin {
         ensures = ensures))))
   }
 
+  // notify's contract (plan step 3): it may change state variables between dispatches, so it
+  // assumes and keeps their D-Inv.  Placeholders when the component has none.
+  @pure def handleNotify(fn: RAST.FnImpl, dinv: GumboRustDInvContracts.ThreadDInv): (ISZ[Marker], RAST.FnImpl) = {
+    val requiresMarker: Marker =
+      if (dinv.stateRequires.nonEmpty) Marker.createSlashMarker(GumboRustUtil.GumboMarkers.notifyRequires)
+      else Marker.createSlashPlaceholderMarker(GumboRustUtil.GumboMarkers.notifyRequires)
+    val ensuresMarker: Marker =
+      if (dinv.stateEnsures.nonEmpty) Marker.createSlashMarker(GumboRustUtil.GumboMarkers.notifyEnsures)
+      else Marker.createSlashPlaceholderMarker(GumboRustUtil.GumboMarkers.notifyEnsures)
+    return (ISZ(requiresMarker, ensuresMarker),
+      fn(contract = Some(RAST.FnContract(
+        optRequiresMarker = Some(requiresMarker),
+        requires = dinv.stateRequires,
+        optEnsuresMarker = Some(ensuresMarker),
+        ensures = dinv.stateEnsures))))
+  }
+
   @pure def handleComputeMonitor(fn: RAST.FnImpl,
                                  thread: AadlThread,
                                  subclauseInfo: GclAnnexClauseInfo,
+                                 // the verdict handler runs after compute and may change state, so it
+                                 // keeps the D-Inv (Codex step 3 review)
+                                 dinv: GumboRustDInvContracts.ThreadDInv,
                                  types: AadlTypes,
                                  tp: CRustTypeProvider,
                                  store: Store,
@@ -1496,9 +1558,9 @@ object GumboRustPlugin {
       verusAttributeSyntax = F,
       contract = Some(RAST.FnContract(
         optRequiresMarker = None(),
-        requires = ISZ(),
+        requires = dinv.computeRequires,
         optEnsuresMarker = None(),
-        ensures = getAlertEnsures(subclauseInfo))),
+        ensures = getAlertEnsures(subclauseInfo) ++ dinv.verdictHandlerEnsures)),
       body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
         st"""${verdictHandlerMarker.beginMarker}
             |// Optional implementation placeholder for handling R2U2 verdicts.

@@ -153,6 +153,23 @@ object StringUtil {
 
           placeholderMarkers = placeholderMarkers + (p.marker ~> p)
 
+          // The existing file may still hold the block form of a region that is now a
+          // placeholder (its generated content went away, e.g. the last data invariant was
+          // removed): collect that block too, so the writer replaces it with the placeholder
+          // line instead of keeping the stale content -- the reverse of promoting a placeholder
+          // to a block.
+          val blockForm: Option[BlockMarker] =
+            if (p.commentPrefix == "//") Some(Marker.createSlashMarker(p.id))
+            else if (p.commentPrefix == "#") Some(Marker.createHashMarker(p.id))
+            else if (p.commentPrefix == "<!--") Some(Marker.createXmlMarker(p.id))
+            else None()
+          blockForm match {
+            case Some(b) =>
+              beginMarkers = beginMarkers + b.beginMarker ~> b
+              endMarkers = endMarkers + b.endMarker ~> b
+            case _ =>
+          }
+
         case b: BlockMarker =>
           idMarkers = idMarkers + b.id ~> b
 
@@ -263,7 +280,11 @@ object StringUtil {
 
         // offset will be advanced past the placeholder prefix so now try matching by id
         val id: ISZ[C] = consumeTillNewLine()
-        val idString: String = ops.StringOps(conversions.String.fromCis(id)).trim
+        val rawId: String = ops.StringOps(conversions.String.fromCis(id)).trim
+        // an xml placeholder's id is followed by the comment's closing '-->'
+        val idString: String =
+          if (ops.StringOps(rawId).endsWith("-->")) ops.StringOps(ops.StringOps(rawId).substring(0, rawId.size - 3)).trim
+          else rawId
 
         idMarkers.get(idString) match {
           case Some(m) =>
@@ -336,6 +357,12 @@ object StringUtil {
                   return r
                 case _ =>
               }
+            }
+            if (!found) {
+              // the file ends inside the block: its content can't be replaced safely
+              reporter.error(None(), errorKind,
+                s"${uriOpt.getOrElse("The content")} has '${beginMarker.beginMarker}' but no '${beginMarker.endMarker}' after it")
+              return r
             }
           case Some(p: PlaceholderMarker) =>
             halt("Infeasible") // if conditional makes this infeasible
