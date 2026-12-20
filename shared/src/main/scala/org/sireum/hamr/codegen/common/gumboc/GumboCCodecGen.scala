@@ -23,6 +23,11 @@ object GumboCCodecGen {
                        val libraries: ISZ[String],
                        val buildFragments: ISZ[ST])
 
+  /** the format-neutral runtime every backend's generated files build with: descriptors, the codec
+    * interface and float seam, the rawBits sidecar, the replay envelope */
+  @strictpure def neutralSources: ISZ[String] = ISZ("hamr_desc.c", "hamr_codec.c", "hamr_rawbits.c", "hamr_replay.c")
+  @strictpure def neutralHeaders: ISZ[String] = ISZ("hamr_desc.h", "hamr_codec.h", "hamr_rawbits.h", "hamr_replay.h")
+
   /** A backend's output for a model. */
   @datatype class Output(val id: String,
                          val version: Z,
@@ -272,8 +277,8 @@ object GumboCCodecGen {
 
   @strictpure def deps: GumboCCodecGen.Deps =
     GumboCCodecGen.Deps(
-      runtimeSources = ISZ("hamr_desc.c", "hamr_codec.c", "hamr_codec_sergen_json.c"),
-      runtimeHeaders = ISZ("hamr_desc.h", "hamr_codec.h", "hamr_codec_sergen_json.h"),
+      runtimeSources = GumboCCodecGen.neutralSources :+ "hamr_codec_sergen_json.c",
+      runtimeHeaders = GumboCCodecGen.neutralHeaders :+ "hamr_codec_sergen_json.h",
       includeDirs = ISZ(),
       libraries = ISZ("pthread"), // the float reader's C locale is made once (pthread_once)
       buildFragments = ISZ())

@@ -1320,6 +1320,7 @@ hamr_codec hamr_sergen_json_codec(const hamr_sergen_json_annotations *a, const h
   c.wire = HAMR_WIRE_JSON;
   c.annotations = a;
   c.annotations_hashes = a != NULL ? a->root_hashes : NULL;
+  c.n_annotations_hashes = a != NULL && a->root_hashes != NULL ? a->n : 0;
   c.options = o;
   c.encode = sj_encode;
   c.decode = sj_decode;

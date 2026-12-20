@@ -57,6 +57,9 @@ typedef uint32_t hamr_codec_status;
 #define HAMR_CODEC_ERR_DEPTH 9u        /* (reserved: the backends walk the descriptors, so deeper input
                                         * is a syntax, tag or field error) */
 #define HAMR_CODEC_ERR_UNSUPPORTED 10u /* a value or descriptor the backend cannot handle */
+#define HAMR_CODEC_ERR_RAWBITS 11u     /* a rawBits sidecar entry that is not valid (hamr_rawbits.h) */
+#define HAMR_CODEC_ERR_ENVELOPE 12u    /* a replay envelope that is malformed or binds another thread, predicate,
+                                        * schema or codec (hamr_replay.h) */
 
 #define HAMR_CODEC_PATH_MAX 256
 
@@ -97,6 +100,7 @@ struct hamr_codec {
   const void *annotations;            /* the backend's generated table for this model, or NULL */
   const char *const *annotations_hashes; /* by descriptor id: a container's annotation hash (hex) over
                                           * the annotations its value uses, else NULL; NULL if none */
+  uint32_t n_annotations_hashes;      /* the table's length (descriptor ids at or past it have none) */
   const void *options;                /* backend options, or NULL */
   hamr_codec_status (*encode)(const hamr_codec *c, const hamr_desc *d, const void *value,
                               hamr_writer *out, hamr_codec_error *err);
