@@ -277,3 +277,60 @@ a line comment continued by one, a declaration after `_Pragma(…)` on the same 
 edit-policy header, keyword and positional marker pairs, a placeholder). Earlier fixtures pin the rest of criterion 7's
 C list (scopes and `bindings`, `symbolAt`, duplicates under conditions). Run: CParserUnitTest 35/35 (clone of one core,
 own temp folder); no tracked file changed.
+
+## Codex review of steps 7–10 (p4b)
+
+Brief, snapshot, and review: `codex-p4b-*` in the review archive. 11 findings (10 P2, 1 P3), all fixed (2026-12-20):
+
+1. A qualified return type (`volatile void *f`) moved the C1 start to `volatile`: a method starts at the first `bool` or
+   `void` of its declaration whatever comes before it. The parity test's prototype categories now need the particular
+   occurrence: the old item starts at a prototype's own `bool`/`void`, the projection starts where the old scanner starts
+   the definition (computed from the tokens), and no `{` lies between them; a negative test feeds the old wrong start
+   and a dropped function back and expects a difference.
+2. A `bool` queue variable after a `volatile` one ended at `;`: the projection follows the old scanner's phases (before
+   the first `#define`, only a `volatile` variable ends at `;`; after it, a `bool` one).
+3. Tags were joined by union: they are joined per path like typedef names (`CondTypedef` for a tag declared on some
+   paths), and a later mention declares the tag again unless its own condition implies the declaration's (a syntactic
+   check of conjuncts, with De Morgan for `!(a || b)`).
+4. A definition's parameter-list tags were forgotten in its body: the prototype scope's tags are replayed into the body.
+5. Three name heuristics picked a macro the file defines as the declared name: an unknown name the file defines is read
+   by its definition first (`macroRoleOf`: nothing, qualifiers, storage classes or attributes; a type; `, …`; an alias
+   of a type), with prefix and suffix fixtures for each rule. Only definitions before the use and not in another branch
+   of a group around it apply (`#ifdef MCS` `void point(void) {…}` `#else` `#define point()`).
+6. The standalone-call rule detached prefix attributes (`align(16)` on its own line): not for a macro the file defines
+   as an attribute or a type.
+7. The oracle's excusals did not check their explanations: the visitor now reports each variable's storage class and
+   initializer and the tags headers declare; a definition convention needs those facts, an end after clang's needs the
+   whole gap to be attributes or asm labels ending exactly at the robust end, a skipped branch needs the branch not to
+   be a list of items, a tag at another mention needs that mention earlier, conditional (or invalid for clang) and in
+   the same kind of scope, and a guessed tag mention needs a header that declares the tag. `oracle.py selftest` feeds
+   wrong records to each check.
+8. The projection was quadratic for `int a0, …, aN;`: the name-only start reads the declaration's first words only;
+   `CReporterParityTest` times it (x8 input: x2.5 to x7.2 time).
+9. The conditional recovery fixture's `@` is lexer trivia: it uses `int a1 = ;`, requires a `CParser` diagnostic, the
+   damaged declaration uncertain, both branches still read on their own, and everything else exact.
+10. The grids excused too much: the next item only when the edited token can join items (`;`, `,`, a bracket), typedef
+   users only when the edit lost that typedef (by identifier tokens), and every other item, expected or not, compared.
+11. An explicit `struct S;` was marked guessed: no longer.
+
+The stricter oracle exposed what its broad skipped-branch excusal had hidden: at a boundary, a group whose branch had a
+parse error fell back to taking no branch, so an include-guarded header with one unparsed declaration lost all its
+symbols without a diagnostic (281 files, 1.2 million characters of the corpus). The fallback now takes no branch only
+when every branch may hold no C (`#if 0`, C++); otherwise the default branch is read and its errors reported. The
+errors this surfaced were fixed: an attribute macro with literal arguments inside a nested declarator
+(`(LIBXML_ATTR_ALLOC_SIZE(1) *f)`), a `for` declaration whose type is a typedef on some paths only, and macros the file
+defines as nothing or `, …` after an expression (lwIP's `WRITE_DELAYED`). What remains are real syntax errors in lwIP
+code no configuration compiles (`ipv6cp.c`'s `PPP_OPTIONS` prototypes, `lwip_check.h`'s missing `;`), which
+`CParserCorpusTest` lists as known defects and requires on exactly their lines. Skipped text fell to 213,000 characters
+(no region over 2,000), and the corpus gained about 4,100 symbols (1,221 functions). A recovery case the sample now
+reaches was also fixed: a stray `)` or `]` in a block is reported and skipped, not taken for the block's end.
+
+Oracle (11,484 files; recorded in the archive's `phase4-tools/oracle/recorded-run.*`): 3,552 compared in full; every
+remaining category carries checked evidence, with 7 `extern`-through-a-header-macro definitions (`XMLPUBVAR`) as a
+documented limit; 431 more variables, 31 parameters, and 10 functions agree than in the step 8 run.
+
+Runs (clones of one core, own temp folders): CParserUnitTest 45/45, CParserCorpusTest 5/5 (scaling 8.5, 9.8, 8.9, 8.8
+run alone; 16.4 for nesting when four classes ran together under load 50), CParserRecoveryTest 6/6 (inside the
+envelope 300 cases, outside 60 files, grids 362 cases, no failure), CReporterParityTest 4/4, MicrokitTests with the
+robust C reader 39/39 (4 ignored), its 61 reports as in step 9 (41 identical to the old reader's, 20 differing only by
+the parser note). No tracked file changed by the runs.
