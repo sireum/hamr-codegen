@@ -8,6 +8,7 @@ import org.sireum.hamr.codegen.common.symbols._
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types._
 import org.sireum.hamr.codegen.common.util.{HamrCli, ResourceUtil}
+import org.sireum.hamr.codegen.microkit.plugins.gumbo.{GumboRustDInvContracts, GumboRustDataInvExec, GumboRustWitness}
 import org.sireum.hamr.codegen.microkit.plugins.linters.{MicrokitLinterPlugin, TouchedTypes}
 import org.sireum.hamr.codegen.microkit.plugins.rust.component.CRustComponentPlugin
 import org.sireum.hamr.codegen.microkit.plugins.rust.types.{CRustTypePlugin, CRustTypeProvider}
@@ -403,6 +404,160 @@ object CRustTestingPlugin {
     val genTypes: ISZ[AadlType] =
       (for (t <- touchedTypes.orderedDependencies if threadTypes.contains(t)) yield types.typeMap.get(t).get) ++
         (if (hasPureEventPort) ISZ[AadlType](MicrokitTypeUtil.eventPortType) else ISZ[AadlType]())
+    // Plan step 5: the default strategy of a record type with a D-Inv generates values that
+    // satisfy it, since the GUMBOX harness rejects the others and tests.rs (written once) calls
+    // the defaults.  From GumboRustWitness's plans: per alternative, the integer fields (nested
+    // ones too) get the bounds of their recognized clauses, tightened through the recognized
+    // relations, and enum / bool fields their fixed value; alternatives are chosen with
+    // prop_oneof!; each alternative's value is repaired through its recognized relations, and
+    // what still fails D-Inv is replaced with the type's witness, so the run can't exhaust
+    // proptest's reject budgets (no filter: implementation review).
+    val witnesses: HashSMap[String, GumboRustWitness.Witness] = GumboRustWitness.getWitnesses(store) match {
+      case Some(ws) => ws.witnesses
+      case _ => HashSMap.empty
+    }
+
+    @pure def defaultGen(t: AadlType): ST = {
+      cRustTypeProvider.getRepresentativeType(t) match {
+        case _: BaseType => return st"any::<${MicrokitTypeUtil.translateBaseTypeToRust(t.name)}>()"
+        case _ =>
+          val npx = cRustTypeProvider.getTypeNameProvider(cRustTypeProvider.getRepresentativeType(t))
+          return st"${(npx.qualifiedRustNameS, "_")}_strategy_default()"
+      }
+    }
+
+    @pure def planStrategy(t: AadlType, path: ISZ[String], plan: HashSMap[String, GumboRustWitness.Leaf]): ST = {
+      val rt = cRustTypeProvider.getRepresentativeType(t)
+      val key = GumboRustWitness.pathKey(path)
+      rt match {
+        case bt: BaseType =>
+          val rust = MicrokitTypeUtil.translateBaseTypeToRust(bt.name)
+          plan.get(key) match {
+            case Some(leaf) =>
+              if (leaf.b.nonEmpty) {
+                return st"Just(${if (leaf.b.get) "true" else "false"})"
+              }
+              (leaf.lo, leaf.hi, GumboRustWitness.intRange(bt.name)) match {
+                case (Some(lo), Some(hi), Some((tlo, thi))) if lo != tlo || hi != thi =>
+                  return st"(${lo}$rust..=${hi}$rust)"
+                case _ => return defaultGen(t)
+              }
+            case _ => return defaultGen(t)
+          }
+        case et: EnumType =>
+          plan.get(key) match {
+            case Some(leaf) if leaf.lit.nonEmpty =>
+              return st"Just(${cRustTypeProvider.getTypeNameProvider(et).qualifiedRustName}::${leaf.lit.get})"
+            case _ => return defaultGen(t)
+          }
+        case rec: RecordType =>
+          val prefix = s"$key."
+          var constrained: B = path.isEmpty
+          for (k <- plan.keys) {
+            constrained = constrained || ops.StringOps(k).startsWith(prefix)
+          }
+          if (!constrained) {
+            return defaultGen(t)
+          }
+          val npr = cRustTypeProvider.getTypeNameProvider(rt)
+          val fields: ISZ[ST] = for (f <- rec.fields.entries) yield planStrategy(f._2, path :+ f._1, plan)
+          return (
+            st"""${(npr.qualifiedRustNameS, "_")}_strategy_cust(
+                |  ${(fields, ",\n")}
+                |)""")
+        case _ => return defaultGen(t)
+      }
+    }
+
+    // the Rust type of an integer field path of rt
+    @pure def leafRustType(rt: AadlType, path: ISZ[String]): String = {
+      var cur = cRustTypeProvider.getRepresentativeType(rt)
+      for (seg <- path) {
+        cur match {
+          case r: RecordType => cur = cRustTypeProvider.getRepresentativeType(r.fields.get(seg).get)
+          case _ =>
+        }
+      }
+      return MicrokitTypeUtil.translateBaseTypeToRust(cur.name)
+    }
+
+    // A value of a plan repaired through the plan's relations, a few rounds so a chain settles:
+    // an equality copies the left side to the right, a violated ordering swaps the two (after the
+    // plan's tightening both values lie in both ranges, so a swap keeps them in range)
+    @pure def relationRepairs(rt: AadlType, rels: ISZ[GumboRustWitness.RelAtom]): Option[ST] = {
+      if (rels.isEmpty) {
+        return None()
+      }
+      var stmts: ISZ[ST] = ISZ()
+      for (ra <- rels) {
+        val l = GumboRustWitness.pathKey(ra.path)
+        val r = GumboRustWitness.pathKey(ra.right)
+        val lt = leafRustType(rt, ra.path)
+        val rtn = leafRustType(rt, ra.right)
+        val violated: String =
+          if (ra.op == "<=") ">" else if (ra.op == "<") ">=" else if (ra.op == ">=") "<" else if (ra.op == ">") "<=" else ""
+        if (ra.op == "==") {
+          stmts = stmts :+ st"v.$r = v.$l as $rtn;"
+        } else if (violated.size > 0) {
+          stmts = stmts :+
+            st"""if (v.$l as i128) $violated (v.$r as i128) {
+                |  let t = v.$l;
+                |  v.$l = v.$r as $lt;
+                |  v.$r = t as $rtn;
+                |}"""
+        }
+      }
+      return Some(
+        st"""  .prop_map(|mut v| {
+            |    for _ in 0..${rels.size} {
+            |      ${(stmts, "\n")}
+            |    }
+            |    v
+            |  })""")
+    }
+
+    // the strategy of plan i, repaired through its relations
+    @pure def altStrategy(rt: AadlType, w: GumboRustWitness.Witness, i: Z): ST = {
+      val gen = planStrategy(rt, ISZ(), HashSMap.empty[String, GumboRustWitness.Leaf] ++ w.genPlans(i))
+      relationRepairs(rt, w.genRels(i)) match {
+        case Some(repairs) =>
+          return (
+            st"""$gen
+                |$repairs""")
+        case _ => return gen
+      }
+    }
+
+    @pure def dInvDefaultStrategy(rt: AadlType, custName: ST, plainBody: ST): Option[ST] = {
+      (GumboRustDInvContracts.dInvOf(rt, cRustTypeProvider, store), witnesses.get(rt.name)) match {
+        case (Some(info), Some(w)) =>
+          val alts: ISZ[ST] = for (i <- 0 until w.genPlans.size) yield altStrategy(rt, w, i)
+          val base: ST =
+            if (alts.isEmpty) plainBody
+            else if (alts.size == 1) alts(0)
+            else
+              st"""prop_oneof![
+                  |  ${(alts, ",\n")}
+                  |]"""
+          val checker = GumboRustDataInvExec.checkerPath(info)
+          val restrictedOpt: Option[ST] =
+            if (w.genRestricted)
+              Some(
+                st"""// note: this covers only the alternatives of ${rt.name}'s invariants that codegen recognized;
+                    |// use the _strategy_cust generator to test the others""")
+            else None()
+          // never filtered: a value the plan's ranges and repairs leave invalid becomes the witness,
+          // so the run can't exhaust proptest's reject budgets (implementation review)
+          return Some(
+            st"""// values that satisfy ${rt.name}'s data invariants (plan step 5): the recognized clauses'
+                |// ranges, repaired through their relations; what still fails becomes the witness
+                |$restrictedOpt
+                |$base
+                |  .prop_map(|v| if $checker(v) { v } else { ${w.qualifiedConstName} })""")
+        case _ => return None()
+      }
+    }
+
     for (o <- genTypes) {
       val rep = cRustTypeProvider.getRepresentativeType(o)
       val np = cRustTypeProvider.getTypeNameProvider(rep)
@@ -528,6 +683,14 @@ object CRustTestingPlugin {
 
         case r: RecordType =>
           val items: ISZ[ST] = for(f <- r.fields.entries) yield getDefaultGenerator(f._1, f._2)
+          val plainBody: ST =
+            st"""$custName(
+                |  ${(items, ",\n")}
+                |)"""
+          val body: ST = dInvDefaultStrategy(rep, custName, plainBody) match {
+            case Some(b) => b
+            case _ => plainBody
+          }
 
           val defaultStrategy = RAST.FnImpl(
             visibility = RAST.Visibility.Public,
@@ -537,10 +700,7 @@ object CRustTestingPlugin {
                 inputs = ISZ(),
                 outputs = RAST.FnRetTyImpl(RAST.TyFixMe(st"impl Strategy<Value = ${np.qualifiedRustName}>"))),
               fnHeader = RAST.FnHeader(F), generics = None(), verusHeader = None()),
-            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
-              st"""$custName(
-                  |  ${(items, ",\n")}
-                  |)""")))),
+            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(body)))),
             meta = ISZ(), comments = ISZ(), attributes = ISZ(),
             verusAttributeSyntax = options.verusAttributeSyntax, contract = None())
 
@@ -716,6 +876,14 @@ object CRustTestingPlugin {
       }
 
       { // src/test/util/generators.rs
+        // the generators were made in handle, before the data invariants were known
+        // (GumboRustPlugin runs later); with any, make them again so the defaults of the types
+        // with one generate values that satisfy it (plan step 5)
+        val proptestEntries: ISZ[RAST.Item] =
+          if (GumboRustDInvContracts.modelHasDInv(store))
+            genProptestGenerators(MicrokitLinterPlugin.getTouchedTypes(store), thread,
+              CRustTypePlugin.getCRustTypeProvider(store).get, model, options, types, symbolTable, store, reporter)
+          else e._2.proptestEntries
         val content =
           st"""${CommentTemplate.doNotEditComment_slash}
               |
@@ -723,7 +891,7 @@ object CRustTestingPlugin {
               |
               |use proptest::prelude::*;
               |
-              |${(for(p <- e._2.proptestEntries) yield p.prettyST, "\n\n")}
+              |${(for(p <- proptestEntries) yield p.prettyST, "\n\n")}
               |"""
         val path = s"$componentTestUtilDir/generators.rs"
         resources = resources :+ ResourceUtil.createResource(path, content, T)

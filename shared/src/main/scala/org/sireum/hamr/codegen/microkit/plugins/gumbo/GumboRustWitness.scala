@@ -39,6 +39,8 @@ object GumboRustWitness {
   // the most alternatives a clause's disjunctive normal form may have, and the most search steps
   val maxAlternatives: Z = 64
   val maxSteps: Z = 10000
+  // the most alternatives a test generator chooses between (plan step 5)
+  val maxGenPlans: Z = 8
 
   @datatype class Witness(val aadlTypeName: String,
                           // the constant's simple name, e.g. Temp_WITNESS
@@ -56,7 +58,22 @@ object GumboRustWitness {
                           val posOpt: Option[Position],
                           // the types whose witness constants the literal uses, whose lemmas
                           // the type's lemma calls
-                          val nestedWitnesses: ISZ[String])
+                          val nestedWitnesses: ISZ[String],
+                          // plan step 5, the test generator of the type: one entry per chosen
+                          // combination of the recognized clauses' alternatives, mapping a field
+                          // path (dot-separated) to its constraint, with integer bounds tightened
+                          // through the recognized relations; empty when none was found
+                          val genPlans: ISZ[ISZ[(String, Leaf)]],
+                          // each plan's recognized relations, which the generator repairs a value
+                          // through (an equality copies, a violated ordering swaps)
+                          val genRels: ISZ[ISZ[RelAtom]],
+                          // the plans cover only part of the invariant: a disjunct wasn't
+                          // recognized, or the alternatives were cut at maxGenPlans
+                          val genRestricted: B,
+                          // whether every clause was recognized completely, so a generated value
+                          // fails D-Inv only by a relation the bounds left open (then a filter is
+                          // cheap); otherwise the generator repairs a failing value with the witness
+                          val genComplete: B)
 
   @datatype class WitnessStore(val witnesses: HashSMap[String, Witness]) extends StoreValue
 
@@ -769,6 +786,120 @@ object GumboRustWitness {
       }
     }
 
+    // Test-generator plans (plan step 5): up to maxGenPlans consistent combinations of one
+    // alternative per recognized clause, each with the integer bounds of its related paths
+    // tightened through the relations to a fixpoint, so that ranges alone rarely break them (a
+    // relation like low <= high still holds only about half the time, which a filter absorbs)
+    @pure def genPlansOf(root: AadlType, clauses: ISZ[Clause]): (ISZ[ISZ[(String, Leaf)]], ISZ[ISZ[RelAtom]]) = {
+      val recognized: ISZ[ISZ[ISZ[Atom]]] = for (c <- clauses if c.dnf.nonEmpty) yield c.dnf.get.alts
+      var found: ISZ[Env] = ISZ()
+      var steps: Z = 0
+
+      @pure def searchPlans(i: Z, env: Env): Unit = {
+        if (found.size >= maxGenPlans || steps > maxSteps) {
+          return
+        }
+        if (i == recognized.size) {
+          found = found :+ env
+          return
+        }
+        for (alt <- recognized(i)) {
+          steps = steps + 1
+          var e: Option[Env] = Some(env)
+          for (a <- alt) {
+            if (e.nonEmpty) {
+              e = addAtom(e.get, root, a)
+            }
+          }
+          e match {
+            case Some(ee) => searchPlans(i + 1, ee)
+            case _ =>
+          }
+        }
+      }
+
+      searchPlans(0, Env(leaves = HashSMap.empty, rels = ISZ()))
+      var ret: ISZ[ISZ[(String, Leaf)]] = ISZ()
+      var rels: ISZ[ISZ[RelAtom]] = ISZ()
+      for (env <- found) {
+        tightened(env) match {
+          case Some(leaves) =>
+            ret = ret :+ leaves.entries
+            rels = rels :+ env.rels
+          case _ =>
+        }
+      }
+      return (ret, rels)
+    }
+
+    // the leaves' integer bounds narrowed by the relations (x <= y: hi(x) <= hi(y) and lo(y) >=
+    // lo(x); < by one more; == both ways; >= and > mirrored), repeated until nothing changes;
+    // None if a bound becomes empty
+    @pure def tightened(env: Env): Option[HashSMap[String, Leaf]] = {
+      var leaves = env.leaves
+      var changed: B = T
+      var rounds: Z = 0
+
+      @pure def narrow(key: String, lo: Option[Z], hi: Option[Z]): Unit = {
+        val cur = leaves.get(key).get
+        var nlo = cur.lo
+        var nhi = cur.hi
+        lo match {
+          case Some(l) if nlo.isEmpty || l > nlo.get =>
+            nlo = Some(l)
+            changed = T
+          case _ =>
+        }
+        hi match {
+          case Some(h) if nhi.isEmpty || h < nhi.get =>
+            nhi = Some(h)
+            changed = T
+          case _ =>
+        }
+        leaves = leaves + key ~> cur(lo = nlo, hi = nhi)
+      }
+
+      @pure def plus(v: Option[Z], d: Z): Option[Z] = {
+        v match {
+          case Some(x) => return Some(x + d)
+          case _ => return None()
+        }
+      }
+
+      while (changed && rounds < 64) {
+        changed = F
+        rounds = rounds + 1
+        for (ra <- env.rels) {
+          val lk = pathKey(ra.path)
+          val rk = pathKey(ra.right)
+          val l = leaves.get(lk).get
+          val r = leaves.get(rk).get
+          if (ra.op == SAST.Exp.BinaryOp.Le) {
+            narrow(lk, None(), r.hi)
+            narrow(rk, l.lo, None())
+          } else if (ra.op == SAST.Exp.BinaryOp.Lt) {
+            narrow(lk, None(), plus(r.hi, -1))
+            narrow(rk, plus(l.lo, 1), None())
+          } else if (ra.op == SAST.Exp.BinaryOp.Ge) {
+            narrow(lk, r.lo, None())
+            narrow(rk, None(), l.hi)
+          } else if (ra.op == SAST.Exp.BinaryOp.Gt) {
+            narrow(lk, plus(r.lo, 1), None())
+            narrow(rk, None(), plus(l.hi, -1))
+          } else if (ra.op == SAST.Exp.BinaryOp.Eq) {
+            narrow(lk, r.lo, r.hi)
+            narrow(rk, l.lo, l.hi)
+          }
+        }
+      }
+      for (l <- leaves.values) {
+        if (l.lo.nonEmpty && l.hi.nonEmpty && l.lo.get > l.hi.get) {
+          return None()
+        }
+      }
+      return Some(leaves)
+    }
+
     @pure def process(t: AadlType): Unit = {
       val r = rep(t)
       if (witnesses.contains(r.name) || infeasible.contains(r.name) || !hasDInv(r)) {
@@ -808,6 +939,14 @@ object GumboRustWitness {
         }
       }
       val (envOpt, complete) = solve(r, problem)
+      val (plans, planRels): (ISZ[ISZ[(String, Leaf)]], ISZ[ISZ[RelAtom]]) = genPlansOf(r, problem)
+      var restricted: B = plans.size >= maxGenPlans
+      for (c <- problem) {
+        c.dnf match {
+          case Some(d) => restricted = restricted || !d.implied
+          case _ =>
+        }
+      }
       val pos: Option[Position] = r.container match {
         case Some(c) => c.identifier.pos
         case _ => None()
@@ -832,7 +971,11 @@ object GumboRustWitness {
             solved = solved,
             unrecognized = reasons,
             posOpt = if (unrecognized.nonEmpty && unrecognized(0).posOpt.nonEmpty) unrecognized(0).posOpt else pos,
-            nestedWitnesses = refs(v))
+            nestedWitnesses = refs(v),
+            genPlans = plans,
+            genRels = planRels,
+            genRestricted = restricted,
+            genComplete = unrecognized.isEmpty)
           if (!solved) {
             reporter.warn(witnesses.get(r.name).get.posOpt, MicrokitCodegen.toolName,
               st"""The witness default of ${r.name} was not derived from all of its invariants (not recognized: ${(reasons, ", ")}).
@@ -860,7 +1003,11 @@ object GumboRustWitness {
                 if (complete) for (c <- problem if !c.isComplete || !c.dnf.get.implied) yield c.label
                 else ISZ(s"the search for ${r.name}'s witness gave up after $maxSteps steps"),
               posOpt = pos,
-              nestedWitnesses = refs(v))
+              nestedWitnesses = refs(v),
+              genPlans = plans,
+              genRels = planRels,
+              genRestricted = restricted,
+              genComplete = F)
             reporter.warn(pos, MicrokitCodegen.toolName,
               s"The witness default of ${r.name} could not be derived; a candidate was written to the editable ${n.simpleRustName}.witness.rs in the data crate and lemma_${n.simpleRustName}_witness_inv in data_inv checks it")
           }

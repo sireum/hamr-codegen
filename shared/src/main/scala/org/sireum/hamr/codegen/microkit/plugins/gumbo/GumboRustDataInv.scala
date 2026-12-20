@@ -428,9 +428,9 @@ object GumboRustDataInv {
     }
 
     // the generated crate's name is reserved: a GUMBO library crate of that name would collide
-    for (l <- libraryCrates if l._1 == crateName) {
+    for (l <- libraryCrates if l._1 == crateName || l._1 == GumboRustDataInvExec.crateName) {
       reporter.error(l._2, MicrokitCodegen.toolName,
-        s"A GUMBO library named $crateName collides with the generated crate of data-invariant predicates; rename the library's package")
+        s"A GUMBO library named ${l._1} collides with a generated crate of data invariants (${crateName} or ${GumboRustDataInvExec.crateName}); rename the library's package")
     }
 
     val rootDir = s"${options.sel4OutputDir.get}/crates/$crateName"

@@ -3423,6 +3423,21 @@ object StaticContent {
                                    channelThreads: ISZ[String],
                                    reporter: Reporter): ST = {
     val crate = ContractObserverPlugin.crateName
+    // plan step 5: the data-invariant events, only in models with data invariants; a thread's
+    // own state breaking its D-Inv is its own (CEP_Post-kind) violation, never the sender's
+    val dInvSinkArmsOpt: Option[ST] =
+      if (info.witnessRustTypes.nonEmpty)
+        Some(
+          st"""Event::StateDInvViolation { thread, pre } => {
+              |  let v = new_violation(Kind::CepPost, thread_named(thread), "", "");
+              |  if violation(v, format_args!("State D-Inv {} {}", thread, Position)) {
+              |    harness::line(format_args!("TEST | INFO  {} pre: {:?}", thread, pre));
+              |  }
+              |}
+              |Event::CepPostSkippedInvalidPre { thread } => {
+              |  harness::line(format_args!("TEST | INFO  {} CEP_Post not checked: its inputs or state broke their data invariants", thread));
+              |}""")
+      else None()
     var byAccessor = Map.empty[String, ObservableRegion]
     for (r <- regions) {
       byAccessor = byAccessor + r.accessor ~> r
@@ -4434,6 +4449,7 @@ object StaticContent {
           |        let _ = violation(v, format_args!("Schedule {}: the walk did not reach END (marking 0x{:x})", v.composition, ready));
           |      }
           |      Event::ScheduleConformance { .. } => {}
+          |      $dInvSinkArmsOpt
           |    }
           |  }
           |}

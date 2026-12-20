@@ -841,7 +841,10 @@ Part A design:
   The indexed form `(this).a(i)` is handled but not tested: the sireum.jar used to make the
   test model's AIR rejects indexing inside a data invariant.
 - **O6. Exec checker evaluation safety** (§4.1): short-circuit operators, supported-expression
-  set, diagnostics. Moved to step 5, with the exec checkers (`data_inv_exec`).
+  set, diagnostics. Moved to step 5, with the exec checkers (`data_inv_exec`). **DECIDED and
+  implemented in step 5 (§7):** each checker is verified equal to its spec, so Verus proves it
+  safe on any value; checker rendering short-circuits and computes integers in i128; what can't
+  be rendered as a safe, equal checker is a positioned codegen error.
 - **O7 (was Q2). Diagnostics. DECIDED 2026-12-18** (Claude, reviewed by Codex,
   `codex-o7-review.md`; probes `o7-probe-*.rs`):
 
@@ -853,7 +856,7 @@ Part A design:
   | Library parameter `requires` (O10) | one recursive combined `Inv` per parameter |
   | Library result `ensures Inv(res)` (O10) | split plus combined summary; keep `res == f_spec(..)` |
   | Checker calls to checked library fns | prove the call's preconditions from facts already established on that path; a failure is a checker-generation bug |
-  | GUMBOX / runtime checks (O6) | per-clause evaluation, reporting type, clause, field path and array index |
+  | GUMBOX / runtime checks (O6) | per-clause evaluation, reporting type, clause, field path and array index (step 5: per-clause checkers exist; GUMBOX still returns one bool, so the harness message doesn't name the clause, field path or index yet) |
 
   Why:
   - **Plain errors name the clause.** A combined `requires` reports only
@@ -1206,6 +1209,69 @@ Part A design:
      connection's integration VC discharges such an assume (and fails without the guarantee).
 5. Rust GUMBOX: replace the `halt`s and wire `datatypeInvariants`. With them, the exec
    checkers in `data_inv_exec` under the O6 safety rules (moved here from step 1).
+   **Implemented 2026-12-20, as revised after the plan review (`5/plan-step5.md` §7; the review
+   is a Claude subagent fallback, `codex-step5-review.md`, since Codex was out of credits):**
+   - `data_inv_exec` (`GumboRustDataInvExec`, generated with `data_inv`): per type with a D-Inv,
+     a checker per clause (`<T>_<clause>`), `D_Inv_<T>` and `D_Inv_Guard_<T>`, each
+     `ensures r == <spec>` (arrays: a loop whose invariant is the spec's element quantifier),
+     verified by the system `verus` target and, as a dependency, by every component's
+     `make verus`.
+   - Its own rendering of the resolved clause: `&` / `|` / implication short-circuit; integers
+     in i128 with each subexpression's range computed at codegen; a product of two non-literals
+     gets a generated `nonlinear_arith` bound. Positioned codegen errors (this is the O6
+     screen): signed `/` and `%` (Verus specs divide Euclidean, Rust and Slang truncate: the
+     spec in `data_inv`, step 1, would give them a different meaning for negative operands),
+     a subexpression that may exceed i128 (u64 × u64), equality of records or arrays,
+     quantifiers (loop lowering later), calls, and anything else not rendered.
+   - GUMBOX (`GumboXRustPlugin`, the four `halt`s gone; `datatypeInvariants` stays empty, the
+     checks come from `data_inv`'s store): IEP-Post checks post-state state variables and out
+     ports; CEP-Pre the in ports; CEP-Post post-state state variables and out ports (Slang's
+     CEP-Post also re-checks the inputs, which CEP-Pre covered: a deliberate deviation); each as
+     an early return before anything else is evaluated. The pre-state state variables are in a
+     separate `compute_CEP_Pre_State_DInv`, so the test scheduler's CEP-Pre check
+     (`pre_failed`, which blames the sender) doesn't include them; the harness that takes the
+     state from initialize fails on it, the one that generates it rejects. Out data ports'
+     pre-state needs no parameter (inductive, step 3). The runtime monitors' copies (`observers`)
+     check the same, so they flag an invalid value from an unverified producer.
+   - Test generators (`generators.rs`, regenerated in finalize once the D-Invs are known): the
+     default strategy of a record type with a D-Inv is built from `GumboRustWitness`'s plans
+     (up to 8 alternatives of the recognized clauses, integer bounds per path, nested paths
+     too, tightened through the recognized relations; enum / bool values fixed;
+     `prop_oneof!` across alternatives), then filtered when every clause was recognized and
+     otherwise repaired with the witness. temp-control's `SetPoint` gets both fields in
+     [50, 110]. `_strategy_cust` is unchanged (the developer's ranges; CEP-Pre still rejects).
+   - Manifests: components with a port or state variable of a D-Inv type get `data_inv_exec`
+     next to `data_inv` in the GUMBO CARGO DEPENDENCIES region; `observers` gets both.
+   - Tests: `DataInvariantTests` 40/40 (contracts model: `Ratio`, a division guarded only by a
+     short-circuit `|`, and `Band`, temp-control's SetPoint shape, as a producer state variable;
+     model `sysml-unsupported`: signed division, u64 × u64, record equality are positioned
+     errors): the checkers' text, Verus on `data_inv_exec` (and a non-short-circuit guard
+     rejected), the GUMBOX sections and harness checks, the generators, and `make test` on the
+     producer and consumer with hand-written bodies (no rejection exhaustion). Fresh
+     `data_inv_exec` of Isolette, isolate-ethernet and temp-control verify. MicrokitTests: the 7
+     invariant models change, the other 32 don't.
+   - Codex's review of the implementation (`codex-step5-impl-review.md`; its in-memory runs of
+     the generated data, specs and checkers verified for Isolette, isolate-ethernet and
+     temp-control), fixed and tested:
+     - the runtime observers now check the pre-state state variables
+       (`compute_CEP_Pre_State_DInv`, reported as the thread's own `StateDInvViolation`, never
+       the sender's) and don't evaluate CEP-Post on inputs or state that broke their D-Inv
+       (`compute_CEP_Pre_Inputs_DInv` gates it; `CepPostSkippedInvalidPre`); the two events
+       exist only in models with data invariants (G5);
+     - generators never filter: each alternative is repaired through its relations (an
+       equality copies one side, a violated ordering swaps the two, which stay in range after
+       the tightening), then a value that still fails becomes the witness; `x == y` over full
+       ranges no longer exhausts proptest;
+     - a product's nonlinear bound is proved where the product is evaluated, under its guards;
+     - an integer-valued conditional is a positioned error (step 1's spec renders its branches
+       with different types, which Verus rejects);
+     - a GUMBO library named `data_inv_exec` is rejected like one named `data_inv`;
+     - a generator whose plans cover only part of the invariant (an unrecognized disjunct, or
+       the alternatives cut at 8) says so in a comment.
+   - Not done: per-clause / field-path / index reporting in the harness messages (O7 row);
+     quantified clauses; C threads without a GUMBO subclause and VM threads get no monitor
+     check of their own outputs; a fresh `tcp_tct`'s GUMBOX tests fail as before step 5 (the
+     generated stubs don't meet temp-control's GUMBO guarantees).
 6. sys-VC: D-Inv premises; out-port guarantees only once O1, O3 and O4 are closed; mark
    unverified producers.
 7. Manifest migration and diagnostics (O9).

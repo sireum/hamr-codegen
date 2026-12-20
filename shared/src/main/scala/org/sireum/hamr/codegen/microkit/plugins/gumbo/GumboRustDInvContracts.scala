@@ -136,6 +136,24 @@ object GumboRustDInvContracts {
       outDataEnsures = outDataEnsures)
   }
 
+  // whether a thread has a port (any, including synthetic ones, which the GUMBOX harness and the
+  // test generators may take) or a state variable of a type with a D-Inv (plan step 5)
+  @pure def usesDInvTypes(thread: AadlThread, stateVars: ISZ[GclStateVar], types: AadlTypes,
+                          tp: CRustTypeProvider, store: Store): B = {
+    for (p <- thread.getPorts() if p.isInstanceOf[AadlDataPort] || p.isInstanceOf[AadlEventDataPort]) {
+      if (dInvOf(MicrokitTypeUtil.getPortType(p), tp, store).nonEmpty) {
+        return T
+      }
+    }
+    for (sv <- stateVars) {
+      types.typeMap.get(sv.classifier) match {
+        case Some(t) if dInvOf(t, tp, store).nonEmpty => return T
+        case _ =>
+      }
+    }
+    return F
+  }
+
   val emptyThreadDInv: ThreadDInv = ThreadDInv(
     getterEnsures = Map.empty, putterRequires = Map.empty, stateRequires = ISZ(), stateEnsures = ISZ(),
     inPortRequires = ISZ(), inPortEnsures = ISZ(), outDataRequires = ISZ(), outDataEnsures = ISZ())

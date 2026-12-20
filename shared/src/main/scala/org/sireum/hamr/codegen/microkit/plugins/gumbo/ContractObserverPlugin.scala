@@ -16,6 +16,7 @@ import org.sireum.hamr.codegen.microkit.plugins.rust.types.CRustTypePlugin
 import org.sireum.hamr.codegen.microkit.plugins.testing.TestSchedulerPlugin
 import org.sireum.hamr.codegen.microkit.types.MicrokitTypeUtil
 import org.sireum.hamr.codegen.microkit.util.{MicrokitUtil, RustUtil}
+import org.sireum.hamr.codegen.microkit.{rust => RAST}
 import org.sireum.hamr.ir
 import org.sireum.hamr.ir.{Aadl, GclBodyMethod, GclComposition, GclSpecMethod}
 import org.sireum.message.Reporter
@@ -172,6 +173,18 @@ object ContractObserverPlugin {
   @pure def monitorAdapterItems(monitorThreadId: String,
                                 appApiType: String,
                                 info: ContractObserverInfo): ST = {
+    // plan step 5: the data-invariant events exist only in models with data invariants
+    val dInvLogArmsOpt: Option[ST] =
+      if (info.witnessRustTypes.nonEmpty)
+        Some(
+          st"""$crateName::Event::StateDInvViolation { thread, pre } => {
+              |  log::warn!("*** CONTRACT VIOLATION: {} state variables do not satisfy their data invariants ***", thread);
+              |  log::warn!("{} pre: {:?}", thread, pre);
+              |}
+              |$crateName::Event::CepPostSkippedInvalidPre { thread } => {
+              |  log::warn!("{} post check skipped: its inputs or state broke their data invariants", thread);
+              |}""")
+      else None()
     val threadArms: ISZ[ST] = for (t <- info.threads) yield
       st"${t}_MON => Some($crateName::Thread::$t),"
     // The monitor's API dequeues on every call, through one cursor per port.
@@ -503,6 +516,7 @@ object ContractObserverPlugin {
           |      }
           |      // never raised here: the monitor's reads are never "missing"
           |      $crateName::Event::CheckSkipped { .. } => {}
+          |      $dInvLogArmsOpt
           |      $crateName::Event::SysAssertViolation { property, point } => {
           |        log::warn!("*** SYS ASSERT VIOLATION: property {}, {} ***", property, point);
           |      }
@@ -724,6 +738,14 @@ object ContractObserverPlugin {
           forgets = forgets :+ st"self.pre_$threadId = None;"
           preFailedArms = preFailedArms :+ st"crate::Thread::$threadId => !self.pre_ok_$threadId,"
         }
+        // plan step 5: whether the saved inputs and state met their data invariants (kept apart
+        // from pre_ok, which blames the sender); CEP_Post isn't evaluated on ones that didn't
+        val inputsDInvOpt: Option[RAST.Fn] = contribs.computeContributions.CEP_Pre_InputsDInv
+        val stateDInvOpt: Option[RAST.Fn] = contribs.computeContributions.CEP_Pre_StateDInv
+        if (hasPreOrPost && inputsDInvOpt.nonEmpty) {
+          fields = fields :+ st"inv_ok_$threadId: bool,"
+          fieldInits = fieldInits :+ st"inv_ok_$threadId: true,"
+        }
 
         // IEP_Post: initialization guarantees
         if (contribs.initializeContributions.IEP_Guarantee.nonEmpty) {
@@ -753,6 +775,16 @@ object ContractObserverPlugin {
           val postFieldInits: ISZ[ST] = for (p <- postOnlyParams) yield fieldInit(p)
           val cepPostArgs: ISZ[ST] = for (p <- cepPostParams) yield
             st"${if (p.kind == GumboXRustUtil.SymbolKind.StateVarPre || p.isInPort) "pre" else "post"}.${p.name}"
+          // inputs or state that broke their data invariants: CEP_Post's other parts may rely on
+          // them (plan step 5 implementation review), so it isn't evaluated
+          val invalidPreOpt: Option[ST] =
+            if (inputsDInvOpt.nonEmpty)
+              Some(
+                st"""if !self.inv_ok_$threadId {
+                    |  out.report(crate::Event::CepPostSkippedInvalidPre { thread: "$threadId" });
+                    |} else {""")
+            else None()
+          val invalidPreEndOpt: Option[ST] = if (inputsDInvOpt.nonEmpty) Some(st"}") else None()
           completeArms = completeArms :+
             st"""crate::Thread::$threadId => {
                 |  // the pre-state saved at the dispatch serves its completion alone, whatever the
@@ -765,10 +797,12 @@ object ContractObserverPlugin {
                 |  if s.missing() {
                 |    out.report(crate::Event::CheckSkipped { thread: "$threadId", check: "CEP_Post" });
                 |  } else if let Some(pre) = &saved {
+                |    $invalidPreOpt
                 |    if !crate::gumbox::${threadId}_GUMBOX::${GumboXRustUtil.getCompute_CEP_Post_MethodName}(
                 |      ${(cepPostArgs, ", ")}) {
                 |      out.report(crate::Event::CepPostViolation { thread: "$threadId", pre: pre, post: &post });
                 |    }
+                |    $invalidPreEndOpt
                 |  } else {
                 |    out.report(crate::Event::CepPostSkipped { thread: "$threadId" });
                 |  }
@@ -795,6 +829,26 @@ object ContractObserverPlugin {
             } else {
               st"self.pre_ok_$threadId = true;"
             }
+          val dInvCheckOpt: Option[ST] = {
+            var items: ISZ[ST] = ISZ()
+            stateDInvOpt match {
+              case Some(fn) =>
+                val args: ISZ[ST] = for (i <- fn.sig.fnDecl.inputs) yield st"pre.${i.ident.prettyST}"
+                items = items :+
+                  st"""// the thread's own state broke its data invariants: its fault, not a sender's
+                      |if !crate::gumbox::${threadId}_GUMBOX::${fn.sig.ident.prettyST}(${(args, ", ")}) {
+                      |  out.report(crate::Event::StateDInvViolation { thread: "$threadId", pre: &pre });
+                      |}"""
+              case _ =>
+            }
+            inputsDInvOpt match {
+              case Some(fn) =>
+                val args: ISZ[ST] = for (i <- fn.sig.fnDecl.inputs) yield st"pre.${i.ident.prettyST}"
+                items = items :+ st"self.inv_ok_$threadId = crate::gumbox::${threadId}_GUMBOX::${fn.sig.ident.prettyST}(${(args, ", ")});"
+              case _ =>
+            }
+            if (items.isEmpty) None() else Some(st"${(items, "\n")}")
+          }
           dispatchArms = dispatchArms :+
             st"""crate::Thread::$threadId => {
                 |  s.focus(Some(crate::Thread::$threadId));
@@ -808,6 +862,7 @@ object ContractObserverPlugin {
                 |    self.pre_ok_$threadId = true;
                 |  } else {
                 |    $preCheck
+                |    $dInvCheckOpt
                 |    self.pre_$threadId = Some(pre);
                 |  }
                 |}"""
@@ -1389,6 +1444,17 @@ object ContractObserverPlugin {
         else ISZ[ST]()) ++
         (for (id <- compositionIds) yield st"pub mod ${ContractObserverPlugin.sysAssertModuleName(id)};")
 
+    // plan step 5: the data-invariant events, only in models with data invariants (G5)
+    val dInvEventsOpt: Option[ST] =
+      if (GumboRustWitness.witnessRustTypes(store).nonEmpty)
+        Some(
+          st"""/// A thread's pre-state state variables break their data invariants: the thread's own
+              |/// fault (its previous dispatch, or something between dispatches), not a sender's.
+              |StateDInvViolation { thread: &'static str, pre: &'a dyn core::fmt::Debug },
+              |/// The dispatch's inputs or state broke their data invariants, so its CEP_Post, whose
+              |/// other parts may rely on them, wasn't evaluated.
+              |CepPostSkippedInvalidPre { thread: &'static str },""")
+      else None()
     add("src/lib.rs",
       st"""#![cfg_attr(not(test), no_std)]
           |
@@ -1465,6 +1531,7 @@ object ContractObserverPlugin {
           |  CepPostSkipped { thread: &'static str },
           |  /// A value the check reads was never written (`SystemView::missing`).
           |  CheckSkipped { thread: &'static str, check: &'static str },
+          |  $dInvEventsOpt
           |  SysAssertViolation { property: &'static str, point: &'static str },
           |  ScheduleNoTransition { ch: u32, timeslice: usize },
           |  ScheduleNoEnd { ready: u64 },
@@ -1476,8 +1543,13 @@ object ContractObserverPlugin {
           |}
           |""")
 
-    val libDeps: ISZ[ST] = for (lib <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable))
-      yield st"""${lib.name(0)} = { path = "../${lib.name(0)}" }"""
+    // the monitors' GUMBOX copies call the data-invariant checkers (plan step 5)
+    val dInvDeps: ISZ[ST] =
+      if (GumboRustDInvContracts.modelHasDInv(store))
+        for (c <- ISZ(GumboRustDataInv.crateName, GumboRustDataInvExec.crateName)) yield st"""$c = { path = "../$c" }"""
+      else ISZ()
+    val libDeps: ISZ[ST] = (for (lib <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable))
+      yield st"""${lib.name(0)} = { path = "../${lib.name(0)}" }""") ++ dInvDeps
     add("Cargo.toml",
       st"""${CommentTemplate.doNotEditComment_hash}
           |

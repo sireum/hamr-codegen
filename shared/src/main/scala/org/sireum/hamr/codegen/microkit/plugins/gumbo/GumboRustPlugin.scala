@@ -454,9 +454,25 @@ object GumboRustPlugin {
       case Some(ws) => ws.witnesses.nonEmpty
       case _ => F
     }
+    // the executable checkers, verified against data_inv's specs (plan step 5)
+    val dataInvExecResources: ISZ[Resource] = GumboRustDataInv.getDataInv(localStore) match {
+      case Some(dis) if hasDataInv =>
+        GumboRustDataInvExec.generate(
+          infos = dis.types,
+          types = types,
+          symbolTable = symbolTable,
+          tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
+          options = options,
+          store = localStore,
+          reporter = reporter)
+      case _ => ISZ()
+    }
+    val hasDataInvExec: B = dataInvExecResources.nonEmpty
+
     var makefileVerusItems: ISZ[ST] =
       (if (hasWitnesses) ISZ[ST](st"make -C $${CRATES_DIR}/data verus") else ISZ[ST]()) ++
-        (if (hasDataInv) ISZ[ST](st"make -C $${CRATES_DIR}/${GumboRustDataInv.crateName} verus") else ISZ[ST]())
+        (if (hasDataInv) ISZ[ST](st"make -C $${CRATES_DIR}/${GumboRustDataInv.crateName} verus") else ISZ[ST]()) ++
+        (if (hasDataInvExec) ISZ[ST](st"make -C $${CRATES_DIR}/${GumboRustDataInvExec.crateName} verus") else ISZ[ST]())
 
     var libraryAnnexes: Map[String, GumboRustPlugin.LibraryAnnex] = Map.empty
     for(gclLib <-  GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) {
@@ -529,6 +545,15 @@ object GumboRustPlugin {
           store = localStore,
           reporter = reporter)
         else ISZ()
+
+      // whether the thread's GUMBOX and test generators check a D-Inv (plan step 5): a port or
+      // state variable of a type with one, whether or not Verus verifies the component
+      val usesDInvTypes: B = GumboRustDInvContracts.usesDInvTypes(
+        thread = thread,
+        stateVars = subclauseInfo.annex.state,
+        types = types,
+        tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
+        store = localStore)
 
       // the thread's data-invariant clauses (plan step 3), for Verus-verified components only
       val dinv: GumboRustDInvContracts.ThreadDInv =
@@ -920,8 +945,9 @@ object GumboRustPlugin {
               crateDependencies = crateDependencies,
               gumboCrateDependencies =
                 if (!modelHasDInv) None()
-                else if (dinv.needsDataInv) Some(ISZ(st"""${GumboRustDataInv.crateName} = { path = "../${GumboRustDataInv.crateName}" }"""))
-                else Some(ISZ()))),
+                else Some(
+                  (if (dinv.needsDataInv || usesDInvTypes) ISZ[ST](st"""${GumboRustDataInv.crateName} = { path = "../${GumboRustDataInv.crateName}" }""") else ISZ[ST]()) ++
+                    (if (usesDInvTypes && hasDataInvExec) ISZ[ST](st"""${GumboRustDataInvExec.crateName} = { path = "../${GumboRustDataInvExec.crateName}" }""") else ISZ[ST]())))),
         localStore)
 
       // the test controller has no contracts to verify, and is not part of the shipped build
@@ -934,7 +960,7 @@ object GumboRustPlugin {
     localStore = MakefileUtil.addMakefileTargets(ISZ("Makefile"), ISZ(MakefileTarget(name = "verus", allowMultiple = F, dependencies = ISZ(st"$${TOP_BUILD_DIR}/Makefile"), body = ISZ(st"$${MAKE} -C $${TOP_BUILD_DIR} verus"))), localStore)
 
     return (GumboRustPlugin.putGumboRustContributions(
-      DefaultGumboRustContributions(datatypeInvariants, libraryAnnexes), localStore), dataInvResources)
+      DefaultGumboRustContributions(datatypeInvariants, libraryAnnexes), localStore), dataInvResources ++ dataInvExecResources)
   }
 
   @pure def handleGclLibrary(gclLib: GclAnnexLibInfo,

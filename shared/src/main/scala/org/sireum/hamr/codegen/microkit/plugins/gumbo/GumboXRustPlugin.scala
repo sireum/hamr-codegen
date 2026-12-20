@@ -25,6 +25,10 @@ import org.sireum.message.Reporter
 
 object GumboXRustPlugin {
 
+  // plan step 5
+  val CEP_Pre_StateDInv_MethodName: String = "compute_CEP_Pre_State_DInv"
+  val CEP_Pre_InputsDInv_MethodName: String = "compute_CEP_Pre_Inputs_DInv"
+
   val KEY_GumboXPlugin: String = "KEY_GUMBOX_PLUGIN"
 
   @strictpure def getGumboXContributions(store: Store): Option[GumboXContributions] = store.get(KEY_GumboXPlugin).asInstanceOf[Option[GumboXContributions]]
@@ -61,6 +65,12 @@ object GumboXRustPlugin {
     entries = entries ++ (for (a <- contribs.computeContributions.CEP_T_Assum__methods) yield a.prettyST)
     if (contribs.computeContributions.CEP_Pre.nonEmpty) {
       entries = entries :+ contribs.computeContributions.CEP_Pre.get.prettyST
+    }
+    if (contribs.computeContributions.CEP_Pre_StateDInv.nonEmpty) {
+      entries = entries :+ contribs.computeContributions.CEP_Pre_StateDInv.get.prettyST
+    }
+    if (contribs.computeContributions.CEP_Pre_InputsDInv.nonEmpty) {
+      entries = entries :+ contribs.computeContributions.CEP_Pre_InputsDInv.get.prettyST
     }
 
     entries = entries ++ (for (g <- contribs.computeContributions.CEP_T_Guar__methods) yield g.prettyST)
@@ -180,7 +190,7 @@ object GumboXInitializeContributions {
                                               val IEP_Guarantee: ISZ[RAST.Fn])
 
 object GumboXComputeContributions {
-  @strictpure def empty: GumboXComputeContributions = GumboXComputeContributions(ISZ(), ISZ(), ISZ(), ISZ(), None(), ISZ(), None())
+  @strictpure def empty: GumboXComputeContributions = GumboXComputeContributions(ISZ(), ISZ(), ISZ(), ISZ(), None(), ISZ(), None(), None(), None())
 }
 
 @datatype class GumboXComputeContributions(val CEP_T_Assum__methods: ISZ[RAST.Fn],
@@ -191,7 +201,19 @@ object GumboXComputeContributions {
                                            val CEP_Pre: Option[RAST.Fn],
 
                                            val CEP_Post_Params: ISZ[GGParam],
-                                           val CEP_Post: Option[RAST.Fn])
+                                           val CEP_Post: Option[RAST.Fn],
+
+                                           // plan step 5: the D-Inv of the pre-state state variables, apart from
+                                           // CEP_Pre so that the test scheduler's CEP_Pre check (whose failure
+                                           // blames the sender) doesn't include it; a harness that generates the
+                                           // state variables rejects on it, one that takes them from initialize
+                                           // fails on it
+                                           val CEP_Pre_StateDInv: Option[RAST.Fn],
+
+                                           // plan step 5 (implementation review): the D-Inv of the in ports and
+                                           // the pre-state state variables together, for the runtime observers,
+                                           // which don't evaluate CEP_Post on inputs that broke them
+                                           val CEP_Pre_InputsDInv: Option[RAST.Fn])
 
 @datatype class GumboXComponentContributions(val integrationConstraints: Map[PortIdPath, ISZ[RAST.Fn]],
 
@@ -695,6 +717,38 @@ object GumboXComputeContributions {
     return ret
   }
 
+  // Plan step 5: the D-Inv checks of the params of the given kinds, through data_inv_exec's
+  // verified checkers (D_Inv_Guard_<T> for an optional, i.e. event data port, param)
+  @pure def dInvChecks(params: ISZ[GGParam], kinds: ISZ[SymbolKind.Type], types: AadlTypes,
+                       crustTypeProvider: CRustTypeProvider, store: Store): ISZ[ST] = {
+    var ret: ISZ[ST] = ISZ()
+    for (p <- params if ops.ISZOps(kinds).contains(p.kind)) {
+      types.getTypeByPathOpt(p.aadlType) match {
+        case Some(t) =>
+          GumboRustDInvContracts.dInvOf(t, crustTypeProvider, store) match {
+            case Some(info) =>
+              val checker: String =
+                if (p.isOptional) GumboRustDataInvExec.guardCheckerPath(info)
+                else GumboRustDataInvExec.checkerPath(info)
+              ret = ret :+ st"$checker(${p.name})"
+            case _ =>
+          }
+        case _ =>
+      }
+    }
+    return ret
+  }
+
+  // The D-Inv checks as an early return, before anything else of the contract is evaluated on
+  // values that may break them (plan step 5 review: the other parts may rely on the D-Inv)
+  @pure def dInvEarlyReturn(checks: ISZ[ST], desc: String): ST = {
+    return (
+      st"""// D-Inv-Guard: $desc
+          |if !(${(checks, " &&\n  ")}) {
+          |  return false;
+          |}""")
+  }
+
   @pure def processInitialize(thread: AadlThread,
                               datatypeInvariants: Map[PortIdPath, ISZ[RAST.Fn]],
                               integrationConstraints: Map[PortIdPath, ISZ[RAST.Fn]],
@@ -815,12 +869,8 @@ object GumboXComputeContributions {
     val IEP_Post_Params: Set[GGParam] = I_Guar_Guar_Params ++ IEP_Guarantee_Params.elements
     val sorted_IEP_Post_Params = GumboXRustUtil.sortParams(IEP_Post_Params.elements)
 
-    var D_Inv_Guards: ISZ[ST] = ISZ()
-    if (datatypeInvariants.nonEmpty) {
-      for (sortedParam <- sorted_IEP_Post_Params if datatypeInvariants.contains(sortedParam.aadlType)) {
-        halt("Need to handle datatype invariants for gumbox init clauses")
-      }
-    }
+    val D_Inv_Guards: ISZ[ST] = dInvChecks(sorted_IEP_Post_Params,
+      ISZ(SymbolKind.StateVar, SymbolKind.ApiVarOutData, SymbolKind.ApiVarOutEventData), types, crustTypeProvider, store)
 
     // create IEP-Post that:
     //   - calls I-Guar-Guard for each of the output ports of the component
@@ -828,11 +878,6 @@ object GumboXComputeContributions {
     //   - calls IEP-Guard
 
     var bodySegments: ISZ[ST] = ISZ()
-    if (D_Inv_Guards.nonEmpty) {
-      bodySegments = bodySegments :+
-        st"""// D-Inv-Guard: Datatype invariants for the types associated with ${thread.identifier}'s state variables and outgoing ports
-            |${(D_Inv_Guards, " &\n")}"""
-    }
     if (I_Guar_Guard.nonEmpty) {
       bodySegments = bodySegments :+
         st"""// I-Guar-Guard: Integration constraints for ${thread.identifier}'s outgoing ports"
@@ -847,7 +892,12 @@ object GumboXComputeContributions {
         st"${iep_guar_method.ident.prettyST}(${(for (p <- iep_guar_method.sig.fnDecl.inputs) yield p.ident.prettyST, ", ")})"
     }
 
-    if (bodySegments.nonEmpty) {
+    if (bodySegments.nonEmpty || D_Inv_Guards.nonEmpty) {
+      val dInvOpt: Option[ST] =
+        if (D_Inv_Guards.nonEmpty) Some(dInvEarlyReturn(D_Inv_Guards,
+          s"Datatype invariants for the types associated with ${thread.identifier}'s state variables and outgoing ports"))
+        else None()
+      val rest: ST = if (bodySegments.nonEmpty) st"""${(bodySegments, "&& \n\n")}""" else st"true"
       val iepPostMethodName = GumboXRustUtil.getInitialize_IEP_Post_MethodName
       IEP_Guarantee = IEP_Guarantee :+ RAST.FnImpl(
         comments = ISZ(RAST.CommentST(
@@ -863,7 +913,12 @@ object GumboXComputeContributions {
           verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
         attributes = ISZ(), visibility = RAST.Visibility.Public,
         verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
-        body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(st"""${(bodySegments, "&& \n\n")}""")))),
+        body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
+          if (dInvOpt.nonEmpty)
+            st"""${dInvOpt.get}
+                |
+                |$rest"""
+          else rest)))),
         meta = ISZ())
     }
     return GumboXInitializeContributions(sorted_IEP_Post_Params, IEP_Guarantee)
@@ -885,6 +940,8 @@ object GumboXComputeContributions {
     var CEP_T_Case__methods: ISZ[RAST.Fn] = ISZ()
     var CEP_Pre: Option[RAST.Fn] = None()
     var CEP_Post: Option[RAST.Fn] = None()
+    var CEP_Pre_StateDInv: Option[RAST.Fn] = None()
+    var CEP_Pre_InputsDInv: Option[RAST.Fn] = None()
 
 
     var CEP_Pre_Params: Set[GGParam] = Set.empty[GGParam] ++
@@ -1196,17 +1253,61 @@ object GumboXComputeContributions {
         }
       }
 
-      var D_Inv_Guards: ISZ[ST] = ISZ()
-      for (sortedParam <- sortParams(CEP_Pre_Params.elements) if datatypeInvariants.contains(sortedParam.aadlType)) {
-        halt("Need to handle data data invariants")
+      // the in ports' D-Inv (plan step 5); the state variables' is CEP_Pre_StateDInv below
+      val D_Inv_Guards: ISZ[ST] = dInvChecks(sortParams(CEP_Pre_Params.elements),
+        ISZ(SymbolKind.ApiVarInData, SymbolKind.ApiVarInEventData), types, crustTypeProvider, store)
+
+      { // CEP_Pre_StateDInv
+        val stateParams: ISZ[GGParam] = for (p <- sortParams(CEP_Pre_Params.elements) if p.kind == SymbolKind.StateVarPre &&
+          dInvChecks(ISZ(p), ISZ(SymbolKind.StateVarPre), types, crustTypeProvider, store).nonEmpty) yield p
+        if (stateParams.nonEmpty) {
+          val checks = dInvChecks(stateParams, ISZ(SymbolKind.StateVarPre), types, crustTypeProvider, store)
+          CEP_Pre_StateDInv = Some(RAST.FnImpl(
+            comments = ISZ(RAST.CommentST(
+              st"""/** D-Inv of ${thread.identifier}'s pre-state state variables (kept out of CEP-Pre: a test that
+                  |  * generates them rejects a value that fails, one that takes them from initialize fails)
+                  |  *
+                  |  ${(paramsToComment(stateParams), "\n")}
+                  |  */""")),
+            sig = RAST.FnSig(
+              ident = RAST.IdentString(GumboXRustPlugin.CEP_Pre_StateDInv_MethodName),
+              fnDecl = RAST.FnDecl(
+                inputs = for (p <- stateParams) yield p.toRustParam,
+                outputs = RAST.FnRetTyImpl(MicrokitTypeUtil.rustBoolType)),
+              verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
+            attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
+            verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
+            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(st"${(checks, " &&\n")}"))))))
+        }
+      }
+
+      { // CEP_Pre_InputsDInv
+        val kinds: ISZ[SymbolKind.Type] = ISZ(SymbolKind.ApiVarInData, SymbolKind.ApiVarInEventData, SymbolKind.StateVarPre)
+        val inputParams: ISZ[GGParam] = for (p <- sortParams(CEP_Pre_Params.elements) if
+          dInvChecks(ISZ(p), kinds, types, crustTypeProvider, store).nonEmpty) yield p
+        if (inputParams.nonEmpty) {
+          val checks = dInvChecks(inputParams, kinds, types, crustTypeProvider, store)
+          CEP_Pre_InputsDInv = Some(RAST.FnImpl(
+            comments = ISZ(RAST.CommentST(
+              st"""/** D-Inv of ${thread.identifier}'s in ports and pre-state state variables (the runtime
+                  |  * observers don't evaluate CEP-Post on inputs that broke them)
+                  |  *
+                  |  ${(paramsToComment(inputParams), "\n")}
+                  |  */""")),
+            sig = RAST.FnSig(
+              ident = RAST.IdentString(GumboXRustPlugin.CEP_Pre_InputsDInv_MethodName),
+              fnDecl = RAST.FnDecl(
+                inputs = for (p <- inputParams) yield p.toRustParam,
+                outputs = RAST.FnRetTyImpl(MicrokitTypeUtil.rustBoolType)),
+              verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
+            attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
+            verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
+            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(st"${(checks, " &&\n")}"))))))
+        }
       }
 
       if (I_Assm_Guar.nonEmpty || CEP_T_Assm__methods.nonEmpty || D_Inv_Guards.nonEmpty) {
         // create CEP-Pre
-
-        if (D_Inv_Guards.nonEmpty) {
-          halt("Need to handle data invariants")
-        }
 
         val CEP_Assm_call: ISZ[ST] =
           if (CEP_T_Assm__methods.nonEmpty) {
@@ -1235,7 +1336,7 @@ object GumboXComputeContributions {
 
         var bodySegments: ISZ[ST] = ISZ()
         if (D_Inv_Guards.nonEmpty) {
-          bodySegments = bodySegments :+ opt(D_Inv_Guards, s"D-Inv-Guard: Datatype invariants for the types associated with ${thread.identifier}'s state variables and incoming ports")
+          bodySegments = bodySegments :+ dInvEarlyReturn(D_Inv_Guards, s"Datatype invariants for the types associated with ${thread.identifier}'s incoming ports")
         }
         if (I_Assm_Guar.nonEmpty) {
           bodySegments = bodySegments :+ opt(I_Assm_Guar, s"I-Assm-Guard: Integration constraints for ${thread.identifier}'s incoming ports")
@@ -1262,7 +1363,7 @@ object GumboXComputeContributions {
           body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
             st"""${(bodySegments, "\n\n")}
                 |
-                |return ${(for (i <- 0 until count) yield s"r$i", " && ")};"""))))))
+                |return ${if (count == 0) "true" else st"${(for (i <- 0 until count) yield s"r$i", " && ")}".render};"""))))))
       }
     }
 
@@ -1283,10 +1384,10 @@ object GumboXComputeContributions {
         }
       }
 
-      var D_Inv_Guards: ISZ[ST] = ISZ()
-      for (sortedParam <- sortParams(CEP_Post_Params.elements) if datatypeInvariants.contains(sortedParam.aadlType)) {
-        halt("Need to handle datatype invariants")
-      }
+      // the post-state state variables' and out ports' D-Inv (plan step 5); Slang's CEP-Post also
+      // checks the in ports and pre-state, which CEP-Pre already did
+      val D_Inv_Guards: ISZ[ST] = dInvChecks(sortParams(CEP_Post_Params.elements),
+        ISZ(SymbolKind.StateVar, SymbolKind.ApiVarOutData, SymbolKind.ApiVarOutEventData), types, crustTypeProvider, store)
 
       if (I_Guar_Guard.nonEmpty || CEP_T_Guar__methods.nonEmpty || CEP_T_Case__methods.nonEmpty || D_Inv_Guards.nonEmpty) {
         // Create CEP-Post
@@ -1339,7 +1440,7 @@ object GumboXComputeContributions {
 
         var segments: ISZ[ST] = ISZ()
         if (D_Inv_Guards.nonEmpty) {
-          segments = segments :+ opts(D_Inv_Guards, s"D-Inv-Guard: Datatype invariants for the types associated with ${thread.identifier}'s state variables and outgoing ports")
+          segments = segments :+ dInvEarlyReturn(D_Inv_Guards, s"Datatype invariants for the types associated with ${thread.identifier}'s state variables and outgoing ports")
         }
         if (I_Guar_Guard.nonEmpty) {
           segments = segments :+ opts(I_Guar_Guard, s"I-Guar-Guard: Integration constraints for ${thread.identifier}'s outgoing ports")
@@ -1371,7 +1472,7 @@ object GumboXComputeContributions {
           body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
             st"""${(segments, "\n\n")}
                 |
-                |return ${(for (i <- 0 until count) yield s"r$i", " && ")};"""))))))
+                |return ${if (count == 0) "true" else st"${(for (i <- 0 until count) yield s"r$i", " && ")}".render};"""))))))
       }
     }
 
@@ -1384,7 +1485,9 @@ object GumboXComputeContributions {
       CEP_Pre = CEP_Pre,
 
       CEP_Post_Params = CEP_Post_Params.elements,
-      CEP_Post = CEP_Post)
+      CEP_Post = CEP_Post,
+      CEP_Pre_StateDInv = CEP_Pre_StateDInv,
+      CEP_Pre_InputsDInv = CEP_Pre_InputsDInv)
   }
 
   @pure def buildGumboxTestMethods(thread: AadlThread,
@@ -1648,11 +1751,24 @@ object GumboXComputeContributions {
                 |""")
         else None()
 
+      // the state variables initialize left must satisfy their D-Inv (plan step 5)
+      val stateDInvFailOpt: Option[ST] = computeContributions.CEP_Pre_StateDInv match {
+        case Some(fn) =>
+          Some(
+            st"""// [CheckStateDInv]: the state variables initialize produced must satisfy their data invariants
+                |if !GUMBOX::${fn.sig.ident.prettyST}(${(for (i <- fn.sig.fnDecl.inputs) yield i.ident.prettyST, ", ")}) {
+                |  return HarnessResult::FailedPostcondition(TestCaseError::Fail("A state variable does not satisfy its data invariant after initialize".into()));
+                |}
+                |""")
+        case _ => None()
+      }
+
       val computeCBBody: ST =
         st"""// Initialize the app
             |crate::${MicrokitUtil.getComponentIdPath(thread)}_initialize();
             |
             |$saveInLocalOpt
+            |$stateDInvFailOpt
             |$preOpt
             |$putInPortOpts
             |// [InvokeEntryPoint]: Invoke the entry point
@@ -1789,10 +1905,23 @@ object GumboXComputeContributions {
                 |""")
         else None()
 
+      // generated state-variable values must satisfy their D-Inv (plan step 5)
+      val stateDInvRejectOpt: Option[ST] = computeContributions.CEP_Pre_StateDInv match {
+        case Some(fn) =>
+          Some(
+            st"""// [CheckStateDInv]: filter generated state-variable values on their data invariants
+                |if !GUMBOX::${fn.sig.ident.prettyST}(${(for (i <- fn.sig.fnDecl.inputs) yield i.ident.prettyST, ", ")}) {
+                |  return HarnessResult::RejectedPrecondition;
+                |}
+                |""")
+        case _ => None()
+      }
+
       val computeCBwLBody: ST =
         st"""// Initialize the app
             |crate::${MicrokitUtil.getComponentIdPath(thread)}_initialize();
             |
+            |$stateDInvRejectOpt
             |$preOpt
             |$putInPortOpts
             |$putStateVarOpts
