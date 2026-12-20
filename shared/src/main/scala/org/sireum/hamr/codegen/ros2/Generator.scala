@@ -224,11 +224,14 @@ object Generator {
 
   // Arguments to the rclcpp Node base constructor.  The two-argument (name, namespace) form is
   // used only when the model assigns a namespace, so unnamespaced nodes keep the plain form.
+  // The name and the rclcpp::NodeOptions come from a scoped hamr::ConstructionGuard when one is active (a test
+  // giving each node a unique name and its own context), otherwise the model's name and default options,
+  // as before (hamr_ros2_support.hpp).
   def genCppNodeCtorArgs(component: AadlThread): ST = {
     val nodeName = genNodeName(component)
     RosUtil.getRosNamespace(component) match {
-      case string"" => return st""""${nodeName}""""
-      case ns => return st""""${nodeName}", "${ns}""""
+      case string"" => return st"""hamr::ConstructionGuard::nodeName("${nodeName}"), hamr::ConstructionGuard::nodeOptions()"""
+      case ns => return st"""hamr::ConstructionGuard::nodeName("${nodeName}"), "${ns}", hamr::ConstructionGuard::nodeOptions()"""
     }
   }
 
@@ -634,25 +637,47 @@ object Generator {
   //             https://github.com/santoslab/ros-examples/blob/main/tempControlcpp_ws/src/tc_cpp_pkg/package.xml
   //================================================
 
+  // A node's targets: its library <node>_lib with everything but main (the base, the regenerated
+  // constructor and the user code; position-independent, so it can also go into a shared object, and
+  // carrying the package's include directory), and its executable with only the runner's main.  The
+  // preserved block comes before the targets, so it cannot name them directly: it sets
+  // <node>_EXTRA_SOURCES and <node>_EXTRA_LIBRARIES, which go into the library.  Tests link the library (a
+  // user's test, for example
+  //   if(BUILD_TESTING)
+  //     find_package(ament_cmake_ros REQUIRED)
+  //     ament_add_ros_isolated_gtest(<node>_test test/<node>_test.cpp)
+  //     target_link_libraries(<node>_test <node>_lib)
+  //   endif()
+  // in the preserved block: target_link_libraries may name a target defined later).
   def genCppCMakeListsEntryPointDecl(modelName: String, componentName: String, hasEnumConverter: B,
                                      nativePackages: ISZ[String]): ST = {
     val node_executable_file_nameT = genExecutableFileName(componentName)
+    val lib = s"${componentName}_lib"
 
-    var source_files: ISZ[String] = IS()
-    source_files = source_files :+ s"src/base_code/${componentName}_runner.cpp"
-    source_files = source_files :+ s"src/user_code/${componentName}_src.cpp"
-    source_files = source_files :+ s"src/base_code/${componentName}_base_src.cpp"
-
-    if (hasEnumConverter) {
-      source_files = source_files :+s"src/base_code/enum_converter.cpp"
-    }
+    val librarySources: ISZ[String] = ISZ(
+      s"src/base_code/${componentName}_base_src.cpp",
+      s"src/base_code/${componentName}_ctor.cpp",
+      s"src/user_code/${componentName}_src.cpp")
 
     val packages: ISZ[String] = ISZ[String](s"${genCppPackageName(modelName)}_interfaces") ++ nativePackages
+    val enumLink: ISZ[ST] =
+      if (hasEnumConverter) ISZ(st"target_link_libraries(${lib} ${genCppPackageName(modelName)}_enum_converter)") else ISZ()
 
-    val entryPointDecl: ST =
-      st"""add_executable(${node_executable_file_nameT} ${(source_files, " ")})
-          |ament_target_dependencies(${node_executable_file_nameT} rclcpp ${(packages, " ")})"""
-    return entryPointDecl
+    val lines: ISZ[ST] = ISZ(
+      st"add_library(${lib} STATIC ${(librarySources, " ")})",
+      st"set_target_properties(${lib} PROPERTIES POSITION_INDEPENDENT_CODE ON)",
+      st"ament_target_dependencies(${lib} rclcpp ${(packages, " ")})",
+      st"target_include_directories(${lib} PUBLIC include)") ++ enumLink ++ ISZ(
+      st"""if(DEFINED ${componentName}_EXTRA_SOURCES)
+          |    target_sources(${lib} PRIVATE $${${componentName}_EXTRA_SOURCES})
+          |endif()""",
+      st"""if(DEFINED ${componentName}_EXTRA_LIBRARIES)
+          |    target_link_libraries(${lib} $${${componentName}_EXTRA_LIBRARIES})
+          |endif()""",
+      st"add_executable(${node_executable_file_nameT} src/base_code/${componentName}_runner.cpp)",
+      st"target_link_libraries(${node_executable_file_nameT} ${lib})",
+      st"ament_target_dependencies(${node_executable_file_nameT} rclcpp ${(packages, " ")})")
+    return st"${(lines, "\n")}"
   }
 
   //  Setup file for node source package
@@ -681,6 +706,19 @@ object Generator {
       optBeginSuffix = None(),
       endPrefix = "#",
       optEndSuffix = None())
+
+    // (No further marker block: regenerating a workspace whose file lacks a new marker is an error, so an
+    // existing workspace could not be regenerated.  A user's tests and a node's extra sources and libraries
+    // go in the preserved block; genCppCMakeListsEntryPointDecl says how they reach the node's targets.)
+
+    val enumConverterLib: Option[ST] =
+      if (hasEnumConverter) Some(
+        st"""add_library(${top_level_package_nameT}_enum_converter STATIC src/base_code/enum_converter.cpp)
+            |set_target_properties(${top_level_package_nameT}_enum_converter PROPERTIES POSITION_INDEPENDENT_CODE ON)
+            |ament_target_dependencies(${top_level_package_nameT}_enum_converter rclcpp ${(packages, " ")})
+            |
+            |""")
+      else None()
 
     // The package exports its compile commands by default (Makefile and Ninja generators), which
     // editors (the VS Code C/C++ extension, clangd) read for include paths: the interfaces package's
@@ -716,7 +754,7 @@ object Generator {
           |
           |include_directories(include)
           |
-          |${(entry_point_decls, "\n\n")}
+          |${enumConverterLib}${(entry_point_decls, "\n\n")}
           |
           |install(TARGETS
           |    ${(entry_point_executables, "\n")}
@@ -772,6 +810,8 @@ object Generator {
           |
           |    <test_depend>ament_lint_auto</test_depend>
           |    <test_depend>ament_lint_common</test_depend>
+          |    <test_depend>ament_cmake_ros</test_depend>
+          |    <test_depend>ament_cmake_gtest</test_depend>
           |
           |    <export>
           |        <build_type>ament_cmake</build_type>
@@ -1866,23 +1906,34 @@ object Generator {
       st"""{
           |    std::lock_guard<std::mutex> lock(${state_mutex_name});
           |    enqueue(infrastructureIn_${handlerName}, msg);
+          |    HAMR_HOOK("ACCEPT", "${handlerName}", msg);
           |}"""
     else
       st"""{
           |    std::lock_guard<std::mutex> lock(${state_mutex_name});
           |    enqueue(infrastructureIn_${handlerName}, msg);
+          |    HAMR_HOOK("ACCEPT", "${handlerName}", msg);
           |}
-          |std::thread([this]() {
+          |// A detached thread per arrival (HAMR_HOOK_SPAWN: hamr_ros2_support.hpp); the dispatch is a named lambda,
+          |// not a macro argument
+          |auto dispatch_${handlerName} = [this]() {
           |    // One dispatch at a time.  This is what the old single mutex_ achieved by being
           |    // held for the whole lambda; it is kept separate so that the state lock can be
           |    // released around the entry point.
+          |    HAMR_HOOK("DISPATCH_ATTEMPT", "${handlerName}");
           |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
+          |    HAMR_HOOK("DISPATCH_BEGIN", "${handlerName}");
           |
           |    MsgType dispatched;
           |    {
           |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+          |        HAMR_HOOK("ACQUIRE_BEFORE", "${handlerName}", hamr_hook_queues());
           |        receiveInputs(infrastructureIn_${handlerName}, applicationIn_${handlerName});
-          |        if (applicationIn_${handlerName}.empty()) return;
+          |        HAMR_HOOK("ACQUIRE_AFTER", "${handlerName}", hamr_hook_queues());
+          |        if (applicationIn_${handlerName}.empty()) {
+          |            HAMR_HOOK("EARLY_EXIT", "${handlerName}");
+          |            return;
+          |        }
           |        dispatched = applicationIn_${handlerName}.front();
           |    }
           |
@@ -1890,17 +1941,22 @@ object Generator {
           |    // put_<port>/get_<port>, which take that lock themselves.  The value stays on
           |    // applicationIn_${handlerName} until the handler returns, because get_${handlerName}
           |    // reads it from there.
+          |    HAMR_HOOK("PRE", "${handlerName}");
           |    handle_${handlerName}_base(dispatched);
+          |    HAMR_HOOK("POST", "${handlerName}");
           |
           |    {
           |        std::lock_guard<std::mutex> lock(${state_mutex_name});
           |        if (!applicationIn_${handlerName}.empty()) {
           |            applicationIn_${handlerName}.pop();
           |        }
+          |        HAMR_HOOK("CLEAR", "${handlerName}", hamr_hook_queues());
           |    }
           |
           |    sendOutputs();
-          |}).detach();"""
+          |    HAMR_HOOK("DISPATCH_END", "${handlerName}");
+          |};
+          |HAMR_HOOK_SPAWN(std::move(dispatch_${handlerName}));"""
 
     return st"""void ${nodeName}::accept_${handlerName}(${portType} msg)
                |{
@@ -2011,12 +2067,12 @@ object Generator {
     var publishers: ISZ[ST] = IS()
     if (inputPortCount == 1) {
       publishers = publishers :+
-        st"${portName}_publisher_->publish(msg);"
+        st"""HAMR_PUBLISH("${handlerName}", 1, ${portName}_publisher_, msg);"""
     }
     else {
       for (i <- 1 to inputPortCount) {
         publishers = publishers :+
-          st"${portName}_publisher_${i}->publish(msg);"
+          st"""HAMR_PUBLISH("${handlerName}", ${i}, ${portName}_publisher_${i}, msg);"""
       }
     }
 
@@ -2052,12 +2108,12 @@ object Generator {
     var publishers: ISZ[ST] = IS()
     if (inputPortCount == 1) {
       publishers = publishers :+
-        st"${portName}_publisher_->publish(*typedMsg);"
+        st"""HAMR_PUBLISH("${handlerName}", 1, ${portName}_publisher_, *typedMsg);"""
     }
     else {
       for (i <- 1 to inputPortCount) {
         publishers = publishers :+
-          st"${portName}_publisher_${i}->publish(*typedMsg);"
+          st"""HAMR_PUBLISH("${handlerName}", ${i}, ${portName}_publisher_${i}, *typedMsg);"""
       }
     }
 
@@ -2088,6 +2144,7 @@ object Generator {
             |    // Called from the compute entry point, which runs without state_mutex_ held.
             |    std::lock_guard<std::mutex> lock(${state_mutex_name});
             |    enqueue(applicationOut_${handlerName}, ${portType}());
+            |    HAMR_HOOK("PUT", "${handlerName}", ${portType}());
             |}
         """
     }
@@ -2098,6 +2155,7 @@ object Generator {
             |    // Called from the compute entry point, which runs without state_mutex_ held.
             |    std::lock_guard<std::mutex> lock(${state_mutex_name});
             |    enqueue(applicationOut_${handlerName}, msg);
+            |    HAMR_HOOK("PUT", "${handlerName}", msg);
             |}
         """
     }
@@ -2399,6 +2457,7 @@ object Generator {
           |{
           |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
           |    ${handlerName}_msg_holder = msg;
+          |    HAMR_HOOK("ACCEPT", "${handlerName}", msg);
           |}
         """
     return subscriptionHandlerHeader
@@ -2469,6 +2528,7 @@ object Generator {
       st"""${portType} ${nodeName}::get_${portName}() {
           |    // Called from the compute entry point, which runs without state_mutex_ held.
           |    std::lock_guard<std::mutex> lock(${state_mutex_name});
+          |    HAMR_HOOK("GET", "${portName}", applicationIn_${portName});
           |    MsgType msg = applicationIn_${portName}.front();
           |    return std::get<${portType}>(msg);
           |}
@@ -2545,6 +2605,8 @@ object Generator {
   def genCppSendOutputs(nodeName: String): ST = {
     val method: ST =
       st"""void ${nodeName}::sendOutputs() {
+          |    HAMR_HOOK("SEND_OUTPUTS");
+          |
           |    // The queue work happens under state_mutex_; the publishing does not.  accept_<port>
           |    // runs from a subscription callback, so the middleware already holds locks of its own
           |    // when it takes state_mutex_.  Publishing while holding state_mutex_ would establish
@@ -2613,6 +2675,7 @@ object Generator {
     val subscriptionMessage: ST =
       st"""${portType}::SharedPtr ${nodeName}::get_${portName}() {
           |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
+          |    HAMR_HOOK("GET", "${portName}", ${portName}_msg_holder);
           |    return ${portName}_msg_holder;
           |}
         """
@@ -2642,6 +2705,7 @@ object Generator {
       st"""void ${nodeName}::init_${portName}(${portType} val) {
           |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
           |    ${portName}_msg_holder = std::make_shared<${portType}>(val);
+          |    HAMR_HOOK("INIT_SEED", "${portName}", val);
           |}"""
     return initializer
   }
@@ -2656,6 +2720,7 @@ object Generator {
           |    // one rule: anything user code can call takes state_mutex_.
           |    std::lock_guard<std::mutex> lock(${state_mutex_name});
           |    enqueue(infrastructureIn_${portName}, val);
+          |    HAMR_HOOK("INIT_SEED", "${portName}", val);
           |}"""
     return initializer
   }
@@ -2764,18 +2829,25 @@ object Generator {
       st"""void ${nodeName}::timeTriggeredCaller() {
           |    // One dispatch at a time: the callback group is Reentrant, so a period shorter than
           |    // the entry point would otherwise re-enter this concurrently.
+          |    HAMR_HOOK("DISPATCH_ATTEMPT", "tick");
           |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
+          |    HAMR_HOOK("DISPATCH_BEGIN", "tick");
           |
           |    {
           |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+          |        HAMR_HOOK("ACQUIRE_BEFORE", "tick", hamr_hook_queues());
           |        receiveInputs();
+          |        HAMR_HOOK("ACQUIRE_AFTER", "tick", hamr_hook_queues());
           |    }
           |
           |    // Deliberately outside state_mutex_: timeTriggered is user code and calls
           |    // put_<port>/get_<port>, which take that lock themselves.
+          |    HAMR_HOOK("PRE", "tick");
           |    timeTriggered();
+          |    HAMR_HOOK("POST", "tick");
           |
           |    sendOutputs();
+          |    HAMR_HOOK("DISPATCH_END", "tick");
           |}
         """
     return timeTriggered
@@ -3013,11 +3085,10 @@ object Generator {
 
     val enumConverterInclude: ST = if (hasEnumConverter) st"""#include "${packageName}/base_headers/enum_converter.hpp"""" else st""
     val exampleTypesInclude: ST = st"""#include "${packageName}/base_headers/example_types.hpp""""
-    val msgToStringBlockOpt = genCppMsgToStringBlock(component, packageName, datatypeMap, hasEnumConverter, reporter)
-    val msgToStringHelpers: ST = msgToStringBlockOpt match {
-      case Some(block) => st"\n${block}\n"
-      case _ => st""
-    }
+    val msgToStringBlockOpt = genCppMsgToStringBlock(component = component, packageName = packageName,
+      datatypeMap = datatypeMap, hasEnumConverter = hasEnumConverter, reporter = reporter)
+    // The printers are package-wide (message_to_string.hpp), so two nodes' headers can share a translation unit
+    val msgToStringInclude: ST = if (msgToStringBlockOpt.nonEmpty) st"""#include "${packageName}/base_headers/message_to_string.hpp"""" else st""
     if (msgToStringBlockOpt.nonEmpty) {
       if (strictAADLMode) {
         msgToStringMacro = st"#define MESSAGE_TO_STRING(message) _messageToString(message).c_str()"
@@ -3027,16 +3098,23 @@ object Generator {
     }
 
     var fileBody =
-      st"""#include "rclcpp/rclcpp.hpp"
+      st"""#pragma once
+          |
+          |#include "rclcpp/rclcpp.hpp"
           |${(typeIncludes, "\n")}
           |${(stdIncludes, "\n")}
           |${enumConverterInclude}
           |${exampleTypesInclude}
+          |${msgToStringInclude}
+          |#include "${packageName}/base_headers/hamr_ros2_support.hpp"
           |
           |${CommentTemplate.doNotEditComment_slash}
-          |${msgToStringHelpers}
+          |
           |class ${nodeName} : public rclcpp::Node
           |{
+          |    // test code's access to the node's internals (milestone 2 of the testing design)
+          |    friend class ${genNodeName(component)}_test_access;
+          |
           |protected:"""
 
     if (strictAADLMode) {
@@ -3216,6 +3294,21 @@ object Generator {
         st"""${fileBody}
             |    // Used by sendOutputs
             |    ${genCppOutPortTupleVectorHeader(nodeName)}"""
+
+      val hookQueues: ISZ[ST] =
+        for (p <- generatedPorts(component) if p.direction == Direction.In) yield
+          st"""hamr_hooks::queue(s, "${p.identifier}", infrastructureIn_${p.identifier}, applicationIn_${p.identifier});"""
+      fileBody =
+        st"""${fileBody}
+            |
+            |#ifdef HAMR_DISPATCH_HOOKS
+            |    // The in ports' queues, for the dispatch hooks (hamr_ros2_support.hpp)
+            |    std::string hamr_hook_queues() {
+            |        std::string s;
+            |        ${(hookQueues, "\n")}
+            |        return s;
+            |    }
+            |#endif"""
     }
 
     fileBody = st"""${fileBody}
@@ -3538,12 +3631,17 @@ object Generator {
     }
 
     var fileBody =
-      st"""#include "${packageName}/base_headers/${nodeName}_base${cpp_src_node_header_name_suffix}"
+      st"""#pragma once
+          |
+          |#include "${packageName}/base_headers/${nodeName}_base${cpp_src_node_header_name_suffix}"
           |
           |${CommentTemplate.invertedMarkerComment_slash}
           |
           |class ${nodeName} : public ${nodeName}_base
           |{
+          |    // test code's access to the node's internals (milestone 2 of the testing design)
+          |    friend class ${nodeName}_test_access;
+          |
           |public:
           |    ${nodeName}();
           |
@@ -3714,7 +3812,43 @@ object Generator {
     return initializers
   }
 
-  // The node's constructor, regenerated on every run.  Before the initialize entry point it gives every
+  // The node's runner, regenerated on every run: main only (the node's constructor is genCppNodeCtorFile's).
+  //
+  // The executor is multi-threaded, except for a Hybrid node, all of whose dispatches are in one mutually
+  // exclusive group: more threads could run no more of them, and while a message waits behind a running
+  // tick they spin (rclcpp 28.1: 41 % of a core against 1 % with a tick of 10 ms in 20).  What else the
+  // node has, its parameter services and groups the user creates, waits for a running dispatch too
+  // (doc/HybridDispatch-design.md).
+  def genCppNodeRunnerFile(packageName: String, component: AadlThread): (ISZ[String], ST, B, ISZ[Marker]) = {
+    val nodeName = genNodeName(component)
+    val fileName = genCppNodeRunnerName(nodeName)
+
+    val fileBody =
+      st"""#include "${packageName}/user_headers/${nodeName}${cpp_src_node_header_name_suffix}"
+          |
+          |${CommentTemplate.doNotEditComment_slash}
+          |
+          |// The node's constructor is in ${nodeName}_ctor.cpp, in the node's library with everything but main.
+          |
+          |int main(int argc, char **argv)
+          |{
+          |    rclcpp::init(argc, argv);
+          |    auto executor = rclcpp::executors::${if (component.isHybrid()) "SingleThreadedExecutor" else "MultiThreadedExecutor"}();
+          |    auto node = std::make_shared<${nodeName}>();
+          |    executor.add_node(node);
+          |    executor.spin();
+          |    rclcpp::shutdown();
+          |    return 0;
+          |}
+        """
+
+    val filePath: ISZ[String] = IS("src", packageName, "src", "base_code", fileName)
+
+    return (filePath, fileBody, T, IS())
+  }
+
+  // The node's constructor, regenerated on every run in <node>_ctor.cpp, in the node's library with everything
+  // but main (so a test constructs the node without the runner).  Before the initialize entry point it gives every
   // incoming data port a default (value-initialized) message through init_<port>, so a get_<port> in
   // a compute entry point never sees an empty holder or queue, including for a data port added to the
   // model after the user code file was first written (that file is never overwritten, so it lacks an
@@ -3725,16 +3859,10 @@ object Generator {
   // semantics.  An
   // init_<port> call in the user's initialize() still overrides the default: in lax mode it replaces
   // the holder, and in strict mode enqueue keeps only the newest value.
-  //
-  // The executor is multi-threaded, except for a Hybrid node, all of whose dispatches are in one mutually
-  // exclusive group: more threads could run no more of them, and while a message waits behind a running
-  // tick they spin (rclcpp 28.1: 41 % of a core against 1 % with a tick of 10 ms in 20).  What else the
-  // node has, its parameter services and groups the user creates, waits for a running dispatch too
-  // (doc/HybridDispatch-design.md).
-  def genCppNodeRunnerFile(packageName: String, component: AadlThread,
-                           datatypeMap: Map[AadlType, Ros2Datatype], reporter: Reporter): (ISZ[String], ST, B, ISZ[Marker]) = {
+  def genCppNodeCtorFile(packageName: String, component: AadlThread,
+                         datatypeMap: Map[AadlType, Ros2Datatype], reporter: Reporter): (ISZ[String], ST, B, ISZ[Marker]) = {
     val nodeName = genNodeName(component)
-    val fileName = genCppNodeRunnerName(nodeName)
+    val fileName = s"${nodeName}_ctor.cpp"
 
     val defaultInits: ISZ[ST] =
       for (p <- generatedPorts(component) if p.direction == Direction.In && p.isInstanceOf[AadlDataPort]) yield
@@ -3756,20 +3884,11 @@ object Generator {
           |${nodeName}::${nodeName}() : ${nodeName}_base()
           |{
           |    ${defaultInitsOpt}// Invoke initialize entry point
+          |    HAMR_HOOK("INITIALIZE_BEGIN", "${nodeName}");
           |    initialize();
+          |    HAMR_HOOK("INITIALIZE_END", "${nodeName}");
           |
           |    LOG_INFO("${nodeName} infrastructure set up");
-          |}
-          |
-          |int main(int argc, char **argv)
-          |{
-          |    rclcpp::init(argc, argv);
-          |    auto executor = rclcpp::executors::${if (component.isHybrid()) "SingleThreadedExecutor" else "MultiThreadedExecutor"}();
-          |    auto node = std::make_shared<${nodeName}>();
-          |    executor.add_node(node);
-          |    executor.spin();
-          |    rclcpp::shutdown();
-          |    return 0;
           |}
         """
 
@@ -3797,7 +3916,10 @@ object Generator {
       cpp_files =
         cpp_files :+ genCppUserNodeCppFile(top_level_package_nameT, comp, datatypeMap, hasConverterFiles, strictAADLMode, reporter)
       cpp_files =
-        cpp_files :+ genCppNodeRunnerFile(top_level_package_nameT, comp, datatypeMap, reporter)
+        cpp_files :+ genCppNodeCtorFile(packageName = top_level_package_nameT, component = comp, datatypeMap = datatypeMap,
+          reporter = reporter)
+      cpp_files =
+        cpp_files :+ genCppNodeRunnerFile(top_level_package_nameT, comp)
     }
 
     return cpp_files
@@ -3931,6 +4053,100 @@ object Generator {
     return files
   }
 
+  // HAMR's support for the package's C++ nodes, regenerated: the scoped construction guard (a test gives a
+  // node its name and rclcpp::NodeOptions) and the dispatch hooks (compiled out unless HAMR_DISPATCH_HOOKS is
+  // defined).  Its content is the same in every package, so one include guard serves them all.
+  def genCppSupportHeaderFile(modelName: String): (ISZ[String], ST, B, ISZ[Marker]) = {
+    val packageName = genCppPackageName(modelName)
+    val body =
+      st"""// Every package of a workspace has a copy of this header and one program may include several: the copies
+          |// share one include guard, so they must be identical, which the version checks.
+          |#ifndef HAMR_ROS2_SUPPORT_HPP
+          |#define HAMR_ROS2_SUPPORT_HPP
+          |#define HAMR_ROS2_SUPPORT_VERSION 1
+          |
+          |${CommentTemplate.doNotEditComment_slash}
+          |
+          |#include <cstdlib>
+          |#include <string>
+          |#include <thread>
+          |#include <utility>
+          |#include "rclcpp/rclcpp.hpp"
+          |
+          |namespace hamr {
+          |
+          |// A scoped choice of the name and rclcpp::NodeOptions of the nodes constructed on this thread while it
+          |// lives (a test giving each node a unique name and its own context).  Outside a guard a node gets the
+          |// model's name and default options, as in production.  Guards nest; the innermost one applies, and
+          |// guards must end in the reverse order of their start (a scoped local does).  A guard applies to every
+          |// generated node constructed in its scope, on its own thread only, and within one shared object: a node
+          |// constructed on another thread, or by code in another shared object with its own copy of the guard
+          |// storage, does not see it.
+          |class ConstructionGuard {
+          |public:
+          |    ConstructionGuard(std::string name, rclcpp::NodeOptions options)
+          |        : name_(std::move(name)), options_(std::move(options)), previous_(current()) {
+          |        current() = this;
+          |    }
+          |
+          |    ~ConstructionGuard() {
+          |        if (current() != this) {
+          |            std::abort();  // guards ended out of order: the active one would dangle
+          |        }
+          |        current() = previous_;
+          |    }
+          |
+          |    ConstructionGuard(const ConstructionGuard &) = delete;
+          |    ConstructionGuard &operator=(const ConstructionGuard &) = delete;
+          |
+          |    // the active guard's name if it gives one, else the model's
+          |    static std::string nodeName(const char *modelName) {
+          |        ConstructionGuard *g = current();
+          |        return g != nullptr && !g->name_.empty() ? g->name_ : std::string(modelName);
+          |    }
+          |
+          |    // the active guard's options, else the defaults
+          |    static rclcpp::NodeOptions nodeOptions() {
+          |        ConstructionGuard *g = current();
+          |        return g != nullptr ? g->options_ : rclcpp::NodeOptions();
+          |    }
+          |
+          |private:
+          |    static ConstructionGuard *&current() {
+          |        static thread_local ConstructionGuard *guard = nullptr;
+          |        return guard;
+          |    }
+          |
+          |    std::string name_;
+          |    rclcpp::NodeOptions options_;
+          |    ConstructionGuard *previous_;
+          |};
+          |
+          |}  // namespace hamr
+          |
+          |// The dispatch hooks: the dispatch code calls HAMR_HOOK at fixed points, publishes through HAMR_PUBLISH
+          |// and starts each sporadic dispatch thread through HAMR_HOOK_SPAWN.  Unless HAMR_DISPATCH_HOOKS is defined,
+          |// HAMR_HOOK compiles to nothing (its arguments are never evaluated), HAMR_PUBLISH to the publish alone and
+          |// HAMR_HOOK_SPAWN to a detached thread.  A test build that defines HAMR_DISPATCH_HOOKS supplies
+          |// hamr_dispatch_hooks.hpp with the definitions of HAMR_HOOK and HAMR_HOOK_SPAWN; HAMR_PUBLISH then also
+          |// reports each publish, as it happens, through HAMR_HOOK.
+          |#ifdef HAMR_DISPATCH_HOOKS
+          |#include "hamr_dispatch_hooks.hpp"
+          |#define HAMR_PUBLISH(port, index, publisher, msg) \
+          |    do { HAMR_HOOK("PUBLISH", port, index, msg); (publisher)->publish(msg); } while (0)
+          |#else
+          |#define HAMR_HOOK(...) ((void) 0)
+          |#define HAMR_PUBLISH(port, index, publisher, msg) (publisher)->publish(msg)
+          |#define HAMR_HOOK_SPAWN(...) std::thread(__VA_ARGS__).detach()
+          |#endif
+          |
+          |#elif HAMR_ROS2_SUPPORT_VERSION != 1
+          |#error "hamr_ros2_support.hpp: packages generated by different HAMR versions in one program"
+          |#endif  // HAMR_ROS2_SUPPORT_HPP
+          |"""
+    return (IS("src", packageName, "include", packageName, "base_headers", "hamr_ros2_support.hpp"), body, T, IS())
+  }
+
   def genCppNodePkg(modelName: String, threadComponents: ISZ[AadlThread], connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
                     datatypeMap: Map[AadlType, Ros2Datatype], strictAADLMode: B, invertTopicBinding: B,
                     reporter: Reporter): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
@@ -3944,6 +4160,9 @@ object Generator {
                       invertTopicBinding, reporter)
     files = files ++ converterFiles
     files = files :+ genCppExampleTypesFile(modelName, datatypeMap)
+    files = files :+ genCppSupportHeaderFile(modelName)
+    files = files ++ genCppMsgToStringFile(modelName = modelName, threadComponents = threadComponents,
+      datatypeMap = datatypeMap, hasEnumConverter = hasConverterFiles, reporter = reporter).toIS
 
     // the packages supplying the platform-provided payload types the nodes use
     val nativePackages: ISZ[String] = getNativePackages(threadComponents, datatypeMap)
@@ -4279,13 +4498,60 @@ object Generator {
     return r
   }
 
-  // Generate inline _messageToString overloads for all data port types of the component.
-  // Returns None if there are no data ports.
+  // The node's printers (the package's message_to_string.hpp has them all), or None if none of its data
+  // ports has a printable, model-defined type (none, or only platform-provided ones).  Callers use only
+  // whether there is one: then the node's header includes message_to_string.hpp and defines
+  // MESSAGE_TO_STRING.
   def genCppMsgToStringBlock(component: AadlThread, packageName: String,
       datatypeMap: Map[AadlType, Ros2Datatype], hasEnumConverter: B,
       reporter: Reporter): Option[ST] = {
-    var seen: ISZ[String] = IS()
+    val helpers = genCppMsgToStringHelpers(component = component, packageName = packageName, datatypeMap = datatypeMap,
+      hasEnumConverter = hasEnumConverter, reporter = reporter)
+    if (helpers.isEmpty) {
+      return None()
+    }
+    return Some(st"${(for (h <- helpers) yield h._2, "\n\n")}")
+  }
+
+  // The package-wide printers (one per message type of any node's ports), in one header with an include
+  // guard, so the headers of two nodes can share a translation unit (a test, the system harness)
+  def genCppMsgToStringFile(modelName: String, threadComponents: ISZ[AadlThread],
+      datatypeMap: Map[AadlType, Ros2Datatype], hasEnumConverter: B,
+      reporter: Reporter): Option[(ISZ[String], ST, B, ISZ[Marker])] = {
+    val packageName = genCppPackageName(modelName)
+    var types: ISZ[String] = IS()
     var helpers: ISZ[ST] = IS()
+    for (comp <- threadComponents; h <- genCppMsgToStringHelpers(component = comp, packageName = packageName,
+      datatypeMap = datatypeMap, hasEnumConverter = hasEnumConverter, reporter = reporter)
+         if !ISZOps(types).contains(h._1)) {
+      types = types :+ h._1
+      helpers = helpers :+ h._2
+    }
+    if (helpers.isEmpty) {
+      return None()
+    }
+    val enumConverterInclude: ST = if (hasEnumConverter) st"""#include "${packageName}/base_headers/enum_converter.hpp"""" else st""
+    val body =
+      st"""#pragma once
+          |
+          |${(genCppHeaderFileMsgTypeIncludes(types), "\n")}
+          |#include <sstream>
+          |#include <string>
+          |${enumConverterInclude}
+          |
+          |${CommentTemplate.doNotEditComment_slash}
+          |
+          |${(helpers, "\n\n")}
+          |"""
+    return Some((IS("src", packageName, "include", packageName, "base_headers", "message_to_string.hpp"), body, T, IS()))
+  }
+
+  // The printer of each distinct, model-defined message type of the node's ports: (type, printer)
+  def genCppMsgToStringHelpers(component: AadlThread, packageName: String,
+      datatypeMap: Map[AadlType, Ros2Datatype], hasEnumConverter: B,
+      reporter: Reporter): ISZ[(String, ST)] = {
+    var seen: ISZ[String] = IS()
+    var helpers: ISZ[(String, ST)] = IS()
     for (p <- generatedPorts(component)) {
       val portDatatype = genPortDatatype(p, packageName, datatypeMap, reporter)
       if (!isEventPort(portDatatype)) {
@@ -4304,21 +4570,18 @@ object Generator {
                 }
               }
               val ossChain = genCppOssChain(aadlType, "msg", simpleTypeName, datatypeMap, hasEnumConverter)
-              helpers = helpers :+
+              helpers = helpers :+ ((portDatatype,
                 st"""static inline std::string _messageToString(const ${portDatatype}& msg) {
                     |    std::ostringstream oss;
                     |    oss << ${ossChain};
                     |    return oss.str();
-                    |}"""
+                    |}"""))
             case _ =>
           }
         }
       }
     }
-    if (helpers.isEmpty) {
-      return None()
-    }
-    return Some(st"${(helpers, "\n\n")}")
+    return helpers
   }
 
   //================================================
@@ -6555,9 +6818,20 @@ object Generator {
             |  is regenerated whole: keep your own declarations in the `.c` file."""
     }
     val baseDirs: String = if (hasCppPkg || hasMicroRos) "`base_code/` and `base_headers/`" else "`base_code/`"
-    notes = notes :+
-      st"""- Everything under $baseDirs -- the base classes, which hold the ports and
-          |  the dispatch, and the runners -- is regenerated on every run: do not edit it."""
+    notes = notes :+ (
+      if (hasCppPkg)
+        st"""- Everything under $baseDirs -- the base classes, which hold the ports and
+            |  the dispatch, the C++ nodes' constructors (`<node>_ctor.cpp`), the shared support and
+            |  message-printing headers, and the runners -- is regenerated on every run: do not edit it."""
+      else
+        st"""- Everything under $baseDirs -- the base classes, which hold the ports and
+            |  the dispatch, and the runners -- is regenerated on every run: do not edit it.""")
+    if (hasCppPkg) {
+      notes = notes :+
+        st"""- Each C++ node is built as a library, `<node>_lib` (the base class, the constructor and your
+            |  code), and an executable, `<node>_exe`, with only the runner's `main`.  A test of the node links
+            |  the library: add it in the `CMakeLists.txt` block, under `if(BUILD_TESTING)`."""
+    }
     if (hasMicroRos) {
       notes = notes :+
         st"""- The exceptions are the marked blocks in a micro-ROS node's `base_code/<node>_base_src.c`,
@@ -6581,8 +6855,11 @@ object Generator {
     } else {
       notes = notes :+
         st"""- What a node package needs beyond the generated code goes between the markers of its
-            |  `package.xml` (`<depend>`) and `CMakeLists.txt` (`find_package`, extra sources and
-            |  libraries); codegen preserves those blocks."""
+            |  `package.xml` (`<depend>`) and `CMakeLists.txt`; codegen preserves those blocks.  The
+            |  `CMakeLists.txt` block comes before the node targets: there go `find_package` calls, a
+            |  node's extra sources and libraries as `set(<node>_EXTRA_SOURCES src/user_code/helper.cpp)`
+            |  and `set(<node>_EXTRA_LIBRARIES ...)` (the generated targets add them to the node's
+            |  library), and tests, under `if(BUILD_TESTING)`."""
     }
     if (hasPyPkg) {
       notes = notes :+
@@ -6752,8 +7029,9 @@ object Generator {
             |
             || Target | Description |
             ||---|---|
-            || `make build` | Build the micro-ROS app in `MICROROS_WS` and the ROS2 packages here |
+            || `make build` | Build the micro-ROS app in `MICROROS_WS` and the ROS2 packages here (without their tests) |
             || `make` | Same as `make build` |
+            || `make test` | After `make build`: build the ROS2 packages here with their tests, run them (`colcon test`) and report each result (`colcon test-result --verbose`); fails if a test fails or none ran.  The micro-ROS app is not tested |
             || `make launch` | Build, then bring the system up with `ros2 launch` (Python launch file) in this terminal |
             || `make launch-xml` | Same as `make launch`, using the XML launch file |
             || `make launch-terminals` | Build, then start the agent and each node in a terminal window of its own |
@@ -6935,8 +7213,9 @@ object Generator {
             |
             || Target | Description |
             ||---|---|
-            || `make build` | Build the ROS2 packages |
+            || `make build` | Build the ROS2 packages (without their tests) |
             || `make` | Same as `make build` |
+            || `make test` | Build the ROS2 packages with their tests, run them (`colcon test`) and report each result (`colcon test-result --verbose`); fails if a test fails or none ran |
             || `make launch` | Build, then bring the system up with `ros2 launch` (Python launch file) in this terminal |
             || `make launch-xml` | Same as `make launch`, using the XML launch file |
             || `make launch-terminals` | Build, then start each node in a terminal window of its own |
@@ -6966,8 +7245,18 @@ object Generator {
             |
             |```bash
             |source /opt/ros/${dollar}ROS_DISTRO/setup.bash
-            |colcon build
+            |colcon build --cmake-args -DBUILD_TESTING=OFF
             |source install/setup.bash
+            |```
+            |
+            |### Test
+            |
+            |```bash
+            |source /opt/ros/${dollar}ROS_DISTRO/setup.bash
+            |colcon build --cmake-args -DBUILD_TESTING=ON
+            |colcon test-result --delete-yes
+            |colcon test
+            |colcon test-result --verbose
             |```
             |
             |### Run
@@ -7160,7 +7449,7 @@ object Generator {
             |
             |${genMakefileTerminalVars()}
             |
-            |.PHONY: all build build-microros build-ros2 microros-config launch launch-py launch-xml launch-terminals run stop clean check-ros2 check-terminal
+            |.PHONY: all build build-microros build-ros2 microros-config test launch launch-py launch-xml launch-terminals run stop clean check-ros2 check-terminal
             |
             |# `make` only builds; `make launch` or `make launch-terminals` brings the system up
             |all: build
@@ -7221,8 +7510,15 @@ object Generator {
             |	cd "$$(MICROROS_WS)" && env -i HOME="$$$$HOME" PATH="$$$$PATH" ROS_DISTRO="$$$${ROS_DISTRO}" \
             |	  bash --noprofile --norc -c "$$(SOURCE_BASE) && colcon build --packages-select $$(INTERFACES_PKG) $$(MICROROS_PKG)"
             |
+            |# `make build` leaves the tests out (BUILD_TESTING=OFF); `make test` builds them (BUILD_TESTING=ON), deletes the
+            |# results of earlier runs, runs the tests (colcon test) and fails if any failed (colcon test-result) or if none
+            |# ran.  Run it after `make build`: it needs the micro-ROS packages built in MICROROS_WS.
             |build-ros2:
-            |	bash -c "$$(SOURCE_BASE) && colcon build && $$(SOURCE_LOCAL)"
+            |	bash -c "$$(SOURCE_BASE) && colcon build --cmake-args -DBUILD_TESTING=OFF && $$(SOURCE_LOCAL)"
+            |
+            |test: check-ros2
+            |	bash -c "$$(SOURCE_BASE) && colcon build --cmake-args -DBUILD_TESTING=ON && colcon test-result --delete-yes > /dev/null && colcon test && colcon test-result --verbose"
+            |	@bash -c "$$(SOURCE_BASE) && colcon test-result" | grep -q '^Summary: [1-9]' || { echo "ERROR: no test ran: no package here defines a test."; exit 1; }
             |
             |${genMakefileCheckTerminal(tab)}
             |
@@ -7268,7 +7564,7 @@ object Generator {
             |
             |${genMakefileTerminalVars()}
             |
-            |.PHONY: all build launch launch-py launch-xml launch-terminals run stop clean check-ros2 check-terminal
+            |.PHONY: all build test launch launch-py launch-xml launch-terminals run stop clean check-ros2 check-terminal
             |
             |# `make` only builds; `make launch` or `make launch-terminals` brings the system up
             |all: build
@@ -7277,8 +7573,15 @@ object Generator {
             |	@test -n "$$$${ROS_DISTRO}" || { echo "ERROR: ROS_DISTRO is not set. Source a ROS2 installation first (e.g., source /opt/ros/jazzy/setup.bash)."; exit 1; }
             |	@test -f "/opt/ros/$$$${ROS_DISTRO}/setup.bash" || { echo "ERROR: /opt/ros/$$$${ROS_DISTRO}/setup.bash not found."; exit 1; }
             |
+            |# `make build` leaves the tests out (BUILD_TESTING=OFF); `make test` builds them (BUILD_TESTING=ON), deletes the
+            |# results of earlier runs, runs the tests (colcon test) and fails if any failed (colcon test-result) or if none
+            |# ran.
             |build: check-ros2
-            |	bash -c "$$(SOURCE_ROS) && colcon build && $$(SOURCE_LOCAL)"
+            |	bash -c "$$(SOURCE_ROS) && colcon build --cmake-args -DBUILD_TESTING=OFF && $$(SOURCE_LOCAL)"
+            |
+            |test: check-ros2
+            |	bash -c "$$(SOURCE_ROS) && colcon build --cmake-args -DBUILD_TESTING=ON && colcon test-result --delete-yes > /dev/null && colcon test && colcon test-result --verbose"
+            |	@bash -c "$$(SOURCE_ROS) && colcon test-result" | grep -q '^Summary: [1-9]' || { echo "ERROR: no test ran: no package here defines a test."; exit 1; }
             |
             |${genMakefileCheckTerminal(tab)}
             |
