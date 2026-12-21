@@ -4,11 +4,12 @@ package org.sireum.hamr.codegen.ros2
 
 import org.sireum._
 import org.sireum.hamr.codegen.common.containers.{BlockMarker, Marker}
-import org.sireum.hamr.codegen.common.properties.{HamrProperties, Hamr_Ros_Properties}
+import org.sireum.hamr.codegen.common.properties.{HamrProperties, Hamr_Ros_Properties, OsateProperties, PropertyUtil}
 import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlDataPort, AadlEventDataPort, AadlEventPort, AadlPort, AadlProcess, AadlSystem, AadlThread, Dispatch_Protocol}
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types.{AadlType, ArrayType, BaseType, EnumType, RecordType}
 import org.sireum.hamr.codegen.common.util.HamrCli.CodegenNodesCodeLanguage
+import org.sireum.hamr.ir
 import org.sireum.hamr.ir.Direction
 import org.sireum.message.{Position, Reporter}
 import org.sireum.ops.{ISZOps, StringOps}
@@ -1894,69 +1895,26 @@ object Generator {
     return st"void accept_${handlerName}(${portType} msg);"
   }
 
+  // A strict in port's subscription callback: the arrival is staged (stage_<port>) under state_mutex_ -- the
+  // write side of the race ThreadSanitizer caught: receiveInputs reads the same infrastructure queues from a
+  // dispatch -- and, for an event port of a sporadic thread, the port's production dispatch (dispatch_<port>)
+  // runs on a detached thread of its own (HAMR_HOOK_SPAWN: hamr_ros2_support.hpp).  Data ports, and every port
+  // of a periodic thread, are only staged.
   def genCppMessageAcceptor(inPort: AadlPort, nodeName: String, isSporadic: B, portType: String): ST = {
     val handlerName = inPort.identifier
-
-    val handler: ST =
-    if (!isSporadic || inPort.isInstanceOf[AadlDataPort])
-      // The write side of the race ThreadSanitizer caught: receiveInputs reads these same
-      // infrastructure queues from the dispatch, so this acceptor has to take state_mutex_ too.
-      // Data ports land here regardless of dispatch protocol, and so does every port on a
-      // periodic thread.
+    val stage: ST =
       st"""{
           |    std::lock_guard<std::mutex> lock(${state_mutex_name});
-          |    enqueue(infrastructureIn_${handlerName}, msg);
+          |    stage_${handlerName}(msg);
           |    HAMR_HOOK("ACCEPT", "${handlerName}", msg);
           |}"""
-    else
-      st"""{
-          |    std::lock_guard<std::mutex> lock(${state_mutex_name});
-          |    enqueue(infrastructureIn_${handlerName}, msg);
-          |    HAMR_HOOK("ACCEPT", "${handlerName}", msg);
-          |}
-          |// A detached thread per arrival (HAMR_HOOK_SPAWN: hamr_ros2_support.hpp); the dispatch is a named lambda,
-          |// not a macro argument
-          |auto dispatch_${handlerName} = [this]() {
-          |    // One dispatch at a time.  This is what the old single mutex_ achieved by being
-          |    // held for the whole lambda; it is kept separate so that the state lock can be
-          |    // released around the entry point.
-          |    HAMR_HOOK("DISPATCH_ATTEMPT", "${handlerName}");
-          |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
-          |    HAMR_HOOK("DISPATCH_BEGIN", "${handlerName}");
-          |
-          |    MsgType dispatched;
-          |    {
-          |        std::lock_guard<std::mutex> lock(${state_mutex_name});
-          |        HAMR_HOOK("ACQUIRE_BEFORE", "${handlerName}", hamr_hook_queues());
-          |        receiveInputs(infrastructureIn_${handlerName}, applicationIn_${handlerName});
-          |        HAMR_HOOK("ACQUIRE_AFTER", "${handlerName}", hamr_hook_queues());
-          |        if (applicationIn_${handlerName}.empty()) {
-          |            HAMR_HOOK("EARLY_EXIT", "${handlerName}");
-          |            return;
-          |        }
-          |        dispatched = applicationIn_${handlerName}.front();
-          |    }
-          |
-          |    // Deliberately outside state_mutex_: the handler is user code and calls
-          |    // put_<port>/get_<port>, which take that lock themselves.  The value stays on
-          |    // applicationIn_${handlerName} until the handler returns, because get_${handlerName}
-          |    // reads it from there.
-          |    HAMR_HOOK("PRE", "${handlerName}");
-          |    handle_${handlerName}_base(dispatched);
-          |    HAMR_HOOK("POST", "${handlerName}");
-          |
-          |    {
-          |        std::lock_guard<std::mutex> lock(${state_mutex_name});
-          |        if (!applicationIn_${handlerName}.empty()) {
-          |            applicationIn_${handlerName}.pop();
-          |        }
-          |        HAMR_HOOK("CLEAR", "${handlerName}", hamr_hook_queues());
-          |    }
-          |
-          |    sendOutputs();
-          |    HAMR_HOOK("DISPATCH_END", "${handlerName}");
-          |};
-          |HAMR_HOOK_SPAWN(std::move(dispatch_${handlerName}));"""
+    val handler: ST =
+      if (!isSporadic || inPort.isInstanceOf[AadlDataPort]) stage
+      else
+        st"""${stage}
+            |// A detached thread per arrival, running the port's dispatch (a member, not a macro argument)
+            |auto spawned = [this]() { dispatch_${handlerName}(); };
+            |HAMR_HOOK_SPAWN(std::move(spawned));"""
 
     return st"""void ${nodeName}::accept_${handlerName}(${portType} msg)
                |{
@@ -2536,64 +2494,6 @@ object Generator {
     return subscriptionMessageHeader
   }
 
-  def genCppReceiveInputsSporadicHeader(): ST = {
-    val method: ST =
-      st"""void receiveInputs(std::queue<MsgType>& infrastructureQueue, std::queue<MsgType>& applicationQueue);"""
-    return method
-  }
-
-  // Caller must hold state_mutex_: this is a helper, not an entry point.
-  def genCppReceiveInputsSporadic(nodeName: String): ST = {
-    val method: ST =
-      st"""void ${nodeName}::receiveInputs(std::queue<MsgType>& infrastructureQueue, std::queue<MsgType>& applicationQueue) {
-          |    if (!infrastructureQueue.empty()) {
-          |        MsgType eventMsg = infrastructureQueue.front();
-          |        infrastructureQueue.pop();
-          |        enqueue(applicationQueue, eventMsg);
-          |    }
-          |
-          |    for (std::tuple<std::queue<MsgType>*, std::queue<MsgType>*> port : inDataPortTupleVector) {
-          |        auto infrastructureQueue = std::get<0>(port);
-          |        if (!infrastructureQueue->empty()) {
-          |            auto msg = infrastructureQueue->front();
-          |            enqueue(*std::get<1>(port), msg);
-          |        }
-          |    }
-          |}
-        """
-    return method
-  }
-
-  def genCppReceiveInputsPeriodicHeader(): ST = {
-    val method: ST =
-      st"""void receiveInputs();"""
-    return method
-  }
-
-  // Caller must hold state_mutex_: this is a helper, not an entry point.
-  def genCppReceiveInputsPeriodic(nodeName: String): ST = {
-    val method: ST =
-      st"""void ${nodeName}::receiveInputs() {
-          |    for (std::tuple<std::queue<MsgType>*, std::queue<MsgType>*> port : inDataPortTupleVector) {
-          |        auto infrastructureQueue = std::get<0>(port);
-          |        if (!infrastructureQueue->empty()) {
-          |            auto msg = infrastructureQueue->front();
-          |            enqueue(*std::get<1>(port), msg);
-          |        }
-          |    }
-          |    for (std::tuple<std::queue<MsgType>*, std::queue<MsgType>*> port : inEventPortTupleVector) {
-          |        auto infrastructureQueue = std::get<0>(port);
-          |        if (!infrastructureQueue->empty()) {
-          |            auto msg = infrastructureQueue->front();
-          |            infrastructureQueue->pop();
-          |            enqueue(*std::get<1>(port), msg);
-          |        }
-          |    }
-          |}
-        """
-    return method
-  }
-
   def genCppSendOutputsHeader(): ST = {
     val method: ST =
       st"void sendOutputs();"
@@ -2823,8 +2723,11 @@ object Generator {
     return timeTriggeredHeader
   }
 
-  // Used for strict mode to handle infrastructure and application port communication
-  def genCppTimeTriggeredCaller(nodeName: String): ST = {
+  // The periodic composition (the timer's callback, and a synchronous operation called with no lock held): one
+  // dispatch at a time; every in port received (events and data alike, as before milestone 2's runtime
+  // fixes); the entry point; the outputs released
+  def genCppTimeTriggeredCaller(nodeName: String, inPorts: ISZ[String]): ST = {
+    val ports: ISZ[String] = for (p <- inPorts) yield s"InPort::in_${p}"
     val timeTriggered: ST =
       st"""void ${nodeName}::timeTriggeredCaller() {
           |    // One dispatch at a time: the callback group is Reentrant, so a period shorter than
@@ -2836,15 +2739,11 @@ object Generator {
           |    {
           |        std::lock_guard<std::mutex> lock(${state_mutex_name});
           |        HAMR_HOOK("ACQUIRE_BEFORE", "tick", hamr_hook_queues());
-          |        receiveInputs();
+          |        receiveInputs({${(ports, ", ")}});
           |        HAMR_HOOK("ACQUIRE_AFTER", "tick", hamr_hook_queues());
           |    }
           |
-          |    // Deliberately outside state_mutex_: timeTriggered is user code and calls
-          |    // put_<port>/get_<port>, which take that lock themselves.
-          |    HAMR_HOOK("PRE", "tick");
-          |    timeTriggered();
-          |    HAMR_HOOK("POST", "tick");
+          |    invoke_timeTriggered();
           |
           |    sendOutputs();
           |    HAMR_HOOK("DISPATCH_END", "tick");
@@ -2899,29 +2798,333 @@ object Generator {
     return vector
   }
 
-  // This vector is only used when a periodic component has event or eventdata ports, which probably shouldn't happen.
-  // It's here to make sure ports don't get skipped over if they are marked event or eventdata in a periodic component.
-  def genCppInEventPortTupleVectorHeader(): ST = {
-    val vector: ST =
-      st"std::vector<std::tuple<std::queue<MsgType>*, std::queue<MsgType>*>> inEventPortTupleVector;"
-    return vector
-  }
 
-  def genCppInEventPortTupleVector(portNames: ISZ[String]): ST = {
-    var tuples: ISZ[String] = IS()
+  //================================================
+  //  Dispatch operations (strict; milestone 2 of doc/CppPythonTestingAndMonitoring-design.md)
+  //================================================
 
-    for (name <- portNames) {
-      tuples = tuples :+ s"{&infrastructureIn_${name}, &applicationIn_${name}}"
+  // The strict in ports (in model order), and which of them are event (or event data) ports
+  @strictpure def strictInPorts(component: AadlThread): ISZ[AadlPort] =
+    for (p <- generatedPorts(component) if p.direction == Direction.In) yield p
+
+  @strictpure def strictInEventPorts(component: AadlThread): ISZ[AadlPort] =
+    for (p <- strictInPorts(component) if !p.isInstanceOf[AadlDataPort]) yield p
+
+  // A sporadic thread's dispatch triggers: its Dispatch_Trigger ports, or every event in port when the model
+  // names none (as ART: Art.dispatchStatus, filtered by the bridge's dispatch triggers)
+  def dispatchTriggers(component: AadlThread): ISZ[AadlPort] = {
+    val events = strictInEventPorts(component)
+    if (!PropertyUtil.hasProperty(component.component.properties, OsateProperties.THREAD_PROPERTIES__DISPATCH_TRIGGER)) {
+      return events
     }
-
-    val vector: ST =
-      st"""inEventPortTupleVector = {
-          |    ${(tuples, ",\n")}
-          |};
-        """
-    return vector
+    var names: ISZ[String] = ISZ()
+    for (v <- PropertyUtil.getPropertyValues(component.component.properties, OsateProperties.THREAD_PROPERTIES__DISPATCH_TRIGGER)) {
+      v match {
+        case r: ir.ReferenceProp => names = names :+ r.value.name(r.value.name.size - 1)
+        case _ =>
+      }
+    }
+    return for (p <- events if ISZOps(names).contains(p.identifier)) yield p
   }
 
+  def genCppDispatchOperationsHeader(component: AadlThread): ST = {
+    val inPorts = strictInPorts(component)
+    val events = strictInEventPorts(component)
+    val enumerators: ISZ[String] = for (p <- inPorts) yield s"in_${p.identifier}"
+    val stages: ISZ[ST] = for (p <- inPorts) yield st"void stage_${p.identifier}(MsgType msg);"
+    // arrival numbers: a sporadic node's (pendingTriggers orders by them); a periodic node has none
+    val seqs: ISZ[ST] =
+      if (isSporadic(component))
+        for (p <- events) yield st"""std::uint64_t seqIn_${p.identifier} = 0;  // the waiting event's
+                                    |std::uint64_t heldSeqIn_${p.identifier} = 0;  // the frozen event's"""
+      else ISZ()
+    val sporadicOps: ST =
+      if (isSporadic(component)) {
+        val invokes: ISZ[ST] = for (p <- events) yield st"void invoke_${p.identifier}();"
+        val dispatches: ISZ[ST] = for (p <- events) yield st"void dispatch_${p.identifier}();"
+        st"""// The frozen dispatch triggers (receiveInputs moved their events to the application queues), in ART's
+            |// dispatch order: ports with an Urgency first, higher urgency first; then the frozen events' arrival
+            |// numbers.  The triggers are the model's Dispatch_Trigger ports, or every event in port when it names
+            |// none; the production dispatch (dispatch_<port>, per arrival) does not consult them.
+            |std::vector<InPort> pendingTriggers();
+            |
+            |// The entry point of an event port, on its held event
+            |${(invokes, "\n")}
+            |void invoke(InPort port);
+            |
+            |// The compositions, each a synchronous operation called with no lock held: a port's production
+            |// dispatch (accept_<port> runs it on a thread of its own per arrival, whether or not the port is a
+            |// Dispatch_Trigger), and ART's sporadic dispatch (every waiting event frozen at once, the triggers'
+            |// entry points in pendingTriggers order, one release of the outputs; its name cannot clash with a
+            |// port's dispatch_<port>)
+            |${(dispatches, "\n")}
+            |void dispatchArt();"""
+      } else {
+        st"""// The entry point of the period (the composition is timeTriggeredCaller)
+            |void invoke_timeTriggered();"""
+      }
+    return st"""//=================================================
+               |//  D i s p a t c h   o p e r a t i o n s
+               |//=================================================
+               |// The steps a dispatch is made of; the compositions, and tests, are built from them.  stage_,
+               |// receiveInputs, pendingTriggers and clearEvents expect the caller to hold state_mutex_; invoke_
+               |// expects it not to (an entry point is user code, which takes it); sendOutputs and the
+               |// compositions take the locks they need.
+               |enum class InPort { ${(enumerators, ", ")} };
+               |// A port's queues, and (sporadic event ports) its waiting and frozen events' arrival numbers
+               |struct PortQueues {
+               |    std::queue<MsgType>* infrastructure;
+               |    std::queue<MsgType>* application;
+               |    std::uint64_t* seq;
+               |    std::uint64_t* heldSeq;
+               |};
+               |PortQueues queuesOf(InPort port);
+               |
+               |// An arrival: into the port's infrastructure queue; an event also gets the next arrival number
+               |${(stages, "\n")}
+               |
+               |// Freezes the inputs: every data port's value (inDataPortTupleVector) copied, then the given ports'
+               |// waiting events moved, to the application queues (an event's arrival number frozen with it);
+               |// returns the given ports whose application queue then holds a value.  A periodic node passes
+               |// every in port, data ports too, and its data vector holds every in port (as before milestone 2's
+               |// runtime fixes).
+               |std::vector<InPort> receiveInputs(const std::vector<InPort>& ports);
+               |
+               |// Consumes the given ports' frozen values (meant for event ports)
+               |void clearEvents(const std::vector<InPort>& ports);
+               |
+               |${sporadicOps}
+               |
+               |${if (isSporadic(component)) st"// Arrival numbers (stage_<event port>), for pendingTriggers\nstd::uint64_t arrivalSeq_ = 0;" else st""}
+               |${(seqs, "\n")}"""
+  }
+
+  // An in port's staging (a sporadic node's event also gets the next arrival number)
+  @strictpure def genCppStage(nodeName: String, p: AadlPort, sporadic: B): ST =
+    if (sporadic && !p.isInstanceOf[AadlDataPort])
+      st"""void ${nodeName}::stage_${p.identifier}(MsgType msg) {
+          |    enqueue(infrastructureIn_${p.identifier}, msg);
+          |    seqIn_${p.identifier} = ++arrivalSeq_;
+          |}
+          |"""
+    else
+      st"""void ${nodeName}::stage_${p.identifier}(MsgType msg) {
+          |    enqueue(infrastructureIn_${p.identifier}, msg);
+          |}
+          |"""
+
+  // queuesOf's case for an in port (arrival numbers only for a sporadic node's event ports)
+  @strictpure def genCppQueuesOfCase(p: AadlPort, sporadic: B): ST =
+    if (sporadic && !p.isInstanceOf[AadlDataPort])
+      st"case InPort::in_${p.identifier}: return {&infrastructureIn_${p.identifier}, &applicationIn_${p.identifier}, &seqIn_${p.identifier}, &heldSeqIn_${p.identifier}};"
+    else
+      st"case InPort::in_${p.identifier}: return {&infrastructureIn_${p.identifier}, &applicationIn_${p.identifier}, nullptr, nullptr};"
+
+  // pendingTriggers' entry for a dispatch trigger holding a frozen event: its urgency, if it has one, and the
+  // frozen event's arrival number
+  def genCppWaitingTrigger(p: AadlPort): ST = {
+    val urgency: Option[Z] = PropertyUtil.getUnitPropZ(p.feature.properties, OsateProperties.THREAD_PROPERTIES__URGENCY)
+    val urgent: String = if (urgency.nonEmpty) "true" else "false"
+    return st"""if (!applicationIn_${p.identifier}.empty()) {
+        |    waiting.push_back({InPort::in_${p.identifier}, ${urgent}, ${urgency.getOrElse(0)}, heldSeqIn_${p.identifier}});
+        |}"""
+  }
+
+  // An event port's operations: invoke_<port> and the production dispatch_<port>
+  def genCppEventPortOperations(nodeName: String, p: AadlPort): ST = {
+    val n = p.identifier
+    return st"""// The entry point of event port ${n} on its held event.  The caller holds ${dispatch_mutex_name}, not
+        |// ${state_mutex_name}: the entry point is user code and calls put_<port>/get_<port>, which take that
+        |// lock themselves.  The event stays held until clearEvents, because get_<port> reads it from there.
+        |void ${nodeName}::invoke_${n}() {
+        |    MsgType held;
+        |    {
+        |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+        |        if (applicationIn_${n}.empty()) {
+        |            LOG_ERROR("invoke_${n}: no event held on port ${n}");
+        |            return;
+        |        }
+        |        held = applicationIn_${n}.front();
+        |    }
+        |    HAMR_HOOK("PRE", "${n}");
+        |    handle_${n}_base(held);
+        |    HAMR_HOOK("POST", "${n}");
+        |}
+        |
+        |// The production dispatch of event port ${n}: one dispatch at a time (${dispatch_mutex_name}); the
+        |// port's event and every data port's value frozen; an early exit when an earlier dispatch took the
+        |// event; the entry point; the event consumed; the outputs released.
+        |void ${nodeName}::dispatch_${n}() {
+        |    // One dispatch at a time.  This is what the old single mutex_ achieved by being
+        |    // held for the whole dispatch; it is kept separate so that the state lock can be
+        |    // released around the entry point.
+        |    HAMR_HOOK("DISPATCH_ATTEMPT", "${n}");
+        |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
+        |    HAMR_HOOK("DISPATCH_BEGIN", "${n}");
+        |
+        |    {
+        |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+        |        HAMR_HOOK("ACQUIRE_BEFORE", "${n}", hamr_hook_queues());
+        |        const std::vector<InPort> held = receiveInputs({InPort::in_${n}});
+        |        HAMR_HOOK("ACQUIRE_AFTER", "${n}", hamr_hook_queues());
+        |        if (held.empty()) {
+        |            HAMR_HOOK("EARLY_EXIT", "${n}");
+        |            return;
+        |        }
+        |    }
+        |
+        |    invoke_${n}();
+        |
+        |    {
+        |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+        |        clearEvents({InPort::in_${n}});
+        |        HAMR_HOOK("CLEAR", "${n}", hamr_hook_queues());
+        |    }
+        |
+        |    sendOutputs();
+        |    HAMR_HOOK("DISPATCH_END", "${n}");
+        |}
+        |"""
+  }
+
+  def genCppDispatchOperations(component: AadlThread, nodeName: String): ST = {
+    val inPorts = strictInPorts(component)
+    val events = strictInEventPorts(component)
+    val cases: ISZ[ST] = for (p <- inPorts) yield genCppQueuesOfCase(p, isSporadic(component))
+    val stages: ISZ[ST] = for (p <- inPorts) yield genCppStage(nodeName, p, isSporadic(component))
+    val common: ST =
+      st"""auto ${nodeName}::queuesOf(InPort port) -> PortQueues {
+          |    switch (port) {
+          |        ${(cases, "\n")}
+          |    }
+          |    return {nullptr, nullptr, nullptr, nullptr};
+          |}
+          |
+          |${(stages, "\n")}
+          |std::vector<${nodeName}::InPort> ${nodeName}::receiveInputs(const std::vector<InPort>& ports) {
+          |    for (std::tuple<std::queue<MsgType>*, std::queue<MsgType>*> port : inDataPortTupleVector) {
+          |        auto infrastructureQueue = std::get<0>(port);
+          |        if (!infrastructureQueue->empty()) {
+          |            auto msg = infrastructureQueue->front();
+          |            enqueue(*std::get<1>(port), msg);
+          |        }
+          |    }
+          |    std::vector<InPort> held;
+          |    for (InPort port : ports) {
+          |        PortQueues queues = queuesOf(port);
+          |        if (!queues.infrastructure->empty()) {
+          |            MsgType msg = queues.infrastructure->front();
+          |            queues.infrastructure->pop();
+          |            enqueue(*queues.application, msg);
+          |            if (queues.seq != nullptr) {
+          |                *queues.heldSeq = *queues.seq;
+          |            }
+          |        }
+          |        if (!queues.application->empty()) {
+          |            held.push_back(port);
+          |        }
+          |    }
+          |    return held;
+          |}
+          |
+          |void ${nodeName}::clearEvents(const std::vector<InPort>& ports) {
+          |    for (InPort port : ports) {
+          |        PortQueues queues = queuesOf(port);
+          |        if (!queues.application->empty()) {
+          |            queues.application->pop();
+          |        }
+          |    }
+          |}
+          |"""
+    if (!isSporadic(component)) {
+      return st"""${common}
+                 |void ${nodeName}::invoke_timeTriggered() {
+                 |    // Deliberately outside state_mutex_: timeTriggered is user code and calls
+                 |    // put_<port>/get_<port>, which take that lock themselves.
+                 |    HAMR_HOOK("PRE", "tick");
+                 |    timeTriggered();
+                 |    HAMR_HOOK("POST", "tick");
+                 |}
+                 |"""
+    }
+    val triggers = dispatchTriggers(component)
+    val waiting: ISZ[ST] = for (p <- triggers) yield genCppWaitingTrigger(p)
+    val eventList: ISZ[String] = for (p <- events) yield s"InPort::in_${p.identifier}"
+    val invokeCases: ISZ[ST] = for (p <- events) yield
+      st"case InPort::in_${p.identifier}: invoke_${p.identifier}(); return;"
+    val dataCases: ISZ[ST] = for (p <- inPorts if p.isInstanceOf[AadlDataPort]) yield st"case InPort::in_${p.identifier}:"
+    val perPort: ISZ[ST] = for (p <- events) yield genCppEventPortOperations(nodeName, p)
+    return st"""${common}
+               |std::vector<${nodeName}::InPort> ${nodeName}::pendingTriggers() {
+               |    // (port, whether it has an Urgency, the urgency, arrival number) of each trigger holding a frozen event
+               |    struct Waiting { InPort port; bool urgent; long long urgency; std::uint64_t seq; };
+               |    std::vector<Waiting> waiting;
+               |    ${(waiting, "\n")}
+               |    std::stable_sort(waiting.begin(), waiting.end(), [](const Waiting& x, const Waiting& y) {
+               |        if (x.urgent != y.urgent) {
+               |            return x.urgent;  // a port with an Urgency before one without
+               |        }
+               |        if (x.urgent && x.urgency != y.urgency) {
+               |            return x.urgency > y.urgency;  // higher urgency first
+               |        }
+               |        return x.seq < y.seq;  // then arrival order
+               |    });
+               |    std::vector<InPort> ports;
+               |    for (const Waiting& w : waiting) {
+               |        ports.push_back(w.port);
+               |    }
+               |    return ports;
+               |}
+               |
+               |${(perPort, "\n")}
+               |void ${nodeName}::invoke(InPort port) {
+               |    switch (port) {
+               |        ${(invokeCases, "\n")}
+               |        ${(dataCases, "\n")}
+               |        default:
+               |            LOG_ERROR("invoke: not an event port");
+               |            return;
+               |    }
+               |}
+               |
+               |// ART's sporadic dispatch (a test's; production runs dispatch_<port> per arrival, for every event
+               |// port, Dispatch_Trigger or not): every event port's waiting event and every data port's value frozen
+               |// at once; the dispatch triggers' entry points in pendingTriggers order (a non-trigger's event is
+               |// frozen and consumed without one); one release.
+               |void ${nodeName}::dispatchArt() {
+               |    HAMR_HOOK("DISPATCH_ATTEMPT", "art");
+               |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
+               |    HAMR_HOOK("DISPATCH_BEGIN", "art");
+               |
+               |    std::vector<InPort> triggers;
+               |    std::vector<InPort> held;
+               |    {
+               |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+               |        HAMR_HOOK("ACQUIRE_BEFORE", "art", hamr_hook_queues());
+               |        held = receiveInputs({${(eventList, ", ")}});
+               |        triggers = pendingTriggers();
+               |        HAMR_HOOK("ACQUIRE_AFTER", "art", hamr_hook_queues());
+               |        if (held.empty()) {
+               |            HAMR_HOOK("EARLY_EXIT", "art");
+               |            return;
+               |        }
+               |    }
+               |
+               |    for (InPort port : triggers) {
+               |        invoke(port);
+               |    }
+               |
+               |    {
+               |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+               |        clearEvents(held);
+               |        HAMR_HOOK("CLEAR", "art", hamr_hook_queues());
+               |    }
+               |
+               |    sendOutputs();
+               |    HAMR_HOOK("DISPATCH_END", "art");
+               |}
+               |"""
+  }
 
   def genCppBaseNodeHeaderFile(packageName: String, component: AadlThread, connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
                                datatypeMap: Map[AadlType, Ros2Datatype], hasEnumConverter: B,
@@ -3076,7 +3279,9 @@ object Generator {
             |#include <vector>
             |#include <variant>
             |#include <mutex>
-            |#include <utility>"""
+            |#include <utility>
+            |#include <algorithm>
+            |#include <cstdint>"""
     } else if (hasMsgHolders) {
       stdIncludes =
         st"""${stdIncludes}
@@ -3172,17 +3377,14 @@ object Generator {
           """
       }
 
-      val receiveInputsHeader: ST = if (isSporadic(component)) genCppReceiveInputsSporadicHeader()
-                              else genCppReceiveInputsPeriodicHeader()
-
       fileBody =
         st"""${fileBody}
             |    // Methods for working with port queues
-            |    ${receiveInputsHeader}
-            |
             |    ${genCppSendOutputsHeader()}
             |
             |    ${genCppEnqueueHeader()}
+            |
+            |    ${genCppDispatchOperationsHeader(component)}
           """
     }
 
@@ -3282,13 +3484,6 @@ object Generator {
             |
             |    // Used by receiveInputs
             |    ${genCppInDataPortTupleVectorHeader()}"""
-
-      if (!isSporadic(component)) {
-        fileBody =
-          st"""${fileBody}
-              |    // Used by receiveInputs
-              |    ${genCppInEventPortTupleVectorHeader()}"""
-      }
 
       fileBody =
         st"""${fileBody}
@@ -3510,13 +3705,6 @@ object Generator {
             |    // Used by receiveInputs
             |    ${genCppInDataPortTupleVector(inPortNames)}"""
 
-      if (!isSporadic(component)) {
-        fileBody =
-          st"""${fileBody}
-              |    // Used by receiveInputs
-              |    ${genCppInEventPortTupleVector(inPortNames)}"""
-      }
-
       fileBody =
         st"""${fileBody}
             |    // Used by sendOutputs
@@ -3589,15 +3777,12 @@ object Generator {
       if (!isSporadic(component)) {
         fileBody =
           st"""${fileBody}
-              |${genCppTimeTriggeredCaller(nodeName)}"""
+              |${genCppTimeTriggeredCaller(nodeName, inPortNames)}"""
       }
-
-      val receiveInputs: ST = if (isSporadic(component)) genCppReceiveInputsSporadic(nodeName)
-                              else genCppReceiveInputsPeriodic(nodeName)
 
       fileBody =
         st"""${fileBody}
-            |${receiveInputs}
+            |${genCppDispatchOperations(component, nodeName)}
             |${genCppEnqueue(nodeName)}
             |${genCppSendOutputs(nodeName)}"""
     }
