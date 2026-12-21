@@ -751,7 +751,10 @@ object GumboSyntax {
   }
 
   /** `schema { … }`: its elements (`label l`, component references `c` or `c @ l`, `split { … , … }`,
-    * `sequence { … ; … }`) as `SchemaLabel` and `SchemaRef` clauses with their nesting in `detail` */
+    * `sequence { … ; … }`) as `SchemaLabel` and `SchemaRef` clauses with their nesting in `detail`. Checked as
+    * `Gumbo.xtext` has it: elements separated by `;` (one may end a list), a split's two or more branches each a
+    * `sequence { … }` separated by `,`, no empty group, and `split`, `sequence`, and `label` reserved; only a schema's
+    * first error is reported (the rest would echo it), and the schema is then uncertain. */
   def schema(owner: Z): Unit = {
     val start = pos
     advance()
@@ -762,55 +765,111 @@ object GumboSyntax {
     val id = add(kind = GumboClauseKind.Schema, name = "schema", key = "schema", nameSpan = ts(start).span, start = start,
       owner = owner, section = "composition")
     advance()
-    // the groups open, outermost first (an explicit stack: no recursion)
+    // the groups open, outermost first (an explicit stack: no recursion); per level, the schema's first, whether an
+    // element was just read (its separator comes next) and how many it has
     val groups = Buffer.create[String]()
+    val afterElem = Buffer.create[B]()
+    val counts = Buffer.create[Z]()
+    afterElem.append(F)
+    counts.append(0)
     var depth: Z = 1
     var ok = T
+    var unclosed = F
+
+    // (the first error of a schema is reported, the rest would be its echo; the schema is then uncertain)
+    def schemaErr(msg: String): Unit = {
+      if (ok) {
+        errHere(msg)
+      }
+      ok = F
+    }
+
     while (depth > 0 && !atEnd()) {
+      val top = depth - 1
+      val inSplit: B = groups.size > 0 && groups.data(groups.size - 1) == "split"
+      val sep: String = if (inSplit) "," else ";"
       if (isP("}")) {
+        if (inSplit && counts.data(top) < 2) {
+          schemaErr("Expected at least two 'sequence { … }' branches in a split")
+        } else if (counts.data(top) == 0) {
+          schemaErr("Expected a schema element")
+        }
         depth = depth - 1
         if (groups.size > 0) {
           groups.len = groups.size - 1
         }
+        afterElem.len = afterElem.size - 1
+        counts.len = counts.size - 1
         advance()
-      } else if ((isKw("split") || isKw("sequence")) && la(1).isPunct("{")) {
-        groups.append(cur().key)
-        depth = depth + 1
+        if (depth > 0) {
+          // (the group just closed is an element of the level around it)
+          afterElem.data(depth - 1) = T
+          counts.data(depth - 1) = counts.data(depth - 1) + 1
+        }
+      } else if (isP(";") || isP(",")) {
+        if (cur().text != sep) {
+          schemaErr(if (inSplit) "Expected ',' between the branches of a split" else "Expected ';' between schema elements")
+        } else if (!afterElem.data(top)) {
+          schemaErr("Expected a schema element")
+        }
+        afterElem.data(top) = F
         advance()
-        advance()
-      } else if (isKw("label") && isName(la(1))) {
-        val lb = pos
-        advance()
-        val l = cur()
-        advance()
-        val lid = add(kind = GumboClauseKind.SchemaLabel, name = l.text, key = l.key, nameSpan = l.span, start = lb,
-          owner = id, section = "composition")
-        set(lid, clauses.data(lid)(detail = st"${(groups.toIS, ".")}".render))
       } else if (atKeywordLine() || isKw("property") || isKw("abstract")) {
+        unclosed = T
         depth = 0
-        ok = F
-      } else if (isName(cur())) {
-        val rb = pos
-        val c = cur()
-        advance()
-        var refs = ISZ[(String, Span)]((c.text, c.span))
-        if (isP("@") && isName(la(1))) {
+      } else {
+        // an element: a separator must come before it, and a split's branches are sequences
+        if (afterElem.data(top)) {
+          schemaErr(s"Expected '$sep' before '${cur().text}'")
+        }
+        if (inSplit && !isKw("sequence")) {
+          schemaErr("Expected 'sequence { … }' (a split's branches are sequences)")
+        }
+        if ((isKw("split") || isKw("sequence")) && la(1).isPunct("{")) {
+          groups.append(cur().key)
+          afterElem.append(F)
+          counts.append(0)
+          depth = depth + 1
           advance()
-          refs = refs :+ ((cur().text, cur().span))
+          advance()
+        } else if (isKw("split") || isKw("sequence") || (isKw("label") && !isName(la(1)))) {
+          // (reserved words: not component references)
+          schemaErr(s"Expected '${if (isKw("label")) "label <id>" else "{"}' after '${cur().text}'")
+          advance()
+          afterElem.data(top) = T
+          counts.data(top) = counts.data(top) + 1
+        } else if (isKw("label")) {
+          val lb = pos
+          advance()
+          val l = cur()
+          advance()
+          val lid = add(kind = GumboClauseKind.SchemaLabel, name = l.text, key = l.key, nameSpan = l.span, start = lb,
+            owner = id, section = "composition")
+          set(lid, clauses.data(lid)(detail = st"${(groups.toIS, ".")}".render))
+          afterElem.data(top) = T
+          counts.data(top) = counts.data(top) + 1
+        } else if (isName(cur())) {
+          val rb = pos
+          val c = cur()
+          advance()
+          var refs = ISZ[(String, Span)]((c.text, c.span))
+          if (isP("@") && isName(la(1))) {
+            advance()
+            refs = refs :+ ((cur().text, cur().span))
+            advance()
+          }
+          val rid = add(kind = GumboClauseKind.SchemaRef, name = c.text, key = c.key, nameSpan = c.span, start = rb,
+            owner = id, section = "composition")
+          set(rid, clauses.data(rid)(refs = refs, detail = st"${(groups.toIS, ".")}".render))
+          afterElem.data(top) = T
+          counts.data(top) = counts.data(top) + 1
+        } else {
+          schemaErr(s"Unexpected '${cur().text}' in a schema")
           advance()
         }
-        val rid = add(kind = GumboClauseKind.SchemaRef, name = c.text, key = c.key, nameSpan = c.span, start = rb,
-          owner = id, section = "composition")
-        set(rid, clauses.data(rid)(refs = refs, detail = st"${(groups.toIS, ".")}".render))
-      } else if (isP(";") || isP(",")) {
-        advance()
-      } else {
-        errHere(s"Unexpected '${cur().text}' in a schema")
-        advance()
-        ok = F
       }
     }
-    if (depth > 0 || !ok) {
+    if (depth > 0 || unclosed) {
       errHere("Expected '}' closing the schema")
       ok = F
     }

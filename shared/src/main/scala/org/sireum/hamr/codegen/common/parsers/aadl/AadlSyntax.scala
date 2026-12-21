@@ -14,14 +14,20 @@ import org.sireum.message.Reporter
   * processor features, calls, connections, flows (specifications, implementations, end-to-end flows), modes and mode
   * transitions, property associations (values kept as opaque spans; the `{ … }` lists of a feature, subcomponent,
   * connection, mode, transition, or call sequence owned by it), and annex subclauses (bodies opaque, the GUMBO ones read
-  * by the GUMBO parser). Names are the tokens' texts joined (`P::T.i`, whatever trivia lies between them).
+  * by the GUMBO parser). Names are the tokens' texts joined (`P::T.i`, whatever trivia lies between them). Checked
+  * beyond the declarations' structure: `public` or `private` in a package, a connection's kind and
+  * `source -> destination` (or `<->`), a flow's `flow source|sink|path` and its features or path, `end to end flow`
+  * and its path, and a mode transition's `source -[ triggers ]-> destination`; property values stay opaque.
   *
   * Recovery envelope (§4). A damaged item is skipped to its `;` (outside any `{ … }` or `[ … ]` it opened), or up to the
   * next section keyword, `end`, or classifier start, whichever comes first, counted from the item's first token (so the
   * boundary where the damage shows is kept), and kept as an `Error` symbol with a recovered region; the section goes on
   * with its next item. An unclosed `(`, `[`, or `{` is reported where a `;` (for `(`), or a section keyword, `end`, or
   * classifier start first on its line, shows it cannot continue. A classifier, package, or property set missing its
-  * `end` is reported, where the next one starts or at the end of the file, and is uncertain. Lexical damage (an
+  * `end` is reported, where the next one starts or at the end of the file, and is uncertain; the `end T;` of a
+  * classifier whose header could not be read is reported and skipped (it does not close the package). An unclosed
+  * property list `{ … }` stops at the next item `name :` first on its line (its owner uncertain, its `;` not looked
+  * for). Lexical damage (an
   * unterminated string or annex body) runs to the end of the file, as the lexer reports; an unterminated annex and
   * what its GUMBO parser reads in it are uncertain. Never halts: no recursion but one level for call sequences; linear
   * in the tokens. */
@@ -181,9 +187,9 @@ object AadlSyntax {
       (isW("processor") && laW(1, "features")) || isW("calls") || isW("connections") || isW("annex") || atEndKw()
   }
 
-  /** `end` closing a classifier, package, or property set (not `end to end flow`) */
+  /** `end` closing a classifier, package, or property set (neither `end` of `end to end flow`) */
   def atEndKw(): B = {
-    return isW("end") && !laW(1, "to")
+    return isW("end") && !laW(1, "to") && !(pos >= 2 && ts(pos - 1).isWord("to") && ts(pos - 2).isWord("end"))
   }
 
   /** token `k` is the first on its line (after indentation) */
@@ -366,6 +372,36 @@ object AadlSyntax {
   }
 
   /** `end Name ;` for the unit or classifier `name` (a different name is a warning: OSATE checks it in validation) */
+  /** the name after the `end` at the cursor, as written (`P::T.i`), without moving */
+  def endName(): String = {
+    val b = pos + 1
+    var k = b
+    if (ts(k).kind == AadlTokenKind.Ident) {
+      k = k + 1
+      while ((ts(k).isPunct("::") || ts(k).isPunct(".")) && ts(k + 1).kind == AadlTokenKind.Ident) {
+        k = k + 2
+      }
+    }
+    return joined(b, k)
+  }
+
+  /** whether the `end X` at the cursor is not the package's own (`X` is not `name`) and more than its `;` follows: the
+    * end of a classifier whose header the parser could not read */
+  def strayEnd(name: String): B = {
+    val written = endName()
+    if (written == "" || AadlLexer.lowerAscii(written) == AadlLexer.lowerAscii(name)) {
+      return F
+    }
+    var k = pos + 1
+    while (!ts(k).isPunct(";") && ts(k).kind != AadlTokenKind.Eof && k <= pos + 17) {
+      k = k + 1
+    }
+    if (ts(k).isPunct(";")) {
+      k = k + 1
+    }
+    return ts(k).kind != AadlTokenKind.Eof
+  }
+
   def endOf(name: String): Unit = {
     if (!atEndKw()) {
       errHere(s"Expected 'end $name;'")
@@ -395,6 +431,9 @@ object AadlSyntax {
     var section: String = ""
     var done = F
     var closed = F
+    if (!isW("public") && !isW("private") && !atEndKw()) {
+      errHere("Expected 'public' or 'private'")
+    }
     while (!done && !atEnd()) {
       if (isW("public") || isW("private")) {
         section = cur().lower
@@ -408,6 +447,19 @@ object AadlSyntax {
       } else if (isW("properties")) {
         advance()
         propertiesSection(pid, "properties")
+      } else if (atEndKw() && strayEnd(name)) {
+        // (the `end T;` of a classifier whose header was damaged: skipped, so that it does not close the package)
+        val b = pos
+        errHere(s"Unexpected 'end ${endName()}': no classifier of that name is open")
+        advance()
+        classifierRef()
+        if (isP(";")) {
+          advance()
+        }
+        regions.append(Region(RegionKind.Recovered, spanFrom(b), "skipped by error recovery"))
+        val id = add(kind = AadlSymbolKind.Error, name = "", nameSpan = Span(ts(b).span.offset, 0), span = spanFrom(b),
+          owner = pid, section = section)
+        markUncertain(id)
       } else if (atEndKw()) {
         endOf(name)
         done = T
@@ -592,6 +644,58 @@ object AadlSyntax {
   // ------------------------------------------------------------------------------------------------ items
 
   /** one item of section `sec` of classifier `owner` (of `ckind`) */
+  /** Whether tokens `from until to` are `path (sep path)*`: a path is a name with `.name` parts and `[ … ]` indices,
+    * `sep` is `->` (or `<->` when `bidi`); `n` is the number of paths required (0: any number, at least one). Returns
+    * the first token that does not fit (`to` when one is missing), or -1. */
+  def pathsMismatch(from: Z, to: Z, bidi: B, n: Z): Z = {
+    var k = from
+    var paths: Z = 0
+    var expectName = T
+    while (k < to) {
+      if (expectName) {
+        if (ts(k).kind != AadlTokenKind.Ident) {
+          return k
+        }
+        paths = paths + 1
+        k = k + 1
+        var more = T
+        while (more && k < to) {
+          if (ts(k).isPunct(".") && k + 1 < to && ts(k + 1).kind == AadlTokenKind.Ident) {
+            k = k + 2
+          } else if (ts(k).isPunct("[")) {
+            var depth: Z = 0
+            var done = F
+            while (!done && k < to) {
+              if (ts(k).isPunct("[")) {
+                depth = depth + 1
+              } else if (ts(k).isPunct("]")) {
+                depth = depth - 1
+                done = depth == 0
+              }
+              k = k + 1
+            }
+            if (!done) {
+              return to
+            }
+          } else {
+            more = F
+          }
+        }
+        expectName = F
+      } else {
+        if (!(ts(k).isPunct("->") || (bidi && ts(k).isPunct("<->")))) {
+          return k
+        }
+        k = k + 1
+        expectName = T
+      }
+    }
+    if (expectName || (n > 0 && paths != n)) {
+      return to
+    }
+    return -1
+  }
+
   def item(owner: Z, sec: String, ckind: AadlSymbolKind.Type): Unit = {
     val start = pos
     if (sec == "modes" || sec == "requires modes") {
@@ -633,18 +737,22 @@ object AadlSyntax {
     setSym(id, syms.data(id)(refined = refined))
     // the kind words
     val kb = pos
+    // (whether the kind words are there: a connection's kind, `flow source|sink|path`, `end to end flow`)
+    var kindOk = T
+    var flowPaths: Z = 0
     if (kind == AadlSymbolKind.EndToEndFlow) {
-      // `end to end flow`
-      var n: Z = 0
-      while (n < 4 && cur().kind == AadlTokenKind.Ident) {
+      kindOk = isW("end") && laW(1, "to") && laW(2, "end") && laW(3, "flow")
+      if (kindOk) {
         advance()
-        n = n + 1
+        advance()
+        advance()
+        advance()
       }
     } else if (kind == AadlSymbolKind.FlowSpec || kind == AadlSymbolKind.FlowImpl) {
-      if (isW("flow")) {
+      kindOk = isW("flow") && (laW(1, "source") || laW(1, "sink") || laW(1, "path"))
+      if (kindOk) {
         advance()
-      }
-      if (isW("source") || isW("sink") || isW("path")) {
+        flowPaths = if (isW("path")) 2 else 1
         advance()
       }
     } else if (kind == AadlSymbolKind.Subcomponent || kind == AadlSymbolKind.Prototype) {
@@ -705,6 +813,9 @@ object AadlSyntax {
       }
     } else {
       // a connection's `src -> dst`, a flow's path: as written, up to `{`, `in modes`, or `;`
+      if (kind == AadlSymbolKind.Connection) {
+        kindOk = pos > kb
+      }
       val db = pos
       while (!atEnd() && !isP(";") && !isP("{") && !(isW("in") && laW(1, "modes")) && !atSectionStart() && !atUnitStart()) {
         if (isP("(") || isP("[")) {
@@ -714,10 +825,31 @@ object AadlSyntax {
         }
       }
       detail = textOf(db, pos)
+      // the shape: a connection `src -> dst` (or `<->`), a flow specification's one or two features, a flow
+      // implementation's or end to end flow's path; none for a refinement that only adds properties
+      val bad: Z =
+        if (!kindOk) kb
+        else if (refined && pos == db) -1
+        else if (kind == AadlSymbolKind.Connection) pathsMismatch(db, pos, T, 2)
+        else if (kind == AadlSymbolKind.FlowSpec) pathsMismatch(db, pos, F, flowPaths)
+        else pathsMismatch(db, pos, F, 0)
+      if (bad >= 0) {
+        val what: String =
+          if (!kindOk && kind == AadlSymbolKind.Connection) "a connection kind ('port', 'feature group', 'data access', …)"
+          else if (!kindOk && kind == AadlSymbolKind.EndToEndFlow) "'end to end flow'"
+          else if (!kindOk) "'flow source', 'flow sink', or 'flow path'"
+          else if (kind == AadlSymbolKind.Connection) "'source -> destination'"
+          else if (kind == AadlSymbolKind.FlowSpec && flowPaths == 2) "'in_feature -> out_feature'"
+          else if (kind == AadlSymbolKind.FlowSpec) "a feature"
+          else "a flow path 'a -> b …'"
+        err(ts(bad).span, s"Expected $what")
+        ok = F
+      }
     }
+    var listOk = T
     if (isP("{")) {
       advance()
-      propertyList(id)
+      listOk = propertyList(id)
     }
     if (isW("in") && laW(1, "modes")) {
       val mb = pos
@@ -730,9 +862,11 @@ object AadlSyntax {
     }
     if (isP(";")) {
       advance()
-    } else {
+    } else if (listOk) {
       errHere("Expected ';'")
       sync(start)
+      ok = F
+    } else {
       ok = F
     }
     setSym(id, syms.data(id)(span = spanFrom(start), category = category, classifier = classifierText,
@@ -756,13 +890,14 @@ object AadlSyntax {
       }
       val id = add(kind = AadlSymbolKind.Mode, name = name, nameSpan = nameSpan, span = spanFrom(start), owner = owner,
         section = sec)
+      var listOk = T
       if (isP("{")) {
         advance()
-        propertyList(id)
+        listOk = propertyList(id)
       }
       if (isP(";")) {
         advance()
-      } else {
+      } else if (listOk) {
         errHere("Expected ';'")
         sync(start)
         markUncertain(id)
@@ -782,13 +917,26 @@ object AadlSyntax {
     val id = add(kind = AadlSymbolKind.ModeTransition, name = name, nameSpan = nameSpan, span = spanFrom(start),
       owner = owner, section = sec)
     setSym(id, syms.data(id)(detail = textOf(db, pos)))
+    // the shape `src -[ triggers ]-> dst`
+    var close: Z = -1
+    if (pos - db >= 6 && ts(db).kind == AadlTokenKind.Ident && ts(db + 1).isPunct("-") && ts(db + 2).isPunct("[")) {
+      close = db + 3
+      while (close < pos && !ts(close).isPunct("]")) {
+        close = close + 1
+      }
+    }
+    if (!(close >= 0 && close + 3 == pos && ts(close + 1).isPunct("->") && ts(close + 2).kind == AadlTokenKind.Ident)) {
+      err(ts(db).span, "Expected 'source -[ triggers ]-> destination'")
+      markUncertain(id)
+    }
+    var listOk = T
     if (isP("{")) {
       advance()
-      propertyList(id)
+      listOk = propertyList(id)
     }
     if (isP(";")) {
       advance()
-    } else {
+    } else if (listOk) {
       errHere("Expected ';'")
       sync(start)
       markUncertain(id)
@@ -837,9 +985,10 @@ object AadlSyntax {
       }
     }
     ok = expectP("}") && ok
+    var listOk = T
     if (isP("{")) {
       advance()
-      propertyList(id)
+      listOk = propertyList(id)
     }
     if (isW("in") && laW(1, "modes")) {
       advance()
@@ -848,7 +997,11 @@ object AadlSyntax {
         ok = skipBalanced() && ok
       }
     }
-    ok = expectP(";") && ok
+    if (listOk) {
+      ok = expectP(";") && ok
+    } else {
+      ok = F
+    }
     setSym(id, syms.data(id)(span = spanFrom(start), refined = refined, uncertain = !ok))
   }
 
@@ -867,19 +1020,27 @@ object AadlSyntax {
   }
 
   /** `{ P => v; Q => w; }` after a feature, subcomponent, connection, mode, transition, or call sequence (the `{`
-    * consumed) */
-  def propertyList(owner: Z): Unit = {
-    while (!atEnd() && !isP("}") && !atSectionStart() && !atUnitStart()) {
+    * consumed). An unclosed list is reported where a section keyword, `end`, unit start, or item `name :` first on its
+    * line shows it (the owner is then uncertain, and its `;` is not looked for). T when it closed. */
+  def propertyList(owner: Z): B = {
+    while (!atEnd() && !isP("}") && !atSectionStart() && !atUnitStart() && !atItemLine()) {
       propertyAssociation(owner, "properties")
     }
     if (!expectP("}")) {
       markUncertain(owner)
+      return F
     }
+    return T
+  }
+
+  /** an item `name :` first on its line, where a property list or value that lost its closer stops */
+  def atItemLine(): B = {
+    return cur().kind == AadlTokenKind.Ident && la(1).isPunct(":") && firstOnLine(pos)
   }
 
   /** `P => v [applies to …] [in binding (…)] [in modes (…)];` with `P` or `S::P`, `=>` or `+=>`, optional `constant`.
     * The value runs to a `;` outside any `[ … ]` (records hold `;`), a `}`, `applies to`, or `in modes`/`in binding`,
-    * or to a boundary first on its line (an unclosed bracket, reported). */
+    * or to a boundary or item `name :` first on its line (an unclosed bracket, reported). */
   def propertyAssociation(owner: Z, sec: String): Unit = {
     val start = pos
     val nb = pos
@@ -904,7 +1065,7 @@ object AadlSyntax {
       if (isP(";") && brackets == 0) {
         done = T
       } else if (level0 && (isP("}") || isW("applies") || (isW("in") && (laW(1, "modes") || laW(1, "binding"))) ||
-        atSectionStart() || atUnitStart())) {
+        atSectionStart() || atUnitStart() || (pos > vb && atItemLine()))) {
         done = T
       } else if (!level0 && atLineBoundary()) {
         done = T

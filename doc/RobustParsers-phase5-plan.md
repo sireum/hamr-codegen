@@ -169,6 +169,27 @@ Exit criterion (§11): criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9
   start), and a property's `in modes` tail is not a `modes` section. A mismatched `end` name is a warning, as in OSATE
   (its grammar accepts it; its validator flags it): the corpus now has no error. Type check clean; the class passes
   under proyek.
+- **Step 5 (2026-12-20, uncommitted).** `AadlParserRecoveryTest` (8 tests): a seeded fuzz of 1,200 mutations
+  (truncations, deletions, and insertions of AADL and GUMBO tokens, `{**`, `**}`, quotes, NUL, a BOM, Unicode) over 60
+  corpus files: no crash, and the AADL tokens and every GUMBO annex body stay lossless; damage after the `:` of a
+  member item (garbage, a stray `)`, an extra `]`, an unclosed `(`, 3,000-deep nesting, an equal-length edit) in 60
+  files: reported, and every other declaration and GUMBO clause kept exactly with its spans shifted; a classifier
+  missing its `end T;` in 56 files: reported, uncertain, everything else exact; an unterminated string or annex body
+  in 60 files (outside the envelope): ends, lossless, reported, what precedes intact, nothing later exact, the
+  classifier uncertain; the round trip with a BOM, CRLF, NUL, and Unicode; token grids over a file with every
+  declaration kind (564 edits) and a GUMBO subclause with every clause kind (408 edits), each token deleted or replaced
+  by `!`, with the declarations or clauses away from the edit kept exactly (the excuses, by the envelope, in the
+  test's `excused` and `gumboExcused`); and linear time (16,000 against 2,000: ratios 7.5 to 9.8, linear 8) on deep
+  value parentheses (closed and not), nested property lists, deep GUMBO expressions (closed and not), long feature
+  lists (sound and damaged), many classifiers, and many GUMBO clauses, with a 200,000-deep value parsed without
+  recursion. Fixes from them: the second `end` of `end to end flow` no longer ends the classifier; the `end T;` of a
+  classifier whose header was damaged is reported and skipped instead of closing the package; an unclosed property list
+  `{` stops at the next `name :` item line, and its owner's `;` is not then looked for; and checks the parser lacked,
+  each a unit fixture: `public` or `private` in a package, a connection's kind and `source -> destination`, a flow's
+  `flow source|sink|path` and features or path, a mode transition's `source -[ … ]-> destination` (garbage after a
+  mode's `:` read as a transition before), and the schema grammar (`;` between elements, `,` between a split's two or
+  more `sequence` branches, reserved `split`, `sequence`, `label`; one error per schema). Corpus: still no error.
+  `AadlParserUnitTest` 8/8 and `AadlParserRecoveryTest` 8/8 under proyek; type check clean.
 
 ## Review of steps 0–4 (p5a, a Claude subagent: Codex was out of credits)
 
