@@ -190,6 +190,49 @@ Exit criterion (§11): criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9
   mode's `:` read as a transition before), and the schema grammar (`;` between elements, `,` between a split's two or
   more `sequence` branches, reserved `split`, `sequence`, `label`; one error per schema). Corpus: still no error.
   `AadlParserUnitTest` 8/8 and `AadlParserRecoveryTest` 8/8 under proyek; type check clean.
+- **Step 6 (2026-12-21, uncommitted).** DA3 (b) worked: the oracle is OSATE's own declaration model, with no fallback
+  to AIR.
+  - **The oracle** (`phase5-tools/` in the review archive): `OsateDecls` dumps OSATE 2.17's Xtext model of each file
+    (syntax errors only, not linking ones), with every GUMBO annex parsed by the GUMBO grammar at `76a647a`.
+    `oracle5.py` compares it with the index:
+    - declarations: recall and precision by kind, case-folded name, and owner chain; begin (so the line, DA1), end,
+      and name offsets;
+    - GUMBO clauses by kind and id: begin, end, id offset, predicate spans (a case's anonymous assume and guarantee
+      included), descriptor spans.
+
+    Two extent conventions are checked exactly: a `T.i` name, and `modifies` through its `;`. A recovery region in a
+    file without an error is a failure. Its `selftest` requires each kind of wrong record to fail. `fixtures5.py`
+    writes agreement fixtures (keywords, identifiers, `renames`, flow paths, the recovery test's grids) that OSATE and
+    the index must accept or reject alike.
+  - **The recorded run** (`recorded-run-2026-12-21`): no difference.
+    - Test resources: 334 files; 16,260 declarations and 1,238 GUMBO clauses in 105 annexes, 52,006 position checks.
+    - External: 558 files from CASE, AGREE, gumbo-case-studies, gumbox-case-studies, HAMR-Examples, hamr-tutorials,
+      the OSATE examples, and OSATE's plugin jars (the predeclared property sets, the EMV2 and Behavior Annex
+      libraries, HAMR's sets); 19,912 declarations and 291 clauses, 58,558 checks. Five files of an older GUMBO
+      grammar are rejected by both.
+    - Fixtures: 232 files, each accepted or rejected as expected by both (36 compared in full, every declaration kind
+      included).
+  - **What the oracle found the parser accepting, now reported:**
+    - `renames` of any shape (now the four forms of `Aadl2.xtext`);
+    - paths with the wrong number of elements: a flow source's or sink's implementation takes an odd number, a flow
+      path's two or an odd number from three, an end to end flow an odd number from three;
+    - GUMBO keywords as ids in the AADL dialect (any case, so `f` and `t`; seven come from the `Properties.xtext`
+      rules GUMBO uses; each one, and no other, is checked against OSATE);
+    - AADL keywords as names (76, checked the same way);
+    - identifiers OSATE's `ID` rejects (`_x`, `x_`, `x__y`, non-ASCII).
+
+    Also fixed: a well-formed `renames P::all;` recorded a recovery region; the doc of `AadlSymbol` (property
+    associations in a member's `{ … }` list are owned by the member, not an opaque span). The test fixtures that
+    OSATE rejected were corrected (`f` as a function name, a `renames` and an end to end flow in the grid). Known
+    difference: a file may hold several units (the standard allows it; OSATE reads one).
+  - **`AadlParserCorpusTest`** (5 tests): every corpus without an error but the five known defects, reported on
+    exactly their lines; manifests (tokens parsed 92.75% in the resources, the rest opaque property values and non-GUMBO
+    annex bodies; declarations and GUMBO clauses by kind) and inventories; the benchmark under proyek (the resources
+    in a median of 391 ms on one thread, reads included; on the 114 of 115 models the old scanner reads, 672 ms against
+    its 2,110 ms; the largest file 5 ms; a generated 10,847-line file 91 ms against the one-second target; lookups
+    0.2–2.3 µs); linear scaling (8 times the input, 7.9 times the time). `AadlParserUnitTest` gains a step 6 test.
+    Under proyek: `AadlParserUnitTest` 9/9, `AadlParserRecoveryTest` 8/8 (580 AADL grid edits), and
+    `AadlParserCorpusTest` 5/5; type check clean.
 
 ## Review of steps 0–4 (p5a, a Claude subagent: Codex was out of credits)
 

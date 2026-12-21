@@ -39,12 +39,14 @@ import org.sireum.message.Reporter
                            val trivia: ISZ[Trivia],
                            val errorCount: Z)
 
-/** The AADL lexer (§7.1): identifiers (a letter or `_`, then letters, digits, and `_`; any case), numbers (decimal with
-  * `_` separators, a fraction and an exponent, and based numerals `16#FF#`), strings `"…"` or `'…'` (with `\` escapes; they may
-  * span lines, and are scanned before comments, so a `--` inside one is text), `--` line comments, annex bodies
-  * `{** … **}` as one raw token, and the punctuators `+=>`, `<->`, `::`, `->`, `=>`, `..`, and the single characters
-  * `( ) [ ] { } ; : , . * + - = < > ! #`. Any other character is reported and kept as `Unknown` trivia. An unterminated
-  * string or annex body is reported and runs to the end of the file. Never halts; linear. */
+/** The AADL lexer (§7.1): identifiers (a letter or `_`, then letters, digits, and `_`, as one token; any case; one that
+  * is not an identifier as OSATE's `ID` has it, an ASCII letter and then letters and digits with single underscores
+  * between them, is reported), numbers (decimal with `_` separators, a fraction and an exponent, and based numerals
+  * `16#FF#`), strings `"…"` or `'…'` (with `\` escapes; they may span lines, and are scanned before comments, so a `--`
+  * inside one is text), `--` line comments, annex bodies `{** … **}` as one raw token, and the punctuators `+=>`,
+  * `<->`, `::`, `->`, `=>`, `..`, and the single characters `( ) [ ] { } ; : , . * + - = < > ! #`. Any other character
+  * is reported and kept as `Unknown` trivia. An unterminated string or annex body is reported and runs to the end of
+  * the file. Never halts; linear. */
 object AadlLexer {
 
   val kind: String = "AadlLexer"
@@ -52,6 +54,33 @@ object AadlLexer {
   @strictpure def isLetter(c: C): B = ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_' || c > '\u007F'
 
   @strictpure def isDigit(c: C): B = '0' <= c && c <= '9'
+
+  @strictpure def isAsciiLetter(c: C): B = ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+
+  /** whether `cs(b until e)` is an identifier as OSATE's `ID` has it: an ASCII letter, then ASCII letters and digits,
+    * an underscore only between two of them */
+  @pure def isAadlIdentifier(cs: ISZ[C], b: Z, e: Z): B = {
+    if (!isAsciiLetter(cs(b))) {
+      return F
+    }
+    var k = b + 1
+    var under = F
+    while (k < e) {
+      val c = cs(k)
+      if (c == '_') {
+        if (under) {
+          return F
+        }
+        under = T
+      } else if (isAsciiLetter(c) || isDigit(c)) {
+        under = F
+      } else {
+        return F
+      }
+      k = k + 1
+    }
+    return !under
+  }
 
   @strictpure def isSpace(c: C): B = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\u000B'
 
@@ -164,6 +193,11 @@ object AadlLexer {
       } else if (isLetter(c)) {
         while (i < n && (isLetter(cs(i)) || isDigit(cs(i)))) {
           i = i + 1
+        }
+        if (!isAadlIdentifier(cs, b, i)) {
+          val text = conversions.String.fromCis(ops.ISZOps(cs).slice(b, i))
+          error(Span(b, i - b),
+            s"Not an AADL identifier: '$text' (an ASCII letter first, then letters and digits, single underscores between them)")
         }
         token(AadlTokenKind.Ident, b, i)
       } else if (isDigit(c)) {

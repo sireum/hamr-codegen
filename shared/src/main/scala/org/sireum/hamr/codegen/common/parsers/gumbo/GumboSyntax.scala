@@ -137,7 +137,9 @@ import org.sireum.message.Reporter
   * holds `functions` only, written after `library` in the SysML dialect. Keywords are contextual: a section keyword
   * starts a section only where a clause can start, or first on its line and not after `.` or `::` (inside an
   * expression, `Mode.Initialize` is a name); clause keywords are compared only where a clause can start (in any case in
-  * the AADL dialect). Expressions are opaque spans up to their `;` (outside any `{ … }`: KerML bodies hold `;`).
+  * the AADL dialect). In the AADL dialect, a clause's id or naming reference that is a keyword of the grammar's
+  * (`keywords`, in any case) is reported. Expressions are opaque spans up to their `;` (outside any `{ … }`: KerML
+  * bodies hold `;`).
   *
   * Recovery envelope (§4). A damaged clause is skipped to its `;`, or up to the next section or clause keyword where a
   * clause can start (counted from the clause's first token, so the keyword where the damage shows is kept), and kept as
@@ -151,6 +153,27 @@ object GumboSyntax {
   val kind: String = "GumboParser"
 
   val sectionOrder: ISZ[String] = ISZ("state", "functions", "invariants", "integration", "initialize", "compute", "monitor")
+
+  /** the keywords of the GUMBO grammar's lexer, in lower case: the words of `Gumbo.xtext`'s parser rules (at `76a647a`)
+    * and of the `Properties.xtext` rules they use (`applies`, `binding`, `classifier`, `constant`, `delta`, `modes`,
+    * `reference`); each one, and no other AADL or GUMBO word, is rejected as an id by OSATE 2.17 with that GUMBO build.
+    * In the AADL dialect, where keywords match in any case, none of them is an id (`f` is the literal `F`) */
+  val keywords: ISZ[String] = ISZ(
+    "_", "abstract", "after", "alert", "all", "always", "and", "applies", "assert", "assume", "at", "before",
+    "binding", "by", "case", "cases", "classifier", "components", "composition", "compute", "compute_cases",
+    "constant", "def", "delta", "do", "else", "eventually", "exists", "f", "f32", "f64", "false", "for", "from",
+    "functions", "future", "globally", "guarantee", "halt", "handle", "hasevent", "historically", "if", "implies",
+    "in", "infoflow", "initialize", "integration", "inv", "invariant", "invariants", "label", "match", "maysend",
+    "modes", "modifies", "monitor", "mustsend", "mut", "nosend", "not", "on", "once", "or", "ports", "property",
+    "reads", "reference", "release", "res", "return", "schema", "sequence", "since", "size", "spec", "specializes",
+    "split", "state", "t", "to", "tob", "toc", "tof32", "tof64", "tor", "tos16", "tos32", "tos64", "tos8", "tou16",
+    "tou32", "tou64", "tou8", "toz", "trigger", "true", "until", "val", "var", "while", "yield")
+
+  val keywordSet: HashSet[String] = HashSet.empty[String] ++ keywords
+
+  @pure def isKeyword(lower: String): B = {
+    return keywordSet.contains(lower)
+  }
 
   def parse(source: SourceText, body: Span, dialect: GumboDialect.Type, isLibrary: B, uncertain: B,
             reporter: Reporter): GumboAnnex = {
@@ -249,7 +272,13 @@ object GumboSyntax {
 
   // ------------------------------------------------------------------------------------------------ clauses
 
+  /** a new clause; in the AADL dialect, its id or naming reference reported when it is a keyword (a section, schema, or
+    * `modifies` is named by its own keyword) */
   def add(kind: GumboClauseKind.Type, name: String, key: String, nameSpan: Span, start: Z, owner: Z, section: String): Z = {
+    if (dialect == GumboDialect.Aadl && kind != GumboClauseKind.Section && kind != GumboClauseKind.Schema &&
+      kind != GumboClauseKind.Modifies && kind != GumboClauseKind.Error && name != "" && GumboSyntax.isKeyword(key)) {
+      errs.append((nameSpan, s"'$name' is a GUMBO keyword, not an id"))
+    }
     val id = clauses.size
     clauses.append(GumboClause(id = id, kind = kind, name = name, key = key, nameSpan = nameSpan, span = spanFrom(start),
       descriptorSpanOpt = None(), owner = owner, section = section, exprs = ISZ(), caseAssume = F, fromEnds = ISZ(),

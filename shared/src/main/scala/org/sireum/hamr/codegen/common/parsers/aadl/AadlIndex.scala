@@ -41,22 +41,22 @@ import org.sireum.hamr.codegen.common.parsers.rust.{ChainIndex, SpanTree}
   * implementation `T.i`; a property association's property `P` or `S::P`; empty for an unnamed mode transition), and
   * `lower` its case-folded form, which lookups compare. `nameSpan` is the name's span; `span` the whole declaration,
   * through its `;` (a classifier through `end T;`, a package through `end P;`); `headerSpan` a classifier's header (its
-  * category through its name, `extends …` included; for the others, `span`). `owner` is the symbol it belongs to:
-  * the package or property set of a classifier, `with`, `renames`, property definitions, types, and constants, and of
-  * a package-level annex library or property association; the classifier of its members (features, subcomponents,
-  * connections, flows, modes, calls, prototypes, property associations, annex subclauses); the call sequence of a
-  * call; -1 for a package or property set. `section` is the section it is in, lower case (`public`, `private`,
-  * `features`, `subcomponents`, `internal features`, …; empty at file level). `category` is a classifier's or
-  * subcomponent's category (`thread group`, `virtual bus`, …), a feature's direction and kind (`in event data port`,
-  * `requires bus access`, `feature group`, …), a connection's kind (`port`, `feature group`, …), a flow's kind
-  * (`source`, `sink`, `path`), a property association's operator (`=>`, `+=>`), or an annex's name as written.
-  * `classifier` is the classifier text a declaration refers to (a feature's or subcomponent's classifier, a feature
-  * group's type; empty if none); `extendsText` what `extends` names; `inverseOf` what `inverse of` names (a feature
-  * group type's or a feature group feature's); `refined` marks `refined to`; `detail` keeps further text as written
-  * (a connection's `source -> destination`, a flow's path, an array dimension, `applies to …`, `in modes (…)`).
-  * `valueSpanOpt` is an opaque span: a property association's or constant's value, an annex's body (inside
-  * `{** … **}`), a feature's or subcomponent's `{ … }` property list. `uncertain` marks a declaration recovery
-  * touched. */
+  * category through its name, `extends …` included; for the others, `span`). `owner` is the symbol it belongs to: the
+  * package or property set of a classifier, `with`, `renames`, property definitions, types, and constants, and of a
+  * package-level annex library or property association; the classifier of its members (features, subcomponents,
+  * connections, flows, modes, calls, prototypes, property associations, annex subclauses); the member whose `{ … }`
+  * list holds a property association (a feature, subcomponent, connection, flow, mode, transition, call sequence; its
+  * `section` is then `properties`); the call sequence of a call; -1 for a package or property set. `section` is the
+  * section it is in, lower case (`public`, `private`, `features`, `subcomponents`, `internal features`, …; empty at
+  * file level). `category` is a classifier's or subcomponent's category (`thread group`, `virtual bus`, …), a feature's
+  * direction and kind (`in event data port`, `requires bus access`, `feature group`, …), a connection's kind (`port`,
+  * `feature group`, …), a flow's kind (`source`, `sink`, `path`), a property association's operator (`=>`, `+=>`), or
+  * an annex's name as written. `classifier` is the classifier text a declaration refers to (a feature's or
+  * subcomponent's classifier, a feature group's type; empty if none); `extendsText` what `extends` names; `inverseOf`
+  * what `inverse of` names (a feature group type's or a feature group feature's); `refined` marks `refined to`;
+  * `detail` keeps further text as written (a connection's `source -> destination`, a flow's path, an array dimension,
+  * `applies to …`, `in modes (…)`). `valueSpanOpt` is an opaque span: a property association's or constant's value, an
+  * annex's body (inside `{** … **}`). `uncertain` marks a declaration recovery touched. */
 @datatype class AadlSymbol(val id: Z,
                            val kind: AadlSymbolKind.Type,
                            val name: String,

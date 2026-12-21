@@ -6,6 +6,18 @@ import org.sireum.hamr.codegen.common.parsers.{ParserLimits, Region, RegionKind,
 import org.sireum.hamr.codegen.common.parsers.gumbo.{GumboAnnex, GumboDialect, GumboSyntax}
 import org.sireum.message.Reporter
 
+/** the number of paths an item's path list must have (`AadlParser.pathsMismatch`) */
+@enum object AadlPathShape {
+  "One"
+  "Two"
+  /** an odd number: a flow source's or sink's implementation */
+  "Odd"
+  /** two, or an odd number from three: a flow path's implementation */
+  "FlowPathImpl"
+  /** an odd number from three: an end to end flow */
+  "EndToEnd"
+}
+
 /** The AADL declarations parser (`RobustParsers-requirements.md` §7.1): packages (`public`/`private` sections, `with`,
   * `renames`, annex libraries, package properties), property sets (property types, definitions, constants), and
   * classifiers of every category (types and implementations, `extends` with prototype bindings, feature group types
@@ -15,9 +27,12 @@ import org.sireum.message.Reporter
   * transitions, property associations (values kept as opaque spans; the `{ … }` lists of a feature, subcomponent,
   * connection, mode, transition, or call sequence owned by it), and annex subclauses (bodies opaque, the GUMBO ones read
   * by the GUMBO parser). Names are the tokens' texts joined (`P::T.i`, whatever trivia lies between them). Checked
-  * beyond the declarations' structure: `public` or `private` in a package, a connection's kind and
-  * `source -> destination` (or `<->`), a flow's `flow source|sink|path` and its features or path, `end to end flow`
-  * and its path, and a mode transition's `source -[ triggers ]-> destination`; property values stay opaque.
+  * beyond the declarations' structure: `public` or `private` in a package, `renames` and what it names, a
+  * connection's kind and `source -> destination` (or `<->`), a flow's `flow source|sink|path` and its features or path
+  * (the number of path elements as `Aadl2.xtext` has it), `end to end flow` and its path, and a mode transition's
+  * `source -[ triggers ]-> destination`, and no keyword as a name (`keywords`); property values stay opaque. More
+  * permissive than OSATE: a file may hold several packages and property sets (the AADL standard allows it; OSATE
+  * reads one).
   *
   * Recovery envelope (§4). A damaged item is skipped to its `;` (outside any `{ … }` or `[ … ]` it opened), or up to the
   * next section keyword, `end`, or classifier start, whichever comes first, counted from the item's first token (so the
@@ -27,13 +42,30 @@ import org.sireum.message.Reporter
   * `end` is reported, where the next one starts or at the end of the file, and is uncertain; the `end T;` of a
   * classifier whose header could not be read is reported and skipped (it does not close the package). An unclosed
   * property list `{ … }` stops at the next item `name :` first on its line (its owner uncertain, its `;` not looked
-  * for). Lexical damage (an
-  * unterminated string or annex body) runs to the end of the file, as the lexer reports; an unterminated annex and
-  * what its GUMBO parser reads in it are uncertain. Never halts: no recursion but one level for call sequences; linear
-  * in the tokens. */
+  * for). Lexical damage (an unterminated string or annex body) runs to the end of the file, as the lexer reports; an
+  * unterminated annex and what its GUMBO parser reads in it are uncertain. Never halts: no recursion but one level for
+  * call sequences; linear in the tokens. */
 object AadlSyntax {
 
   val kind: String = "AadlParser"
+
+  /** the keywords of OSATE's AADL lexer, in lower case: the words of the parser rules of `Aadl2.xtext` and
+    * `Properties.xtext` (OSATE 2.17); each one, and no other, is rejected as a declaration's name by OSATE */
+  val keywords: ISZ[String] = ISZ(
+    "aadlboolean", "aadlinteger", "aadlreal", "aadlstring", "abstract", "access", "all", "annex", "applies",
+    "binding", "bus", "calls", "classifier", "compute", "connections", "constant", "data", "delta", "device", "end",
+    "enumeration", "event", "extends", "false", "feature", "features", "flow", "flows", "group", "implementation",
+    "in", "inherit", "initial", "internal", "inverse", "is", "list", "memory", "mode", "modes", "none", "of", "out",
+    "package", "parameter", "path", "port", "private", "process", "processor", "properties", "property", "prototype",
+    "prototypes", "provides", "public", "range", "record", "reference", "refined", "renames", "requires", "self",
+    "set", "sink", "source", "subcomponents", "subprogram", "system", "thread", "to", "true", "type", "units",
+    "virtual", "with")
+
+  val keywordSet: HashSet[String] = HashSet.empty[String] ++ keywords
+
+  @pure def isKeyword(lower: String): B = {
+    return keywordSet.contains(lower)
+  }
 
   def parse(source: SourceText, reporter: Reporter): AadlIndex = {
     val lr = Reporter.create
@@ -162,7 +194,12 @@ object AadlSyntax {
 
   // ------------------------------------------------------------------------------------------------ symbols
 
+  /** a new symbol; each part of its name (between `::` and `.`) that is a keyword reported */
   def add(kind: AadlSymbolKind.Type, name: String, nameSpan: Span, span: Span, owner: Z, section: String): Z = {
+    for (part <- ops.StringOps(name).split((c: C) => c == ':' || c == '.') if part != "" &&
+      AadlSyntax.isKeyword(AadlLexer.lowerAscii(part))) {
+      err(nameSpan, s"'$part' is an AADL keyword, not a name")
+    }
     val id = syms.size
     syms.append(AadlSymbol(id = id, kind = kind, name = name, lower = AadlLexer.lowerAscii(name), nameSpan = nameSpan,
       span = span, headerSpan = span, owner = owner, section = section, category = "", classifier = "", extendsText = "",
@@ -507,6 +544,9 @@ object AadlSyntax {
     }
   }
 
+  /** `renames` as `Aadl2.xtext` has it: `N renames package P;` (or `P::all`), `renames P::all;`, `[N] renames feature
+    * group T;`, and `[N] renames <category> T;`; what it names kept as written in `detail`. Another shape, or a missing
+    * `;`, is reported and recovered from (the symbol uncertain). */
   def renames(owner: Z, section: String): Unit = {
     val start = pos
     var name: String = ""
@@ -516,10 +556,43 @@ object AadlSyntax {
       nameSpan = cur().span
       advance()
     }
-    sync(start)
+    advance()
+    var shapeOk = T
+    var expected: String = ""
+    if (isW("package")) {
+      advance()
+      shapeOk = qualifiedName() != "" && name != ""
+      expected = "'N renames package P;'"
+    } else if (isW("feature") && laW(1, "group")) {
+      advance()
+      advance()
+      shapeOk = classifierRef() != ""
+      expected = "a feature group type after 'renames feature group'"
+    } else if (categoryAt(0)._2 > 0) {
+      val c = categoryAt(0)
+      var n: Z = 0
+      while (n < c._2) {
+        advance()
+        n = n + 1
+      }
+      shapeOk = classifierRef() != ""
+      expected = "a classifier after the category"
+    } else {
+      val qb = pos
+      shapeOk = qualifiedName() != "" && name == "" && pos - qb >= 3 && ts(pos - 1).isWord("all")
+      expected = "'renames P::all;', 'N renames package P;', or 'N renames <category> T;'"
+    }
+    var ok = T
+    if (shapeOk && isP(";")) {
+      advance()
+    } else {
+      errHere(if (shapeOk) "Expected ';'" else st"Expected $expected".render)
+      sync(start)
+      ok = F
+    }
     val id = add(kind = AadlSymbolKind.Renames, name = name, nameSpan = nameSpan, span = spanFrom(start), owner = owner,
       section = section)
-    setSym(id, syms.data(id)(detail = textOf(start, pos)))
+    setSym(id, syms.data(id)(detail = textOf(start, pos), uncertain = !ok))
   }
 
   // ------------------------------------------------------------------------------------------------ classifiers
@@ -643,11 +716,13 @@ object AadlSyntax {
 
   // ------------------------------------------------------------------------------------------------ items
 
-  /** one item of section `sec` of classifier `owner` (of `ckind`) */
   /** Whether tokens `from until to` are `path (sep path)*`: a path is a name with `.name` parts and `[ … ]` indices,
-    * `sep` is `->` (or `<->` when `bidi`); `n` is the number of paths required (0: any number, at least one). Returns
-    * the first token that does not fit (`to` when one is missing), or -1. */
-  def pathsMismatch(from: Z, to: Z, bidi: B, n: Z): Z = {
+    * `sep` is `->` (or `<->` when `bidi`), and the number of paths fits `shape` (as `Aadl2.xtext` has them: a
+    * connection's two, a flow specification's one or two, a flow source's or sink's implementation an odd number, a
+    * flow path's implementation two or an odd number from three, an end to end flow an odd number from three:
+    * subcomponent flows and connections alternate). Returns the first token that does not fit (`to` when the count is
+    * wrong), or -1. */
+  def pathsMismatch(from: Z, to: Z, bidi: B, shape: AadlPathShape.Type): Z = {
     var k = from
     var paths: Z = 0
     var expectName = T
@@ -690,12 +765,20 @@ object AadlSyntax {
         expectName = T
       }
     }
-    if (expectName || (n > 0 && paths != n)) {
+    val odd: B = paths % 2 == 1
+    val countOk: B =
+      if (shape == AadlPathShape.One) paths == 1
+      else if (shape == AadlPathShape.Two) paths == 2
+      else if (shape == AadlPathShape.Odd) odd
+      else if (shape == AadlPathShape.FlowPathImpl) paths == 2 || (odd && paths >= 3)
+      else odd && paths >= 3
+    if (expectName || !countOk) {
       return to
     }
     return -1
   }
 
+  /** one item of section `sec` of classifier `owner` (of `ckind`) */
   def item(owner: Z, sec: String, ckind: AadlSymbolKind.Type): Unit = {
     val start = pos
     if (sec == "modes" || sec == "requires modes") {
@@ -830,9 +913,13 @@ object AadlSyntax {
       val bad: Z =
         if (!kindOk) kb
         else if (refined && pos == db) -1
-        else if (kind == AadlSymbolKind.Connection) pathsMismatch(db, pos, T, 2)
-        else if (kind == AadlSymbolKind.FlowSpec) pathsMismatch(db, pos, F, flowPaths)
-        else pathsMismatch(db, pos, F, 0)
+        else pathsMismatch(from = db, to = pos, bidi = kind == AadlSymbolKind.Connection, shape =
+          if (kind == AadlSymbolKind.Connection) AadlPathShape.Two
+          else if (kind == AadlSymbolKind.FlowSpec && flowPaths == 2) AadlPathShape.Two
+          else if (kind == AadlSymbolKind.FlowSpec) AadlPathShape.One
+          else if (kind == AadlSymbolKind.FlowImpl && flowPaths == 2) AadlPathShape.FlowPathImpl
+          else if (kind == AadlSymbolKind.FlowImpl) AadlPathShape.Odd
+          else AadlPathShape.EndToEnd)
       if (bad >= 0) {
         val what: String =
           if (!kindOk && kind == AadlSymbolKind.Connection) "a connection kind ('port', 'feature group', 'data access', …)"
@@ -841,7 +928,8 @@ object AadlSyntax {
           else if (kind == AadlSymbolKind.Connection) "'source -> destination'"
           else if (kind == AadlSymbolKind.FlowSpec && flowPaths == 2) "'in_feature -> out_feature'"
           else if (kind == AadlSymbolKind.FlowSpec) "a feature"
-          else "a flow path 'a -> b …'"
+          else if (kind == AadlSymbolKind.EndToEndFlow) "an end to end flow path 'a.f -> c -> b.g …'"
+          else "a flow path 'a -> b …' (subcomponent flows and connections alternating)"
         err(ts(bad).span, s"Expected $what")
         ok = F
       }
