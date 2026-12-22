@@ -185,6 +185,11 @@ object VCGenerator {
   // resolved clauses; the resolver enforces in port => assume, out port =>
   // guarantee) so the serializer can reconstruct the same clauses in the same
   // order.
+  // The data invariants of the data types take the same positions (Init-State; a
+  // covered component's Next-Assert, assumes at pre and guarantees at post; the
+  // integration VCs), but are added by the Verus serializer only
+  // (VerusVCSerializer.SystemDInv, GumboVerusInvariants-design.md §4.5): they are
+  // predicates of the generated data_inv crate, not GUMBO expressions.
   @pure def integrationExps(thread: AadlThread, info: GclAnnexClauseInfo, wantAssumes: B): ISZ[org.sireum.lang.ast.Exp] = {
     var exps: ISZ[org.sireum.lang.ast.Exp] = ISZ()
     for (port <- thread.getPorts()) {

@@ -363,6 +363,44 @@ Notes
   assumption. It is discharged at most by testing (C GUMBOX D-Inv already exists) or by a
   runtime check (§4.6). The sys-VC report should mark these connections, analogous to how
   integration VCs name the sender guarantee or `true`.
+- **As implemented (step 6, §7).** D-Inv enters the system VCs only where the integration
+  constraints do; there is no global system invariant. A component's D-Inv guarantees hold only
+  when its preconditions held, and the VCs prove those (its Pre-Assert) only for components the
+  property covers, so a property-independent invariant proved from every component's
+  guarantees would be unsound (Codex's step-6 plan review, P1, with a counterexample).
+  - Init-State: the D-Inv of every channel and state variable (initialize has no
+    preconditions).
+  - Next-Assert of a covered component: its D-Inv assumes at `pre` (step 3's compute
+    `requires`: in ports, state variables, out data ports) and its D-Inv guarantees at `post`
+    (state variables and out data ports by initialize / compute `ensures`; an out event data
+    port carries only values its setter checked, or nothing).
+  - Integration VCs: the carried value's D-Inv, so an assume the D-Inv implies needs no sender
+    guarantee.
+  - The D-Inv assumes rest on the same basis as the integration assumes: every component meets
+    its contract, each producer's D-Inv guarantee justifying its consumers' assumes.
+  - What that basis leaves open (Codex's step-6 implementation review, P1). A producer's
+    guarantees, its D-Inv and its integration guarantees alike, hold only if its GUMBO compute
+    assumes held when it was dispatched, and a property checks those (Pre-Assert) only for the
+    components it covers (contract projection, `VCGenerator.coversTransition`). A sparse property
+    that covers a consumer but not its producer therefore assumes values the unchecked producer
+    dispatch may not have made valid: Codex's probe, a producer that requires `gate` and writes an
+    invalid value when `gate` is false, verifies every VC and still has a nominal trace that ends
+    in a violation. This is not new with step 6; the integration assumes have had the same gap
+    since contract projection. The D-Inv adds no other dependency: if every compute assume holds
+    at every dispatch, the step-3 contracts keep every D-Inv by induction over the dispatches
+    (initialize establishes them, each dispatch preserves them, trusted writers and the
+    environment by assumption). So a property's proof holds relative to the compute assumes of the
+    components it does not cover, at each of their dispatches. A property that binds every place
+    discharges them all. Closing the gap for sparse properties is sys-VC work outside this plan
+    (e.g., one obligation per composition that every compute assume holds, or listing the projected
+    assumes as trusted).
+  - Trust: every writer of a D-Inv field that is not a Verus-verified Rust component (C, VM, a
+    Rust component whose profile turns Verus off) and the environment (in ports no component
+    writes) get `assumed_<writer>_dinv_holds` / `assumed_dinv_of_environment_inputs` markers, a
+    section of `TRUSTED_ASSUMPTIONS.md` / `.json`, and the Makefile's trust notice. Every write
+    frame keeps the environment's inputs unchanged, so the proof is about a constant
+    environment. The system proof is about nominal executions: injected components (the test
+    controller's direct enqueues) are not in its model.
 
 ### 4.6 Runtime check on receive (follow-up, not in the first cut)
 
@@ -1274,6 +1312,47 @@ Part A design:
      generated stubs don't meet temp-control's GUMBO guarantees).
 6. sys-VC: D-Inv premises; out-port guarantees only once O1, O3 and O4 are closed; mark
    unverified producers.
+   **Implemented 2026-12-21, as revised after the plan review (`6/plan-step6.md` §7,
+   `codex-step6-review.md`):**
+   - The plan's single system invariant, proved inductive from every component's D-Inv
+     guarantees, was unsound: those guarantees hold only when the component's preconditions did,
+     which the VCs prove only for components a property covers (Codex P1, with a Verus
+     counterexample). D-Inv now enters only where the integration constraints do (§4.5):
+     Init-State, a covered component's Next-Assert (assumes at `pre`, guarantees at `post`) and
+     the integration VCs. Pre-Assert, Post-Pre, NonBlocking, Preservation and Commutativity are
+     unchanged. `VCGenerator` is unchanged: the premises are `data_inv` predicates, added by
+     `VerusVCSerializer` (`SystemDInv`, `buildSystemDInv`).
+   - Trust (`DInvTrust`), from the SystemState fields and their writers, independent of the
+     copied contracts: a C or VM component, a Rust component whose profile turns Verus off, and
+     the environment (in ports no component writes). Markers in `trusted_assumptions.rs`, a
+     section in `TRUSTED_ASSUMPTIONS.md` and `.json`, lines in the Makefile's trust notice, a
+     codegen warning. Output is unchanged where nothing is trusted (G5).
+   - The proof crate depends on `data_inv` when a field's type has a D-Inv.
+   - Tests: `DataInvariantTests` 46/46. New model `sysml-sysvc` (a C sender on an event data
+     port, a Rust producer with an integration guarantee, a Rust consumer with an environment
+     input and a state variable; `LevelLoop` binds every place, `ConsBest` only the
+     consumer's): the premises' text, the sparse property's uncovered producer, the integration
+     VCs, the trust files; Verus verifies the crate, and removing the Init-State D-Inv, the
+     producer's post D-Inv, the event data port's guard in its integration VC, or the
+     producer's guarantee (the step-4 leftover) gives exactly those 4 errors; `make levelloop`
+     sees its 2. MicrokitTests: 6 models change, in `sys_nominal_proof` only (Isolette AADL,
+     SysML and sys_assert, temp-control and its two test-scheduler variants). Their proofs still
+     verify with Verus (temp-control 20 -> 22 verified, Isolette sys_assert 1862 -> 1864, 0
+     errors).
+   - Not done: repeated dispatches of one component and multiple compositions in the test
+     model; a non-Verus Rust writer in a test (the classification is shared with the
+     components' weaving, `ComponentGenProfile.verusVerified`); per-property targets still
+     don't run the property-independent integration VCs (unchanged).
+   - Implementation review (`codex-step6-impl-review.md`): P1, a sparse property's consumer
+     assumes values its uncovered producer made valid only if the producer's compute assumes
+     held. The integration assumes already had this gap (contract projection), so it is
+     documented in §4.5 rather than fixed here. P2, a component aliased `environment` would
+     redefine the environment's marker: that is now `assumed_dinv_of_environment_inputs`. P3,
+     the Verus test removes each premise alone (exactly 1 error, in that file) before all four
+     (exactly 4, `make levelloop` exactly 2), counting Verus's result lines. P3, the property
+     targets depend on the trust notice too. Also fixed: with D-Inv trust but no trusted
+     contract (Isolette), the headers of `trusted_assumptions.rs` and `TRUSTED_ASSUMPTIONS.md`
+     no longer describe "the components below".
 7. Manifest migration and diagnostics (O9).
 8. O10 (decided layout, §6.3):
    - move every library's spec closure and the developer spec bodies into `data_inv`

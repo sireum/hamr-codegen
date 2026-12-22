@@ -10,6 +10,7 @@ import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes}
 import org.sireum.hamr.codegen.common.util.HamrCli
 import SlangExpUtil.TargetLanguage
+import org.sireum.hamr.codegen.microkit.plugins.StoreUtil
 import org.sireum.hamr.codegen.microkit.plugins.rust.types.CRustTypeProvider
 import org.sireum.hamr.codegen.microkit.types.MicrokitTypeUtil
 import org.sireum.hamr.codegen.microkit.util.RustUtil
@@ -426,8 +427,10 @@ object VerusVCSerializer {
 
   // Renders src/trusted_assumptions.rs: one greppable marker per non-Rust schema
   // component recording that the system proof relies on its GUMBO contract without a
-  // Verus discharge. Audit the trust base by grepping `assumed_` in the proof crate.
-  @pure def genTrustedAssumptionsRs(compositionId: String, trusted: ISZ[TrustedComponent]): ST = {
+  // Verus discharge, and one per writer of data invariants Verus does not verify
+  // (`dInvTrusted`, plan step 6). Audit the trust base by grepping `assumed_` in the proof crate.
+  // The header describes only the kinds of trust present.
+  @pure def genTrustedAssumptionsRs(compositionId: String, trusted: ISZ[TrustedComponent], dInvTrusted: ISZ[DInvTrust]): ST = {
     var items: ISZ[ST] = ISZ()
     for (tc <- trusted) {
       val clauseLines: ISZ[ST] = for (c <- tc.guaranteeClauses) yield st"  *   - $c"
@@ -440,17 +443,37 @@ object VerusVCSerializer {
             |  */
             |pub proof fn assumed_${tc.moduleName}_contract_holds() {}"""
     }
+    for (dt <- dInvTrusted) {
+      items = items :+ dInvTrustMarker(dt)
+    }
+    val contractsNote: Option[ST] =
+      if (trusted.isEmpty) None()
+      else Some(
+        st"""//!
+            |//! The system VCs use each schema component's GUMBO guarantees as premises. For a
+            |//! Rust component that premise is discharged by the component's own Verus crate; for
+            |//! the components below -- which are NOT implemented in Rust -- it is discharged
+            |//! nowhere by Verus, so the system proof is only as strong as their contracts being
+            |//! established by other means (e.g., testing). Each `assumed_*_contract_holds` marker
+            |//! records one such trusted component; grep `assumed_` to enumerate the trust base.""")
+    val dInvNote: Option[ST] =
+      if (dInvTrusted.isEmpty) None()
+      else if (trusted.nonEmpty) Some(
+        st"""//!
+            |//! The system VCs also use the data invariants (GUMBO `invariants` of the data types) of
+            |//! channels and state variables as premises. Those a Verus-verified Rust component writes
+            |//! are discharged by its crate; the `assumed_*_dinv_holds` markers record the others.""")
+      else Some(
+        st"""//!
+            |//! The system VCs use the data invariants (GUMBO `invariants` of the data types) of
+            |//! channels and state variables as premises. Those a Verus-verified Rust component writes
+            |//! are discharged by its crate; the markers below record the others. Grep `assumed_` to
+            |//! enumerate the trust base.""")
     return (
       st"""${CommentTemplate.doNotEditComment_slash}
           |
           |//! TRUSTED ASSUMPTIONS for the system proof of composition `$compositionId`.
-          |//!
-          |//! The system VCs use each schema component's GUMBO guarantees as premises. For a
-          |//! Rust component that premise is discharged by the component's own Verus crate; for
-          |//! the components below -- which are NOT implemented in Rust -- it is discharged
-          |//! nowhere by Verus, so the system proof is only as strong as their contracts being
-          |//! established by other means (e.g., testing). Each `assumed_*_contract_holds` marker
-          |//! records one such trusted component; grep `assumed_` to enumerate the trust base.
+          |${(contractsNote.toIS ++ dInvNote.toIS, "\n")}
           |
           |#![allow(non_snake_case)]
           |
@@ -464,8 +487,43 @@ object VerusVCSerializer {
           |""")
   }
 
+  @pure def dInvWriterTitle(dt: DInvTrust): ST = {
+    dt.writerOpt match {
+      case Some(path) => return st"`${dt.alias}` (${(path, ".")})"
+      case _ => return st"the environment"
+    }
+  }
+
+  @pure def dInvWriterSentence(dt: DInvTrust): ST = {
+    dt.writerOpt match {
+      case Some(_) =>
+        return st"`${dt.alias}` ${dt.reason}, so Verus does not check that it keeps the data invariants the system VCs assume of the values it writes:"
+      case _ =>
+        return st"The environment's inputs (in ports no component writes), whose data invariants the system VCs assume:"
+    }
+  }
+
   // Renders TRUSTED_ASSUMPTIONS.md: the human-readable companion to trusted_assumptions.rs.
-  @pure def genTrustedAssumptionsMd(compositionId: String, trusted: ISZ[TrustedComponent]): ST = {
+  @pure def genTrustedAssumptionsMd(compositionId: String, trusted: ISZ[TrustedComponent], dInvTrusted: ISZ[DInvTrust]): ST = {
+    val dInvRows: ISZ[ST] =
+      for (dt <- dInvTrusted) yield
+        st"""### Data invariants: ${dInvWriterTitle(dt)}
+            |
+            |${dInvWriterSentence(dt)}
+            |
+            |${(for (df <- dt.fields) yield st"- `${df.field.fieldName}`: D-Inv of `${df.info.aadlTypeName}`", "\n")}"""
+    val dInvSection: Option[ST] =
+      if (dInvRows.isEmpty) None()
+      else Some(
+        st"""## Data invariants
+            |
+            |The system VCs ${if (trusted.nonEmpty) "also " else ""}use the data invariants of channels and state variables as premises.
+            |A Verus-verified Rust component's crate discharges those of the values it writes; the
+            |writers below are not verified, so these are trusted. The environment's inputs stay
+            |unchanged across the schedule (every write frame keeps them), so the proof is about a
+            |constant environment whose values satisfy their data invariants.
+            |
+            |${(dInvRows, "\n\n")}""")
     val rows: ISZ[ST] =
       for (tc <- trusted) yield
         st"""### `${tc.alias}` (${(tc.componentPath, ".")})
@@ -474,24 +532,46 @@ object VerusVCSerializer {
             |system proof trusts the following guarantee clauses (verify by other means, e.g. testing):
             |
             |${(for (c <- tc.guaranteeClauses) yield st"- `$c`", "\n")}"""
+    val contractsPart: ISZ[ST] =
+      if (trusted.isEmpty)
+        ISZ(st"""This crate's system VCs trust no component's GUMBO contract, only the data invariants
+                |below. See `src/trusted_assumptions.rs` (grep `assumed_`) and `trusted_assumptions.json`.""")
+      else
+        ISZ(
+          st"""This crate's system VCs assume each schema component satisfies its GUMBO contract.
+              |For Rust components this is discharged by the component's own Verus crate. The
+              |components below are **not** implemented in Rust, so their contracts are trusted --
+              |the system proof is only as strong as these being established by other means
+              |(e.g., testing). See `src/trusted_assumptions.rs` (grep `assumed_`) and
+              |`trusted_assumptions.json`.""",
+          st"${(rows, "\n\n")}")
     return (
       st"""${CommentTemplate.doNotEditComment_xml}
           |
           |# Trusted assumptions -- system proof of composition `$compositionId`
           |
-          |This crate's system VCs assume each schema component satisfies its GUMBO contract.
-          |For Rust components this is discharged by the component's own Verus crate. The
-          |components below are **not** implemented in Rust, so their contracts are trusted --
-          |the system proof is only as strong as these being established by other means
-          |(e.g., testing). See `src/trusted_assumptions.rs` (grep `assumed_`) and
-          |`trusted_assumptions.json`.
-          |
-          |${(rows, "\n\n")}
+          |${(contractsPart ++ dInvSection.toIS, "\n\n")}
           |""")
   }
 
   // Renders trusted_assumptions.json: the machine-readable trust ledger (diffable in PRs).
-  @pure def genTrustedAssumptionsJson(compositionId: String, trusted: ISZ[TrustedComponent]): ST = {
+  @pure def genTrustedAssumptionsJson(compositionId: String, trusted: ISZ[TrustedComponent], dInvTrusted: ISZ[DInvTrust]): ST = {
+    val dInvEntries: ISZ[ST] =
+      for (dt <- dInvTrusted) yield
+        st"""{
+            |  "writer": "${if (dt.writerOpt.nonEmpty) st"${(dt.writerOpt.get, ".")}" else st"environment"}",
+            |  "alias": "${dt.alias}",
+            |  "reason": "${dt.reason}",
+            |  "fields": [${(for (df <- dt.fields) yield st"{\"field\": \"${df.field.fieldName}\", \"type\": \"${df.info.aadlTypeName}\"}", ", ")}]
+            |}"""
+    // the end of trustedComponents, then the data invariants' list, if any
+    val listsEnd: ST =
+      if (dInvEntries.isEmpty) st"  ]"
+      else
+        st"""  ],
+            |  "trustedDataInvariants": [
+            |    ${(dInvEntries, ",\n")}
+            |  ]"""
     val entries: ISZ[ST] =
       for (tc <- trusted) yield
         st"""{
@@ -507,8 +587,230 @@ object VerusVCSerializer {
           |  "note": "Components whose GUMBO contract the system proof trusts without a Verus discharge (not implemented in Rust); verify by other means.",
           |  "trustedComponents": [
           |    ${(entries, ",\n")}
-          |  ]
+          |$listsEnd
           |}""")
+  }
+
+  // ---- data invariants in the system VCs (GumboVerusInvariants-design.md §4.5; plan step 6) ----
+  //
+  // D-Inv enters the VCs exactly where the integration constraints do, never as an invariant of
+  // its own: a component's D-Inv guarantees are what its contract establishes only when its
+  // preconditions held, so they may be used only where the property covers the component
+  // (Codex's step-6 plan review, P1).
+  // - Init-State: the D-Inv of every channel and state variable (initialize has no preconditions;
+  //   an environment input's is trusted);
+  // - Next-Assert of a covered component c: c's D-Inv assumes at `pre` (the compute `requires` of
+  //   step 3: its in ports, state variables and out data ports) and its D-Inv guarantees at
+  //   `post` (initialize / compute `ensures` for state variables and out data ports; an out
+  //   event data port carries only values its setter checked, or nothing);
+  // - an integration VC: the D-Inv of the value the connection carries.
+  // Like the integration assumes, the D-Inv assumes rest on every component meeting its
+  // contract, each producer's D-Inv guarantee justifying its consumers' assumes on the same type.
+  // Both hold only if the compute assumes held at each dispatch, which a property proves only for
+  // the components it covers: its proof is relative to the uncovered components' compute assumes
+  // (design §4.5; Codex's step-6 implementation review, P1; not new with the D-Inv).
+  // A writer Verus does not verify is a trust assumption (DInvTrust).
+
+  // A SystemState field whose type has a data invariant.
+  @datatype class DInvField(val field: StateField,
+                            val info: GumboRustDataInv.TypeInv)
+
+  // One thread's data invariants over the SystemState fields it reads and writes.
+  @datatype class ComponentDInv(val componentPath: IdPath,
+                                // at a dispatch's pre-state: in ports, state variables, out data ports
+                                val assumes: ISZ[DInvField],
+                                // at a dispatch's (or initialize's) post-state: out data and event data
+                                // ports, state variables
+                                val guarantees: ISZ[DInvField])
+
+  // The D-Inv fields one writer establishes without a Verus discharge: a component that is not
+  // implemented in Rust, or whose generation profile turns Verus off (writerOpt = Some), or the
+  // environment, i.e. in ports no component writes (writerOpt = None).
+  @datatype class DInvTrust(val writerOpt: Option[IdPath],
+                            val alias: String,
+                            val reason: String,
+                            val fields: ISZ[DInvField])
+
+  @datatype class SystemDInv(// every D-Inv field, in SystemState order
+                             val fields: ISZ[DInvField],
+                             // keyed like SystemStateMap.byComponentEntry
+                             val byComponentEntry: Map[(IdPath, String), DInvField],
+                             val components: Map[IdPath, ComponentDInv],
+                             val trusted: ISZ[DInvTrust])
+
+  val emptySystemDInv: SystemDInv = SystemDInv(fields = ISZ(), byComponentEntry = Map.empty, components = Map.empty, trusted = ISZ())
+
+  // `data_inv::<Pkg>::D_Inv_<T>_spec(<arg>)`, or the guard for an optional (event data) field
+  @pure def dInvApply(df: DInvField, arg: String): ST = {
+    val simple = GumboRustDInvContracts.simpleName(df.info)
+    val fnName: String =
+      if (df.field.isOptional) GumboRustDataInv.dInvGuardName(simple)
+      else GumboRustDataInv.dInvName(simple)
+    return st"${GumboRustDInvContracts.path(df.info, fnName)}($arg)"
+  }
+
+  // dInvApply on the field of SystemState `stName`
+  @strictpure def dInvCall(df: DInvField, stName: String): ST = dInvApply(df, s"$stName.${df.field.fieldName}")
+
+  @strictpure def dInvFieldNames(dfs: ISZ[DInvField]): ST =
+    st"${(for (df <- dfs) yield st"${df.field.fieldName} (${df.info.aadlTypeName})", ", ")}"
+
+  // Collects the system's D-Inv fields, each thread's assumes and guarantees over them, and the
+  // writers Verus does not verify.  Empty when no field's type has a D-Inv (G5).
+  @pure def buildSystemDInv(ssm: SystemStateMap,
+                            frames: ISZ[WriteFrameFn],
+                            symbolTable: SymbolTable,
+                            tp: CRustTypeProvider,
+                            store: Store): SystemDInv = {
+    var fields: ISZ[DInvField] = ISZ()
+    var byField: Map[String, DInvField] = Map.empty
+    for (f <- ssm.fields) {
+      GumboRustDInvContracts.dInvOf(f.aadlType, tp, store) match {
+        case Some(info) =>
+          val df = DInvField(field = f, info = info)
+          fields = fields :+ df
+          byField = byField + f.fieldName ~> df
+        case _ =>
+      }
+    }
+    if (fields.isEmpty) {
+      return emptySystemDInv
+    }
+
+    var byComponentEntry: Map[(IdPath, String), DInvField] = Map.empty
+    for (e <- ssm.byComponentEntry.entries) {
+      byField.get(e._2.fieldName) match {
+        case Some(df) => byComponentEntry = byComponentEntry + e._1 ~> df
+        case _ =>
+      }
+    }
+
+    var components: Map[IdPath, ComponentDInv] = Map.empty
+    for (t <- symbolTable.getThreads()) {
+      var assumes: ISZ[DInvField] = ISZ()
+      var guarantees: ISZ[DInvField] = ISZ()
+      for (p <- t.getPorts() if p.isInstanceOf[AadlDataPort] || p.isInstanceOf[AadlEventDataPort]) {
+        byComponentEntry.get((t.path, p.identifier)) match {
+          case Some(df) =>
+            if (p.direction == ir.Direction.In) {
+              assumes = assumes :+ df
+            } else {
+              guarantees = guarantees :+ df
+              if (p.isInstanceOf[AadlDataPort]) {
+                assumes = assumes :+ df
+              }
+            }
+          case _ =>
+        }
+      }
+      WriteFrameBuilder.getGclInfoOpt(t.path, symbolTable) match {
+        case Some(info) =>
+          for (sv <- info.annex.state) {
+            byComponentEntry.get((t.path, sv.name)) match {
+              case Some(df) =>
+                assumes = assumes :+ df
+                guarantees = guarantees :+ df
+              case _ =>
+            }
+          }
+        case _ =>
+      }
+      if (assumes.nonEmpty || guarantees.nonEmpty) {
+        components = components + t.path ~> ComponentDInv(componentPath = t.path, assumes = assumes, guarantees = guarantees)
+      }
+    }
+
+    // the writer of each field: a state variable's component, an out port's component, or, for an
+    // in port no component writes, the environment
+    var aliasByPath: Map[IdPath, String] = Map.empty
+    for (fr <- frames) {
+      aliasByPath = aliasByPath + fr.componentPath ~> fr.componentAlias
+    }
+    @pure def writerOf(f: StateField): Option[IdPath] = {
+      if (f.kind == StateFieldKind.StateVar) {
+        return Some(f.ownerPath)
+      }
+      symbolTable.componentMap.get(f.ownerPath) match {
+        case Some(t: AadlThread) =>
+          for (p <- t.getPorts() if p.identifier == f.entryId && p.direction != ir.Direction.In) {
+            return Some(t.path)
+          }
+          return None()
+        case _ => return None()
+      }
+    }
+    var writers: ISZ[Option[IdPath]] = ISZ()
+    var fieldsOf: Map[Option[IdPath], ISZ[DInvField]] = Map.empty
+    for (df <- fields) {
+      val writerOpt = writerOf(df.field)
+      if (!fieldsOf.contains(writerOpt)) {
+        writers = writers :+ writerOpt
+      }
+      fieldsOf = fieldsOf + writerOpt ~> (fieldsOf.getOrElse(writerOpt, ISZ()) :+ df)
+    }
+    var trusted: ISZ[DInvTrust] = ISZ()
+    var environmentOpt: Option[DInvTrust] = None()
+    for (w <- writers) {
+      w match {
+        case Some(path) =>
+          val reasonOpt: Option[String] = symbolTable.componentMap.get(path) match {
+            case Some(t: AadlThread) =>
+              if (!org.sireum.hamr.codegen.microkit.util.MicrokitUtil.isRusty(t)) Some("is not implemented in Rust")
+              else if (!StoreUtil.getComponentGenProfile(path, store).verusVerified) Some("is implemented in Rust, but its code is not verified by Verus")
+              else None()
+            case _ => Some("is not a thread")
+          }
+          reasonOpt match {
+            case Some(reason) =>
+              trusted = trusted :+ DInvTrust(
+                writerOpt = w,
+                alias = aliasByPath.getOrElse(path, path(path.lastIndex)),
+                reason = reason,
+                fields = fieldsOf.get(w).get)
+            case _ =>
+          }
+        case _ =>
+          environmentOpt = Some(DInvTrust(
+            writerOpt = None(),
+            alias = "environment",
+            reason = "is an environment input (an in port no component writes)",
+            fields = fieldsOf.get(w).get))
+      }
+    }
+
+    return SystemDInv(
+      fields = fields,
+      byComponentEntry = byComponentEntry,
+      components = components,
+      trusted = trusted ++ environmentOpt.toIS)
+  }
+
+  // The environment's marker: every component marker ends in `_holds` (`assumed_<alias>_dinv_holds`,
+  // `assumed_<module>_contract_holds`), so no component alias, `environment` included, collides with
+  // it (Codex step-6 implementation review, P2).
+  val dInvEnvironmentMarker: String = "assumed_dinv_of_environment_inputs"
+
+  // The marker for one trusted D-Inv writer in trusted_assumptions.rs.
+  @pure def dInvTrustMarker(dt: DInvTrust): ST = {
+    val fieldLines: ISZ[ST] = for (df <- dt.fields) yield st"  *   - ${df.field.fieldName}: D-Inv of ${df.info.aadlTypeName}"
+    dt.writerOpt match {
+      case Some(path) =>
+        return (
+          st"""/** TRUSTED -- data invariants written by component `${dt.alias}` (${(path, "::")}), which
+              |  * ${dt.reason}, so Verus does not check that it keeps them. The system VCs assume
+              |  * them of the values ${dt.alias} writes:
+              |${(fieldLines, "\n")}
+              |  */
+              |pub proof fn assumed_${dt.alias}_dinv_holds() {}""")
+      case _ =>
+        return (
+          st"""/** TRUSTED -- data invariants of the environment's inputs (in ports no component writes).
+              |  * The system VCs assume them; every write frame keeps these inputs unchanged, so the
+              |  * proof is about a constant environment whose values satisfy them:
+              |${(fieldLines, "\n")}
+              |  */
+              |pub proof fn ${dInvEnvironmentMarker}() {}""")
+    }
   }
 
   // Renders a component GUMBO spec method (developer-defined UIF) as an
@@ -1188,6 +1490,9 @@ object VerusVCSerializer {
   // serialized separately. Proof fns are named by the firing occurrence's id
   // (its occurrence label, or its alias when it fires once) -- unique by the
   // resolver's multi-firing label lint, so no disambiguation suffix is needed.
+  // `dInv` adds the data invariants (plan step 6; see SystemDInv): every D-Inv field to
+  // Init-State, and a covered component's D-Inv assumes (pre) and guarantees (post) to its
+  // Next-Assert, next to its integration clauses.
   @pure def genSequentialVCs(propertyId: String,
                              vcs: ISZ[VC],
                              nextRel: ScheduleNextRel.NextRelResult,
@@ -1196,6 +1501,7 @@ object VerusVCSerializer {
                              frames: ISZ[WriteFrameFn],
                              assertionFns: ISZ[AssertionFn],
                              resolvedComponentAliasMap: Map[String, IdPath],
+                             dInv: SystemDInv,
                              reporter: Reporter): SequentialVCFns = {
     var assertByPlace: Map[String, AssertionFn] = Map.empty
     for (a <- assertionFns) {
@@ -1254,9 +1560,15 @@ object VerusVCSerializer {
               }
             }
           }
+          // initialize has no preconditions: every channel's and state variable's D-Inv holds
+          // after it (an environment input's is trusted; see trusted_assumptions.rs)
+          for (df <- dInv.fields) {
+            req = req :+ dInvCall(df, "st")
+          }
           val ens = assertCalls(ISZ(nextRel.startPlace), assertByPlace, "st")
+          val initDInvNote: String = if (dInv.fields.nonEmpty) " + data invariants" else ""
           initFns = initFns :+ renderProofFn(
-            doc = st"/** VC[$i]: Init-State -- all initialize + integration guarantees |- ${nextRel.startPlace.name} */",
+            doc = st"/** VC[$i]: Init-State -- all initialize + integration guarantees$initDInvNote |- ${nextRel.startPlace.name} */",
             fnName = "vc_init_state",
             paramsDecl = "st: SystemState",
             requiresClauses = req,
@@ -1331,6 +1643,7 @@ object VerusVCSerializer {
           }
           var hasIntegrationGuarantee: B = F
           var hasIntegrationAssume: B = F
+          var hasDInv: B = F
           if (coversTransition(t)) {
             contractsByPath.get(compPath) match {
               case Some(cc) =>
@@ -1353,6 +1666,20 @@ object VerusVCSerializer {
                 }
               case _ =>
             }
+            // the data invariants, like the integration clauses: assumed at entry, established
+            // at exit (only where the property covers the component: the guarantees hold only
+            // when its preconditions did)
+            dInv.components.get(compPath) match {
+              case Some(cd) =>
+                for (df <- cd.assumes) {
+                  req = req :+ dInvCall(df, "pre")
+                }
+                for (df <- cd.guarantees) {
+                  req = req :+ dInvCall(df, "post")
+                }
+                hasDInv = cd.assumes.nonEmpty || cd.guarantees.nonEmpty
+              case _ =>
+            }
           }
           val aliasU = ops.StringOps(alias).toUpper
           // Integration clauses also enter the premises. List each present kind in the
@@ -1360,6 +1687,7 @@ object VerusVCSerializer {
           // component's own contract proof, assumes per-connection by vc_integration.rs.
           val gNote: Option[ST] = if (hasIntegrationGuarantee) Some(st" + $aliasU's integration guarantees") else None()
           val aNote: Option[ST] = if (hasIntegrationAssume) Some(st" + $aliasU's integration assumes") else None()
+          val dNote: Option[ST] = if (hasDInv) Some(st" + $aliasU's data invariants") else None()
           val dischargeOpt: Option[ST] =
             if (hasIntegrationGuarantee && hasIntegrationAssume)
               Some(st"The integration guarantees hold by $aliasU's own contract proof (its component crate); the integration assumes are discharged per-connection in vc_integration.rs (upstream guarantee => assume).")
@@ -1368,11 +1696,21 @@ object VerusVCSerializer {
             else if (hasIntegrationAssume)
               Some(st"The integration assumes are discharged per-connection in vc_integration.rs (upstream guarantee => assume).")
             else None()
-          val sequent = st"VC[$i]: Next-Assert (task) -- ${placeNames(t.inPlaces)} + frames + $aliasU postcondition$gNote$aNote |- ${placeNames(t.outPlaces)}"
-          val nextAssertDoc: ST = dischargeOpt match {
-            case Some(d) =>
+          val dInvDischargeOpt: Option[ST] =
+            if (hasDInv) Some(st"The data invariants at post hold by $aliasU's contract (or are trusted, see trusted_assumptions.rs); those at pre are assumed, as the integration assumes are, each upstream writer establishing them.")
+            else None()
+          val sequent = st"VC[$i]: Next-Assert (task) -- ${placeNames(t.inPlaces)} + frames + $aliasU postcondition$gNote$aNote$dNote |- ${placeNames(t.outPlaces)}"
+          val nextAssertDoc: ST = (dischargeOpt, dInvDischargeOpt) match {
+            case (Some(d), Some(dd)) =>
+              st"""/** $sequent.
+                  |  * $d
+                  |  * $dd */"""
+            case (Some(d), _) =>
               st"""/** $sequent.
                   |  * $d */"""
+            case (_, Some(dd)) =>
+              st"""/** $sequent.
+                  |  * $dd */"""
             case _ => st"/** $sequent */"
           }
           seqFns = seqFns :+ renderProofFn(
@@ -1420,10 +1758,14 @@ object VerusVCSerializer {
   // the sender declares no integration guarantee the requires clause is omitted
   // (premise `true`). Property- and schedule-independent -- emitted once per
   // composition crate, like the Commutativity VCs.
+  // When the carried type has a data invariant, its D-Inv (the guard, for an event data
+  // port) is a premise too (plan step 6): the producer establishes it of every value it
+  // sends, so a receiver assume the D-Inv implies discharges without a sender guarantee.
   @pure def genIntegrationVCs(ivcs: ISZ[IntegrationVC],
                               resolvedComponentAliasMap: Map[String, IdPath],
                               symbolTable: SymbolTable,
-                              crustTypeProvider: CRustTypeProvider): ST = {
+                              crustTypeProvider: CRustTypeProvider,
+                              dInv: SystemDInv): ST = {
     val compAliasRev = componentAliasRev(resolvedComponentAliasMap)
     def moduleOf(path: IdPath): String = {
       return compAliasRev.getOrElse(path, symbolTable.getThreadById(path).identifier)
@@ -1447,12 +1789,19 @@ object VerusVCSerializer {
       // the connection's carried value; event/event-data ports carry an optional
       // payload, so the wire (and both copied integration spec fns) are Option<T>.
       val wireType = rustFieldType(isPortOptional(ivc.dstPort), GumboXRustUtil.portToParam(ivc.dstPort, crustTypeProvider).langType.render)
-      val requiresClauses: ISZ[ST] = ivc.srcGuaranteeId match {
-        case Some(gid) => ISZ(st"$srcMod::integration_spec_${gid}_guarantee(wire)")
+      val dInvOpt: Option[DInvField] = dInv.byComponentEntry.get((ivc.dstCompPath, ivc.dstPort.identifier))
+      val dInvRequires: ISZ[ST] = dInvOpt match {
+        case Some(df) => ISZ(dInvApply(df, "wire"))
         case _ => ISZ()
       }
-      val premiseDoc: ST = ivc.srcGuaranteeId match {
-        case Some(gid) => st"$srcMod.${ivc.srcPort.identifier}'s I-Guar `$gid`"
+      val requiresClauses: ISZ[ST] = ivc.srcGuaranteeId match {
+        case Some(gid) => dInvRequires :+ st"$srcMod::integration_spec_${gid}_guarantee(wire)"
+        case _ => dInvRequires
+      }
+      val premiseDoc: ST = (ivc.srcGuaranteeId, dInvOpt) match {
+        case (Some(gid), Some(df)) => st"the D-Inv of ${df.info.aadlTypeName} and $srcMod.${ivc.srcPort.identifier}'s I-Guar `$gid`"
+        case (Some(gid), _) => st"$srcMod.${ivc.srcPort.identifier}'s I-Guar `$gid`"
+        case (_, Some(df)) => st"the D-Inv of ${df.info.aadlTypeName} (sender declares no integration guarantee)"
         case _ => st"`true` (sender declares no integration guarantee)"
       }
       fns = fns :+ renderProofFn(
@@ -2103,9 +2452,17 @@ object VerusVCSerializer {
   // dependency, so `all` and every property target first run their `make verus` (target
   // `verify-witnesses`): a partial run checks the witnesses too.  The hyphen keeps the name apart
   // from every property target, whose names are lowercased identifiers (Codex step 2 reviews).
+  //
+  // dInvTrusted: the writers of data invariants Verus does not verify (plan step 6), announced by
+  // the same trust notice.  `all` and every property target with VCs depend on the notice, so a
+  // property verified alone announces what it trusts too (Codex step-6 implementation review, P3).
   @pure def genSysProofMakefile(crateName: String, properties: ISZ[(String, ISZ[String])], trusted: ISZ[TrustedComponent],
-                                witnessCrates: ISZ[String]): ST = {
+                                dInvTrusted: ISZ[DInvTrust], witnessCrates: ISZ[String]): ST = {
     val witnessDep: String = if (witnessCrates.nonEmpty) " verify-witnesses" else ""
+    // re-surface the trusted contracts and data invariants on `make`/`make all` and on every
+    // property target that verifies something, so the assumption is not overlooked
+    val hasTrusted: B = trusted.nonEmpty || dInvTrusted.nonEmpty
+    val allDeps: String = s"${if (hasTrusted) " trust-notice" else ""}$witnessDep"
     val propTargets: ISZ[ST] =
       for (p <- properties) yield
         if (p._2.isEmpty)
@@ -2116,27 +2473,47 @@ object VerusVCSerializer {
         else
           st"""# verify only property '${p._1}'
               |.PHONY: ${p._1}
-              |${p._1}:$witnessDep
+              |${p._1}:$allDeps
               |${TAB}$$(VERUS_FRESH_FOCUS)
               |${TAB}$$(ENV_VARS) cargo-verus focus $$(CARGO_VERUS_OPTS) $$(CARGO_FLAGS) -- $$(SMT_OPTS) ${(for (m <- p._2) yield st"--verify-module ${p._1}::$m", " ")}"""
 
-    // re-surface the trusted (non-Rust) component contracts on every `make`/`make all`
-    // so the assumption is not overlooked (single quotes: no shell/Make expansion needed)
-    val hasTrusted: B = trusted.nonEmpty
-    val allDeps: String = s"${if (hasTrusted) " trust-notice" else ""}$witnessDep"
+    // the notice's lines (single quotes: no shell/Make expansion needed)
     val trustNoticeLines: ISZ[ST] =
       for (tc <- trusted) yield
         st"${TAB}@echo '  - ${tc.alias} (${(tc.componentPath, ".")}): not Rust; GUMBO contract assumed, not verified by Verus'"
+    val dInvNoticeLines: ISZ[ST] =
+      for (dt <- dInvTrusted) yield
+        if (dt.writerOpt.nonEmpty)
+          st"${TAB}@echo '  - data invariants of ${dInvFieldNames(dt.fields)}: written by ${dt.alias}, which ${dt.reason}; assumed'"
+        else
+          st"${TAB}@echo '  - data invariants of ${dInvFieldNames(dt.fields)}: environment inputs (in ports no component writes); assumed'"
+    val contractsNotice: Option[ST] =
+      if (trusted.isEmpty) None()
+      else Some(
+        st"""${TAB}@echo 'WARNING: this system proof TRUSTS ${trusted.size} non-Rust component contract(s) --'
+            |${TAB}@echo 'valid only if these are verified by other means (e.g. testing):'
+            |${(trustNoticeLines, "\n")}""")
+    val dInvNotice: Option[ST] =
+      if (dInvTrusted.isEmpty) None()
+      else Some(
+        st"""${TAB}@echo 'WARNING: this system proof TRUSTS data invariants no Verus-verified component establishes:'
+            |${(dInvNoticeLines, "\n")}""")
+    val trustNoticeDoc: ST =
+      if (dInvTrusted.isEmpty)
+        st"""# Announce the non-Rust component contracts this proof trusts (see
+            |# TRUSTED_ASSUMPTIONS.md / src/trusted_assumptions.rs). `all` and the property
+            |# targets depend on this."""
+      else
+        st"""# Announce the non-Rust component contracts and the data invariants this proof trusts
+            |# (see TRUSTED_ASSUMPTIONS.md / src/trusted_assumptions.rs). `all` and the property
+            |# targets depend on this."""
     val trustNoticeTarget: Option[ST] =
       if (hasTrusted)
         Some(
-          st"""# Announce the non-Rust component contracts this proof trusts (see
-              |# TRUSTED_ASSUMPTIONS.md / src/trusted_assumptions.rs). `all` depends on this.
+          st"""$trustNoticeDoc
               |.PHONY: trust-notice
               |trust-notice:
-              |${TAB}@echo 'WARNING: this system proof TRUSTS ${trusted.size} non-Rust component contract(s) --'
-              |${TAB}@echo 'valid only if these are verified by other means (e.g. testing):'
-              |${(trustNoticeLines, "\n")}""")
+              |${(contractsNotice.toIS ++ dInvNotice.toIS, "\n")}""")
       else None()
 
     // fold the notice target in with the property targets so its absence adds no

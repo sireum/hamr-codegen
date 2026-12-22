@@ -107,16 +107,28 @@ import org.sireum.message.Reporter
         val names: ISZ[String] = for (tc <- trusted) yield tc.alias
         reporter.warn(None(), name,
           st"System proof for composition '${composition.id}' TRUSTS the GUMBO contract(s) of ${trusted.size} non-Rust component(s) (${(names, ", ")}): Verus does not discharge these, so they must be verified by other means (e.g., testing). See $rootDir/TRUSTED_ASSUMPTIONS.md".render)
-        add(rootDir, "src/trusted_assumptions.rs", VerusVCSerializer.genTrustedAssumptionsRs(composition.id, trusted))
-        add(rootDir, "TRUSTED_ASSUMPTIONS.md", VerusVCSerializer.genTrustedAssumptionsMd(composition.id, trusted))
-        add(rootDir, "TRUSTED_ASSUMPTIONS.json", VerusVCSerializer.genTrustedAssumptionsJson(composition.id, trusted))
+      }
+
+      // the data invariants of the channels and state variables, as VC premises (plan step 6),
+      // with the writers Verus does not verify; empty without D-Inv types (G5)
+      val dInv = VerusVCSerializer.buildSystemDInv(ssm, frames, symbolTable, tp, store)
+      if (dInv.trusted.nonEmpty) {
+        val names: ISZ[String] = for (dt <- dInv.trusted) yield dt.alias
+        reporter.warn(None(), name,
+          st"System proof for composition '${composition.id}' TRUSTS the data invariants of values written by ${(names, ", ")}, which Verus does not verify. See $rootDir/TRUSTED_ASSUMPTIONS.md".render)
+      }
+      val emitTrusted: B = trusted.nonEmpty || dInv.trusted.nonEmpty
+      if (emitTrusted) {
+        add(rootDir, "src/trusted_assumptions.rs", VerusVCSerializer.genTrustedAssumptionsRs(composition.id, trusted, dInv.trusted))
+        add(rootDir, "TRUSTED_ASSUMPTIONS.md", VerusVCSerializer.genTrustedAssumptionsMd(composition.id, trusted, dInv.trusted))
+        add(rootDir, "TRUSTED_ASSUMPTIONS.json", VerusVCSerializer.genTrustedAssumptionsJson(composition.id, trusted, dInv.trusted))
       }
 
       // integration-constraint VCs: per connected port pair whose destination
       // in-port has an integration assume, prove the sender's out-port guarantee
       // (or `true`) implies it. Static -- shared by the composition, like commutativity.
       val integrationVCs = VCGenerator.generateIntegrationVCs(symbolTable)
-      val integrationVCsRs = VerusVCSerializer.genIntegrationVCs(integrationVCs, resolvedAliasMap, symbolTable, tp)
+      val integrationVCsRs = VerusVCSerializer.genIntegrationVCs(integrationVCs, resolvedAliasMap, symbolTable, tp, dInv)
 
       var totalVCs: Z = commutativityVCs.size + integrationVCs.size
       var propertyModIds: ISZ[String] = ISZ()
@@ -138,7 +150,7 @@ import org.sireum.message.Reporter
         val assertionFns = VerusVCSerializer.buildPropertyAssertions(
           propModId, decoration, ssm, symbolTable, types, tp, store, reporter)
         val seqVCs = VerusVCSerializer.genSequentialVCs(
-          propModId, vcs, nextRel, ssm, contracts, frames, assertionFns, resolvedAliasMap, reporter)
+          propModId, vcs, nextRel, ssm, contracts, frames, assertionFns, resolvedAliasMap, dInv, reporter)
         val indVCs = VerusVCSerializer.genPropertyIndependenceVCs(
           propModId, vcs, nextRel, frames, assertionFns, resolvedAliasMap, reporter)
 
@@ -157,14 +169,18 @@ import org.sireum.message.Reporter
         return (handledStore, ISZ())
       }
 
-      add(rootDir, "Cargo.toml", VerusVCSerializer.genSysProofCargoToml(crateName, libCrates, store))
+      // the D-Inv premises call data_inv's predicates
+      val proofDeps: ISZ[String] =
+        if (dInv.fields.nonEmpty) GumboRustDataInv.crateName +: libCrates
+        else libCrates
+      add(rootDir, "Cargo.toml", VerusVCSerializer.genSysProofCargoToml(crateName, proofDeps, store))
       // the toolchain file has no do-not-edit header (it is a shared template), so it
       // is emitted overwrite = F like the other generated crates' toolchain files
       resources = resources :+ ResourceUtil.createResource(
         path = s"$rootDir/rust-toolchain.toml",
         content = RustUtil.defaultRustToolChainToml(store),
         overwrite = F)
-      add(rootDir, "src/lib.rs", VerusVCSerializer.genLibRs(composition.id, propertyModIds, trusted.nonEmpty))
+      add(rootDir, "src/lib.rs", VerusVCSerializer.genLibRs(composition.id, propertyModIds, emitTrusted))
       add(rootDir, "src/system_state.rs", VerusVCSerializer.genSystemStateRs(ssm, tp))
       add(rootDir, "src/contracts.rs", VerusVCSerializer.genContractsRs(contracts))
       add(rootDir, "src/assertions.rs", VerusVCSerializer.genSysFnsRs(sysFns))
@@ -178,7 +194,7 @@ import org.sireum.message.Reporter
         case Some(ws) if ws.witnesses.nonEmpty => ISZ("data", GumboRustDataInv.crateName)
         case _ => ISZ()
       }
-      add(rootDir, "Makefile", VerusVCSerializer.genSysProofMakefile(crateName, propertyVcModules, trusted, witnessCrates))
+      add(rootDir, "Makefile", VerusVCSerializer.genSysProofMakefile(crateName, propertyVcModules, trusted, dInv.trusted, witnessCrates))
 
       reporter.info(None(), name,
         s"Generated $totalVCs system VCs (${propertyModIds.size} properties) in $rootDir")
