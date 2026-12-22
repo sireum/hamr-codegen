@@ -5,12 +5,14 @@ import org.sireum._
 import org.sireum.hamr.codegen.common.CommonUtil.Store
 import org.sireum.hamr.codegen.common.plugin.Plugin
 import org.sireum.hamr.codegen.common.properties.{OsateProperties, PropertyUtil}
-import org.sireum.hamr.codegen.common.symbols.{AadlEventDataPort, AadlEventPort, AadlSubprogramAccess, AadlSubprogramGroupAccess, AadlThread, AnnexClauseInfo, BTSAnnexInfo, GclAnnexClauseInfo, SymbolTable}
+import org.sireum.hamr.codegen.common.symbols.{AadlDataPort, AadlEventDataPort, AadlEventPort, AadlSubprogramAccess, AadlSubprogramGroupAccess, AadlThread, AnnexClauseInfo, BTSAnnexInfo, GclAnnexClauseInfo, SymbolTable}
 import org.sireum.hamr.codegen.common.types.{AadlTypes, ArrayType}
 import org.sireum.hamr.codegen.common.util.HamrCli
+import org.sireum.hamr.codegen.common.util.HamrCli.CodegenNodesCodeLanguage
 import org.sireum.hamr.ir
 import org.sireum.hamr.ir.{Aadl, Direction}
 import org.sireum.message.Reporter
+import org.sireum.ops.ISZOps
 
 object RosLinter {
   def lint(model: Aadl, options: HamrCli.CodegenOption,
@@ -31,6 +33,8 @@ object RosLinter {
 
     checkQueueSize(symbolTable, reporter)
     checkHybridThreads(options, symbolTable, reporter)
+    checkDispatchTriggers(symbolTable = symbolTable,
+      honoured = options.strictAadlMode && options.ros2NodesLanguage == CodegenNodesCodeLanguage.Cpp, reporter = reporter)
 
     return !reporter.hasError
   }
@@ -49,6 +53,47 @@ object RosLinter {
   // Note that reporting this as an error anywhere further downstream would not actually stop
   // generation: Ros2Codegen's only hasError gate precedes the per-thread checks.  Here the gate
   // is this function's own return value.
+  // Dispatch_Trigger on a ROS 2 node.  Strict C++ nodes honour it (Generator.dispatchTriggers: a trigger's arrival
+  // starts a dispatch; another event port's arrival waits for one), so a value that names nothing a sporadic
+  // thread can dispatch on is reported (as a warning: the generator ignores it), and a trigger set that names no in
+  // event port at all is an ERROR: such a thread would never dispatch.  The values are matched by their last name, as
+  // Generator.dispatchTriggers and arsit (Util.getDispatchTriggers) match them.  Lax and Python nodes dispatch on
+  // every event port's arrival, Dispatch_Trigger or not (honoured = F): a warning says so.  micro-ROS threads are
+  // not this check's.
+  def checkDispatchTriggers(symbolTable: SymbolTable, honoured: B, reporter: Reporter): Unit = {
+    for (thread <- symbolTable.getThreads() if !RosUtil.isPlatformProvidedComponent(thread) && !RosUtil.isMicroRos(thread) &&
+      PropertyUtil.hasProperty(thread.component.properties, OsateProperties.THREAD_PROPERTIES__DISPATCH_TRIGGER)) {
+      val inEvents: ISZ[String] =
+        for (p <- thread.getPorts() if p.direction == Direction.In && !p.isInstanceOf[AadlDataPort] &&
+          !RosUtil.isInfrastructureRealized(p)) yield p.identifier
+      var named: ISZ[String] = ISZ()
+      for (v <- PropertyUtil.getPropertyValues(thread.component.properties, OsateProperties.THREAD_PROPERTIES__DISPATCH_TRIGGER)) {
+        v match {
+          case rp: ir.ReferenceProp =>
+            val n: String = rp.value.name(rp.value.name.size - 1)
+            if (ISZOps(inEvents).contains(n)) {
+              named = named :+ n
+            } else {
+              reporter.warn(thread.component.identifier.pos, Ros2Codegen.toolName,
+                s"${thread.identifier}'s Dispatch_Trigger names ${n}, which is not an in event or event data port of the thread; it is ignored")
+            }
+          case _ =>
+            reporter.warn(thread.component.identifier.pos, Ros2Codegen.toolName,
+              s"${thread.identifier}'s Dispatch_Trigger has a value that is not a port reference; it is ignored")
+        }
+      }
+      if (!honoured) {
+        reporter.warn(thread.component.identifier.pos, Ros2Codegen.toolName,
+          s"${thread.identifier} has a Dispatch_Trigger, which only strict C++ ROS 2 nodes honour; this node dispatches on every in event port")
+      } else if (thread.isSporadic() && named.isEmpty) {
+        reporter.error(thread.component.identifier.pos, Ros2Codegen.toolName,
+          st"""${thread.identifier}'s Dispatch_Trigger names none of its in event or event data ports, so the sporadic
+              |thread would never dispatch: an arrival on a port that is not a trigger only waits for a trigger's
+              |dispatch.  Name at least one in event port, or remove the property.""".render)
+      }
+    }
+  }
+
   def checkQueueSize(symbolTable: SymbolTable, reporter: Reporter): Unit = {
     for (thread <- symbolTable.getThreads() if !RosUtil.isPlatformProvidedComponent(thread);
          p <- thread.getPorts() if p.direction == Direction.In && !RosUtil.isInfrastructureRealized(p)) {

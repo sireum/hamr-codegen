@@ -46,7 +46,8 @@ object Generator {
   val dispatch_mutex_name: String = "dispatch_mutex_"
   // Lax C++ nodes: guards the <port>_msg_holder pointers, which a subscription handler and
   // init_<port> store and get_<port> reads, possibly on different executor threads (the callback
-  // group is Reentrant).  It protects the pointer, not the message it points to.
+  // group is Reentrant).  It protects the pointer, not the message it points to.  A lax periodic
+  // node's event hand-over (timeTriggeredCaller taking a dispatch's events) holds it too.
   val holder_mutex_name: String = "holder_mutex_"
 
   // Size of the shared MESSAGE_TO_STRING scratch buffer.  The bound has to appear in the extern
@@ -1897,10 +1898,11 @@ object Generator {
 
   // A strict in port's subscription callback: the arrival is staged (stage_<port>) under state_mutex_ -- the
   // write side of the race ThreadSanitizer caught: receiveInputs reads the same infrastructure queues from a
-  // dispatch -- and, for an event port of a sporadic thread, the port's production dispatch (dispatch_<port>)
-  // runs on a detached thread of its own (HAMR_HOOK_SPAWN: hamr_ros2_support.hpp).  Data ports, and every port
-  // of a periodic thread, are only staged.
-  def genCppMessageAcceptor(inPort: AadlPort, nodeName: String, isSporadic: B, portType: String): ST = {
+  // dispatch -- and, for a dispatch trigger of a sporadic thread (spawnsDispatch), the port's production
+  // dispatch (dispatch_<port>) runs on a detached thread of its own (HAMR_HOOK_SPAWN: hamr_ros2_support.hpp).
+  // Data ports, a sporadic thread's other event ports (their events wait for a trigger's dispatch) and every
+  // port of a periodic thread are only staged.
+  def genCppMessageAcceptor(inPort: AadlPort, nodeName: String, spawnsDispatch: B, portType: String): ST = {
     val handlerName = inPort.identifier
     val stage: ST =
       st"""{
@@ -1909,7 +1911,7 @@ object Generator {
           |    HAMR_HOOK("ACCEPT", "${handlerName}", msg);
           |}"""
     val handler: ST =
-      if (!isSporadic || inPort.isInstanceOf[AadlDataPort]) stage
+      if (!spawnsDispatch) stage
       else
         st"""${stage}
             |// A detached thread per arrival, running the port's dispatch (a member, not a macro argument)
@@ -2405,16 +2407,25 @@ object Generator {
     return subscriptionHandlerHeader
   }
 
-  // Lax mode: stores the latest message.  The holder is a std::shared_ptr shared with get_<port>,
-  // which may run concurrently on another executor thread, so both take holder_mutex_.
-  def genCppSubscriptionHandlerPeriodic(inPort: AadlPort, nodeName: String, portType: String): ST = {
+  // A lax input's subscription callback: the message is held for get_<port> under holder_mutex_ (the holder is a
+  // std::shared_ptr shared with get_<port>, which may run concurrently on another executor thread).  An event
+  // port of a periodic node (handOver) is held for timeTriggeredCaller's hand-over, which takes it under the same
+  // lock.
+  def genCppSubscriptionHandlerPeriodic(inPort: AadlPort, nodeName: String, portType: String, handOver: B): ST = {
     val handlerName = inPort.identifier
 
+    val lock: ST =
+      if (handOver)
+        st"""// Held for the next dispatch: timeTriggeredCaller takes it under the same lock
+            |std::lock_guard<std::mutex> lock(${holder_mutex_name});
+            |"""
+      else
+        st"""std::lock_guard<std::mutex> lock(${holder_mutex_name});
+            |"""
     val subscriptionHandlerHeader: ST =
       st"""void ${nodeName}::handle_${handlerName}(const ${portType}::SharedPtr msg)
           |{
-          |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
-          |    ${handlerName}_msg_holder = msg;
+          |    ${lock}${handlerName}_msg_holder = msg;
           |    HAMR_HOOK("ACCEPT", "${handlerName}", msg);
           |}
         """
@@ -2463,22 +2474,39 @@ object Generator {
     return outMsgQueue
   }
 
+  // A lax getter's declaration.  An event port with a getter belongs to a periodic node (timeTriggeredCaller's
+  // hand-over).
   def genCppGetSubscriptionMessageHeader(inPort: AadlPort, portType: String): ST = {
     val portName = inPort.identifier
 
     val subscriptionMessageHeader: ST =
-      st"${portType}::SharedPtr get_${portName}();"
+      if (inPort.isInstanceOf[AadlDataPort]) st"${portType}::SharedPtr get_${portName}();"
+      else
+        st"""// ${portName}: the event that arrived since the previous period, or nullptr (an event is seen by one period
+            |// only); for timeTriggered (the dispatch) only
+            |${portType}::SharedPtr get_${portName}();"""
     return subscriptionMessageHeader
   }
 
+  // A strict getter's declaration (its has_ follows)
   def genCppGetApplicationInValueHeader(inPort: AadlPort, portType: String): ST = {
     val portName = inPort.identifier
 
     val subscriptionMessageHeader: ST =
-      st"${portType} get_${portName}();"
+      if (inPort.isInstanceOf[AadlDataPort]) st"${portType} get_${portName}();"
+      else
+        st"""// ${portName}: the event of this dispatch (a periodic node sees an event in one period only); check
+            |// has_${portName}() first: get_ of an absent event logs an error and returns a default
+            |${portType} get_${portName}();"""
     return subscriptionMessageHeader
   }
 
+  @strictpure def genCppHasApplicationInValueHeader(inPort: AadlPort): ST =
+    st"bool has_${inPort.identifier}();"
+
+  // get_<port> reads the dispatch's frozen value (the application queue).  An event port holds one only when an
+  // event arrived for this dispatch (has_<port>); reading an absent value logs an error and returns a
+  // default-constructed message.
   def genCppGetApplicationInValue(inPort: AadlPort, nodeName: String, portType: String): ST = {
     val portName = inPort.identifier
 
@@ -2487,8 +2515,21 @@ object Generator {
           |    // Called from the compute entry point, which runs without state_mutex_ held.
           |    std::lock_guard<std::mutex> lock(${state_mutex_name});
           |    HAMR_HOOK("GET", "${portName}", applicationIn_${portName});
+          |    if (applicationIn_${portName}.empty()) {
+          |        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
+          |            "get_${portName}: port ${portName} holds no value for this dispatch (see has_${portName}); returning a default");
+          |        return ${portType}();
+          |    }
           |    MsgType msg = applicationIn_${portName}.front();
           |    return std::get<${portType}>(msg);
+          |}
+          |
+          |bool ${nodeName}::has_${portName}() {
+          |    // Called from the compute entry point, which runs without state_mutex_ held.
+          |    std::lock_guard<std::mutex> lock(${state_mutex_name});
+          |    const bool has = !applicationIn_${portName}.empty();
+          |    HAMR_HOOK("HAS", "${portName}", has);
+          |    return has;
           |}
         """
     return subscriptionMessageHeader
@@ -2566,17 +2607,19 @@ object Generator {
     return method
   }
 
-  // Lax mode: returns a copy of the holder (the caller then shares ownership of the message), taken
-  // under holder_mutex_ because a subscription handler may be storing a new message concurrently.
-  // Every caller gets the same message object, so user code must treat it as read-only.
-  def genCppGetSubscriptionMessage(inPort: AadlPort, nodeName: String, portType: String): ST = {
+  // A lax getter, under holder_mutex_ (a subscription handler may be storing a new message concurrently): a copy of
+  // the holder, whose message every caller shares, so user code must treat it as read-only.  An event port of a
+  // periodic node (handOver) returns the event timeTriggeredCaller took for this dispatch (nullptr when none
+  // arrived), not the holder, which an arrival during the dispatch replaces.
+  def genCppGetSubscriptionMessage(inPort: AadlPort, nodeName: String, portType: String, handOver: B): ST = {
     val portName = inPort.identifier
+    val source: String = if (handOver) s"${portName}_taken" else s"${portName}_msg_holder"
 
     val subscriptionMessage: ST =
       st"""${portType}::SharedPtr ${nodeName}::get_${portName}() {
           |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
-          |    HAMR_HOOK("GET", "${portName}", ${portName}_msg_holder);
-          |    return ${portName}_msg_holder;
+          |    HAMR_HOOK("GET", "${portName}", ${source});
+          |    return ${source};
           |}
         """
     return subscriptionMessage
@@ -2704,7 +2747,7 @@ object Generator {
 
     val timer: ST =
       st"""periodTimer_ = this->create_wall_timer(std::chrono::nanoseconds(${periodNs}),
-          |    std::bind(&${nodeName}::timeTriggered, this), ${callback_group_name});"""
+          |    std::bind(&${nodeName}::timeTriggeredCaller, this), ${callback_group_name});"""
     return timer
   }
 
@@ -2724,10 +2767,22 @@ object Generator {
   }
 
   // The periodic composition (the timer's callback, and a synchronous operation called with no lock held): one
-  // dispatch at a time; every in port received (events and data alike, as before milestone 2's runtime
-  // fixes); the entry point; the outputs released
-  def genCppTimeTriggeredCaller(nodeName: String, inPorts: ISZ[String]): ST = {
+  // dispatch at a time; every in port received; the entry point; the events consumed (data values persist);
+  // the outputs released
+  def genCppTimeTriggeredCaller(nodeName: String, inPorts: ISZ[String], eventPorts: ISZ[String]): ST = {
     val ports: ISZ[String] = for (p <- inPorts) yield s"InPort::in_${p}"
+    val events: ISZ[String] = for (p <- eventPorts) yield s"InPort::in_${p}"
+    val consume: ST =
+      if (events.isEmpty) st""
+      else
+        st"""{
+            |    // The period's events are consumed: an event is seen by one period only
+            |    std::lock_guard<std::mutex> lock(${state_mutex_name});
+            |    clearEvents({${(events, ", ")}});
+            |    HAMR_HOOK("CLEAR", "tick", hamr_hook_queues());
+            |}
+            |
+            |"""
     val timeTriggered: ST =
       st"""void ${nodeName}::timeTriggeredCaller() {
           |    // One dispatch at a time: the callback group is Reentrant, so a period shorter than
@@ -2745,11 +2800,52 @@ object Generator {
           |
           |    invoke_timeTriggered();
           |
-          |    sendOutputs();
+          |    ${consume}sendOutputs();
           |    HAMR_HOOK("DISPATCH_END", "tick");
           |}
         """
     return timeTriggered
+  }
+
+  // A lax periodic node's timer callback.  The callback group is Reentrant, so a tick can come while the previous
+  // dispatch still runs: one dispatch at a time, without blocking (a tick that finds one running is skipped and
+  // logged, so it never replaces the events the running dispatch reads).  The hand-over: every held event is
+  // taken (moved out of its holder) under holder_mutex_ at the start; get_<event port> reads the taken copy;
+  // an event arriving during the dispatch stays held for the next one.  Data holders are read as they are.
+  def genCppTimeTriggeredCallerLax(nodeName: String, eventPorts: ISZ[String]): ST = {
+    val takes: ISZ[ST] = for (p <- eventPorts) yield st"${p}_taken = std::move(${p}_msg_holder);"
+    val drops: ISZ[ST] = for (p <- eventPorts) yield st"${p}_taken.reset();"
+    val handOver: ST =
+      if (eventPorts.isEmpty) st""
+      else
+        st"""{
+            |    // The hand-over (a moved-from holder is empty)
+            |    std::lock_guard<std::mutex> lock(${holder_mutex_name});
+            |    ${(takes, "\n")}
+            |}
+            |"""
+    val drop: ST =
+      if (eventPorts.isEmpty) st""
+      else
+        st"""// The taken events are this dispatch's only
+            |${(drops, "\n")}
+            |"""
+    return st"""void ${nodeName}::timeTriggeredCaller() {
+               |    HAMR_HOOK("DISPATCH_ATTEMPT", "tick");
+               |    std::unique_lock<std::mutex> dispatch(${dispatch_mutex_name}, std::try_to_lock);
+               |    if (!dispatch.owns_lock()) {
+               |        HAMR_HOOK("SKIP_TICK");
+               |        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
+               |            "timeTriggered is still running: this period's dispatch is skipped");
+               |        return;
+               |    }
+               |    HAMR_HOOK("DISPATCH_BEGIN", "tick");
+               |    ${handOver}HAMR_HOOK("PRE", "tick");
+               |    timeTriggered();
+               |    HAMR_HOOK("POST", "tick");
+               |    ${drop}HAMR_HOOK("DISPATCH_END", "tick");
+               |}
+               |"""
   }
 
   // The outPortTupleVector is a vector of tuples, each tuple containing pointers to the port's out application queue,
@@ -2776,7 +2872,7 @@ object Generator {
   }
 
   // The inPortTupleVector is a vector of tuples, each tuple containing pointers to the port's in infrastructure queue and
-  // in application queue.  It only holds tuples of data ports (or all ports, for periodic components).
+  // in application queue.  It only holds tuples of data ports.
   def genCppInDataPortTupleVectorHeader(): ST = {
     val vector: ST =
       st"std::vector<std::tuple<std::queue<MsgType>*, std::queue<MsgType>*>> inDataPortTupleVector;"
@@ -2841,22 +2937,22 @@ object Generator {
     val sporadicOps: ST =
       if (isSporadic(component)) {
         val invokes: ISZ[ST] = for (p <- events) yield st"void invoke_${p.identifier}();"
-        val dispatches: ISZ[ST] = for (p <- events) yield st"void dispatch_${p.identifier}();"
+        val dispatches: ISZ[ST] = for (p <- dispatchTriggers(component)) yield st"void dispatch_${p.identifier}();"
         st"""// The frozen dispatch triggers (receiveInputs moved their events to the application queues), in ART's
             |// dispatch order: ports with an Urgency first, higher urgency first; then the frozen events' arrival
             |// numbers.  The triggers are the model's Dispatch_Trigger ports, or every event in port when it names
-            |// none; the production dispatch (dispatch_<port>, per arrival) does not consult them.
+            |// none.
             |std::vector<InPort> pendingTriggers();
             |
-            |// The entry point of an event port, on its held event
+            |// The entry point of an event port, on its held event (production invokes only the triggers')
             |${(invokes, "\n")}
             |void invoke(InPort port);
             |
-            |// The compositions, each a synchronous operation called with no lock held: a port's production
-            |// dispatch (accept_<port> runs it on a thread of its own per arrival, whether or not the port is a
-            |// Dispatch_Trigger), and ART's sporadic dispatch (every waiting event frozen at once, the triggers'
-            |// entry points in pendingTriggers order, one release of the outputs; its name cannot clash with a
-            |// port's dispatch_<port>)
+            |// The compositions, each a synchronous operation called with no lock held: a dispatch trigger's
+            |// production dispatch (accept_<port> runs it on a thread of its own per arrival; the other event
+            |// ports' waiting events are frozen with the trigger's and consumed by it), and ART's sporadic
+            |// dispatch (every waiting event frozen at once, the triggers' entry points in pendingTriggers order,
+            |// one release of the outputs; its name cannot clash with a port's dispatch_<port>)
             |${(dispatches, "\n")}
             |void dispatchArt();"""
       } else {
@@ -2884,10 +2980,9 @@ object Generator {
                |${(stages, "\n")}
                |
                |// Freezes the inputs: every data port's value (inDataPortTupleVector) copied, then the given ports'
-               |// waiting events moved, to the application queues (an event's arrival number frozen with it);
+               |// waiting values moved, to the application queues (an event's arrival number frozen with it);
                |// returns the given ports whose application queue then holds a value.  A periodic node passes
-               |// every in port, data ports too, and its data vector holds every in port (as before milestone 2's
-               |// runtime fixes).
+               |// every in port, data ports too.
                |std::vector<InPort> receiveInputs(const std::vector<InPort>& ports);
                |
                |// Consumes the given ports' frozen values (meant for event ports)
@@ -2930,30 +3025,37 @@ object Generator {
         |}"""
   }
 
-  // An event port's operations: invoke_<port> and the production dispatch_<port>
-  def genCppEventPortOperations(nodeName: String, p: AadlPort): ST = {
+  // An event port's operations: invoke_<port> and, for a dispatch trigger, the production dispatch_<port>, which
+  // also freezes the waiting events of the event ports that are not triggers (others) and consumes them
+  def genCppEventPortOperations(nodeName: String, p: AadlPort, isTrigger: B, others: ISZ[AadlPort]): ST = {
     val n = p.identifier
-    return st"""// The entry point of event port ${n} on its held event.  The caller holds ${dispatch_mutex_name}, not
-        |// ${state_mutex_name}: the entry point is user code and calls put_<port>/get_<port>, which take that
-        |// lock themselves.  The event stays held until clearEvents, because get_<port> reads it from there.
-        |void ${nodeName}::invoke_${n}() {
-        |    MsgType held;
-        |    {
-        |        std::lock_guard<std::mutex> lock(${state_mutex_name});
-        |        if (applicationIn_${n}.empty()) {
-        |            LOG_ERROR("invoke_${n}: no event held on port ${n}");
-        |            return;
-        |        }
-        |        held = applicationIn_${n}.front();
-        |    }
-        |    HAMR_HOOK("PRE", "${n}");
-        |    handle_${n}_base(held);
-        |    HAMR_HOOK("POST", "${n}");
-        |}
-        |
-        |// The production dispatch of event port ${n}: one dispatch at a time (${dispatch_mutex_name}); the
-        |// port's event and every data port's value frozen; an early exit when an earlier dispatch took the
-        |// event; the entry point; the event consumed; the outputs released.
+    val invoke: ST = genCppInvokeEventPort(nodeName, p)
+    if (!isTrigger) {
+      return invoke
+    }
+    val otherList: ISZ[String] = for (o <- others) yield s"InPort::in_${o.identifier}"
+    val acquire: ST =
+      if (others.isEmpty) st"held = receiveInputs({InPort::in_${n}});"
+      else
+        st"""held = receiveInputs({InPort::in_${n}});
+            |if (!held.empty()) {
+            |    // The other event ports (not dispatch triggers) wait for a trigger: their events are frozen with
+            |    // this one and consumed by this dispatch
+            |    const std::vector<InPort> others = receiveInputs({${(otherList, ", ")}});
+            |    held.insert(held.end(), others.begin(), others.end());
+            |}"""
+    val doc: ST =
+      if (others.isEmpty)
+        st"""// The production dispatch of event port ${n}: one dispatch at a time (${dispatch_mutex_name}); the
+            |// port's event and every data port's value frozen; an early exit when an earlier dispatch took
+            |// the event; the entry point; the frozen events consumed; the outputs released."""
+      else
+        st"""// The production dispatch of event port ${n}: one dispatch at a time (${dispatch_mutex_name}); the
+            |// port's event, the other event ports' waiting events and every data port's value frozen; an
+            |// early exit when an earlier dispatch took the event; the entry point; the frozen events
+            |// consumed; the outputs released."""
+    return st"""${invoke}
+        |${doc}
         |void ${nodeName}::dispatch_${n}() {
         |    // One dispatch at a time.  This is what the old single mutex_ achieved by being
         |    // held for the whole dispatch; it is kept separate so that the state lock can be
@@ -2962,10 +3064,11 @@ object Generator {
         |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
         |    HAMR_HOOK("DISPATCH_BEGIN", "${n}");
         |
+        |    std::vector<InPort> held;
         |    {
         |        std::lock_guard<std::mutex> lock(${state_mutex_name});
         |        HAMR_HOOK("ACQUIRE_BEFORE", "${n}", hamr_hook_queues());
-        |        const std::vector<InPort> held = receiveInputs({InPort::in_${n}});
+        |        ${acquire}
         |        HAMR_HOOK("ACQUIRE_AFTER", "${n}", hamr_hook_queues());
         |        if (held.empty()) {
         |            HAMR_HOOK("EARLY_EXIT", "${n}");
@@ -2977,7 +3080,7 @@ object Generator {
         |
         |    {
         |        std::lock_guard<std::mutex> lock(${state_mutex_name});
-        |        clearEvents({InPort::in_${n}});
+        |        clearEvents(held);
         |        HAMR_HOOK("CLEAR", "${n}", hamr_hook_queues());
         |    }
         |
@@ -2986,6 +3089,95 @@ object Generator {
         |}
         |"""
   }
+
+  // An event port's invoke_<port>
+  @strictpure def genCppInvokeEventPort(nodeName: String, p: AadlPort): ST =
+    st"""// The entry point of event port ${p.identifier} on its held event.  The caller holds ${dispatch_mutex_name}, not
+        |// ${state_mutex_name}: the entry point is user code and calls put_<port>/get_<port>, which take that
+        |// lock themselves.  The event stays held until clearEvents, because get_<port> reads it from there.
+        |void ${nodeName}::invoke_${p.identifier}() {
+        |    MsgType held;
+        |    {
+        |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+        |        if (applicationIn_${p.identifier}.empty()) {
+        |            LOG_ERROR("invoke_${p.identifier}: no event held on port ${p.identifier}");
+        |            return;
+        |        }
+        |        held = applicationIn_${p.identifier}.front();
+        |    }
+        |    HAMR_HOOK("PRE", "${p.identifier}");
+        |    handle_${p.identifier}_base(held);
+        |    HAMR_HOOK("POST", "${p.identifier}");
+        |}
+        |"""
+
+  // P3-10 of the 2c review: the release must precede the first dispatch, whose sendOutputs would otherwise merge the
+  // initialization outputs into its own release
+  @strictpure def genCppCompleteInitializationHeader(): ST =
+    st"""// Releases the initialization entry point's outputs, as ART does after initialize.  The regenerated runner
+        |// calls it once, after construction and before spinning (a later call does nothing); a custom main must
+        |// call it before the node's first dispatch.  Delivery is volatile: a subscriber in another process that
+        |// has not been discovered yet misses the release.
+        |void completeInitialization();
+        |
+        |// Waits, at most timeout, until the publishers of every out port holding an initialization output have
+        |// matched the model's subscribers (one per topic; with inverted topic bindings, the port's connection
+        |// count), so that completeInitialization's volatile release reaches them; false on timeout.  The
+        |// regenerated runner calls it just before completeInitialization.
+        |bool awaitInitializationSubscribers(std::chrono::milliseconds timeout);"""
+
+  // An out port holding an initialization output whose publishers have not all matched their subscribers yet
+  def genCppPendingUnmatched(port: String, pubs: ISZ[(String, Z)]): ST = {
+    val unmatched: ISZ[ST] = for (pub <- pubs) yield st"${pub._1}->get_subscription_count() < ${pub._2}u"
+    return st"(pending_${port} && (${(unmatched, " || ")}))"
+  }
+
+  def genCppAwaitInitializationSubscribers(nodeName: String, waits: ISZ[(String, ISZ[(String, Z)])]): ST = {
+    val connected: ISZ[(String, ISZ[(String, Z)])] = for (w <- waits if w._2.nonEmpty) yield w
+    if (connected.isEmpty) {
+      return st"""bool ${nodeName}::awaitInitializationSubscribers(std::chrono::milliseconds timeout) {
+                 |    (void) timeout;  // no out port has a subscriber in the model
+                 |    return true;
+                 |}
+                 |"""
+    }
+    val pendingVars: ISZ[ST] = for (w <- connected) yield st"bool pending_${w._1} = false;"
+    val pendingSets: ISZ[ST] = for (w <- connected) yield st"pending_${w._1} = !applicationOut_${w._1}.empty();"
+    val conds: ISZ[ST] = for (w <- connected) yield genCppPendingUnmatched(w._1, w._2)
+    return st"""bool ${nodeName}::awaitInitializationSubscribers(std::chrono::milliseconds timeout) {
+               |    // the out ports holding an initialization output (initialize has run; nothing else writes them yet)
+               |    ${(pendingVars, "\n")}
+               |    {
+               |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+               |        ${(pendingSets, "\n")}
+               |    }
+               |    const auto deadline = std::chrono::steady_clock::now() + timeout;
+               |    while (${(conds, " ||\n")}) {
+               |        if (std::chrono::steady_clock::now() >= deadline) {
+               |            return false;
+               |        }
+               |        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+               |    }
+               |    return true;
+               |}
+               |"""
+  }
+
+  @strictpure def genCppCompleteInitialization(nodeName: String): ST =
+    st"""void ${nodeName}::completeInitialization() {
+               |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
+               |    {
+               |        std::lock_guard<std::mutex> lock(${state_mutex_name});
+               |        if (initializationCompleted_) {
+               |            LOG_WARN("completeInitialization: already called; nothing is released");
+               |            return;
+               |        }
+               |        initializationCompleted_ = true;
+               |    }
+               |    HAMR_HOOK("INIT_DONE");
+               |    sendOutputs();
+               |}
+               |"""
 
   def genCppDispatchOperations(component: AadlThread, nodeName: String): ST = {
     val inPorts = strictInPorts(component)
@@ -3053,7 +3245,11 @@ object Generator {
     val invokeCases: ISZ[ST] = for (p <- events) yield
       st"case InPort::in_${p.identifier}: invoke_${p.identifier}(); return;"
     val dataCases: ISZ[ST] = for (p <- inPorts if p.isInstanceOf[AadlDataPort]) yield st"case InPort::in_${p.identifier}:"
-    val perPort: ISZ[ST] = for (p <- events) yield genCppEventPortOperations(nodeName, p)
+    val triggerNames: ISZ[String] = for (t <- triggers) yield t.identifier
+    val others: ISZ[AadlPort] = for (e <- events if !ISZOps(triggerNames).contains(e.identifier)) yield e
+    val perPort: ISZ[ST] = for (p <- events) yield
+      genCppEventPortOperations(nodeName = nodeName, p = p, isTrigger = ISZOps(triggerNames).contains(p.identifier),
+        others = others)
     return st"""${common}
                |std::vector<${nodeName}::InPort> ${nodeName}::pendingTriggers() {
                |    // (port, whether it has an Urgency, the urgency, arrival number) of each trigger holding a frozen event
@@ -3087,10 +3283,10 @@ object Generator {
                |    }
                |}
                |
-               |// ART's sporadic dispatch (a test's; production runs dispatch_<port> per arrival, for every event
-               |// port, Dispatch_Trigger or not): every event port's waiting event and every data port's value frozen
-               |// at once; the dispatch triggers' entry points in pendingTriggers order (a non-trigger's event is
-               |// frozen and consumed without one); one release.
+               |// ART's sporadic dispatch (a test's; production runs a trigger's dispatch_<port> per arrival): every
+               |// event port's waiting event and every data port's value frozen at once; the dispatch triggers' entry
+               |// points in pendingTriggers order (a non-trigger's event is frozen and consumed without one); one
+               |// release.
                |void ${nodeName}::dispatchArt() {
                |    HAMR_HOOK("DISPATCH_ATTEMPT", "art");
                |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
@@ -3147,6 +3343,9 @@ object Generator {
     var msgTypes: ISZ[String] = IS()
     var dataPortInitializerHeaders: ISZ[ST] = IS()
     var msgToStringMacro: ST = st""
+    // a lax periodic node's taken events (timeTriggeredCaller's hand-over)
+    var laxTakenVars: ISZ[ST] = IS()
+    val triggerNames: ISZ[String] = for (t <- dispatchTriggers(component)) yield t.identifier
 
     for (p <- generatedPorts(component)) {
       val portDatatype: String = genPortDatatype(p, packageName, datatypeMap, reporter)
@@ -3185,8 +3384,10 @@ object Generator {
             subscriptionHandlerHeaders = subscriptionHandlerHeaders :+
               genCppSubscriptionHandlerBaseSporadicHeader(p)
           }
-          else {
+          // a getter for every in port but a sporadic node's dispatch triggers (their handlers get the event)
+          if (p.isInstanceOf[AadlDataPort] || !isSporadic(component) || !ISZOps(triggerNames).contains(p.identifier)) {
             subscriptionMessageGetterHeaders = subscriptionMessageGetterHeaders :+ genCppGetApplicationInValueHeader(p, portDatatype)
+            subscriptionMessageGetterHeaders = subscriptionMessageGetterHeaders :+ genCppHasApplicationInValueHeader(p)
           }
         }
         else {
@@ -3241,6 +3442,9 @@ object Generator {
             inMsgVars = inMsgVars :+ genCppSubscriptionMessageVar(p, portDatatype)
             hasMsgHolders = T
             subscriptionMessageGetterHeaders = subscriptionMessageGetterHeaders :+ genCppGetSubscriptionMessageHeader(p, portDatatype)
+            if (!isSporadic(component) && !p.isInstanceOf[AadlDataPort]) {
+              laxTakenVars = laxTakenVars :+ st"${portDatatype}::SharedPtr ${p.identifier}_taken;  // the event this dispatch took"
+            }
           }
         }
         else {
@@ -3281,11 +3485,14 @@ object Generator {
             |#include <mutex>
             |#include <utility>
             |#include <algorithm>
-            |#include <cstdint>"""
-    } else if (hasMsgHolders) {
+            |#include <cstdint>
+            |#include <chrono>
+            |#include <thread>"""
+    } else if (hasMsgHolders || !isSporadic(component)) {
       stdIncludes =
         st"""${stdIncludes}
-            |#include <mutex>"""
+            |#include <mutex>
+            |#include <utility>"""
     }
 
     val enumConverterInclude: ST = if (hasEnumConverter) st"""#include "${packageName}/base_headers/enum_converter.hpp"""" else st""
@@ -3360,6 +3567,14 @@ object Generator {
         st"""${fileBody}
             |    // Methods to be used to set initial values for data ports
             |    ${(dataPortInitializerHeaders, "\n")}
+          """
+    }
+
+    if (strictAADLMode) {
+      fileBody =
+        st"""${fileBody}
+            |public:
+            |    ${genCppCompleteInitializationHeader()}
           """
     }
 
@@ -3466,6 +3681,21 @@ object Generator {
           st"""${fileBody}
               |    ${genCppTimeTriggeredCallerHeader()}
           """
+      } else {
+        val holderLock: ST =
+          if (laxTakenVars.isEmpty) st""
+          else
+            st"""// Guards the event holders: a subscription sets one, timeTriggeredCaller takes them all
+                |std::mutex ${holder_mutex_name};
+                |${(laxTakenVars, "\n")}
+                |"""
+        fileBody =
+          st"""${fileBody}
+              |    // The timer's callback: one dispatch at a time (a tick that finds one running is skipped), the
+              |    // held events handed over to it
+              |    ${genCppTimeTriggeredCallerHeader()}
+              |    ${holderLock}std::mutex ${dispatch_mutex_name};
+          """
       }
     }
 
@@ -3481,6 +3711,9 @@ object Generator {
             |    // group is Reentrant, so without this two arrivals on the same port could run the
             |    // entry point concurrently.
             |    std::mutex ${dispatch_mutex_name};
+            |
+            |    // Set by completeInitialization (under state_mutex_)
+            |    bool initializationCompleted_ = false;
             |
             |    // Used by receiveInputs
             |    ${genCppInDataPortTupleVectorHeader()}"""
@@ -3534,6 +3767,13 @@ object Generator {
     var strictPutMsgMethods: ISZ[ST] = IS()
     var strictSubscriptionMessageAcceptorMethods: ISZ[ST] = IS()
     var strictSubscriptionHandlerBaseMethods: ISZ[ST] = IS()
+    var inDataPortNames: ISZ[String] = IS()
+    var inEventPortNames: ISZ[String] = IS()
+    // a lax periodic node's event ports (timeTriggeredCaller's hand-over)
+    var laxEventPortNames: ISZ[String] = IS()
+    val triggerNames: ISZ[String] = for (t <- dispatchTriggers(component)) yield t.identifier
+    // strict: each out port's publishers and how many subscribers the model gives each (awaitInitializationSubscribers)
+    var initWaits: ISZ[(String, ISZ[(String, Z)])] = IS()
 
     var hasInPorts = F
     for (p <- generatedPorts(component)) {
@@ -3563,16 +3803,23 @@ object Generator {
               genCppTopicSubscriptionStrict(p, nodeName, portDatatype, getPortNames(IS(p.path.toISZ)))
           }
 
+          val isEvent: B = !p.isInstanceOf[AadlDataPort]
+          val isTrigger: B = isSporadic(component) && isEvent && ISZOps(triggerNames).contains(p.identifier)
           strictSubscriptionMessageAcceptorMethods = strictSubscriptionMessageAcceptorMethods :+
-            genCppMessageAcceptor(p, nodeName, isSporadic(component), portDatatype)
+            genCppMessageAcceptor(inPort = p, nodeName = nodeName, spawnsDispatch = isTrigger, portType = portDatatype)
 
-          if (!isSporadic(component) || p.isInstanceOf[AadlDataPort]) {
-            inPortNames = inPortNames :+ p.identifier
-            subscriptionMessageGetters = subscriptionMessageGetters :+ genCppGetApplicationInValue(p, nodeName, portDatatype)
+          inPortNames = inPortNames :+ p.identifier
+          if (isEvent) {
+            inEventPortNames = inEventPortNames :+ p.identifier
+          } else {
+            inDataPortNames = inDataPortNames :+ p.identifier
           }
-          else {
+          if (isSporadic(component) && isEvent) {
             strictSubscriptionHandlerBaseMethods = strictSubscriptionHandlerBaseMethods :+
               genCppSubscriptionHandlerBaseSporadic(p, nodeName, portDatatype)
+          }
+          if (!isTrigger) {
+            subscriptionMessageGetters = subscriptionMessageGetters :+ genCppGetApplicationInValue(p, nodeName, portDatatype)
           }
 
           hasInPorts = T
@@ -3600,6 +3847,7 @@ object Generator {
             }
           }
           strictPutMsgMethods = strictPutMsgMethods :+ genCppPutMsgMethodStrict(p, nodeName, portDatatype)
+          initWaits = initWaits :+ ((p.identifier, initializationSubscribers(p, connectionMap, invertTopicBinding)))
         }
       }
       else {
@@ -3630,9 +3878,14 @@ object Generator {
             eventPortHandlers = eventPortHandlers :+ genCppEventPortHandler(p, nodeName, portDatatype)
           }
           if (!component.dispatchesOnArrival() || p.isInstanceOf[AadlDataPort]) {
+            val handOver: B = !component.dispatchesOnArrival() && !p.isInstanceOf[AadlDataPort]
+            if (handOver) {
+              laxEventPortNames = laxEventPortNames :+ p.identifier
+            }
             subscriberMethods = subscriberMethods :+
-              genCppSubscriptionHandlerPeriodic(p, nodeName, portDatatype)
-            subscriptionMessageGetters = subscriptionMessageGetters :+ genCppGetSubscriptionMessage(p, nodeName, portDatatype)
+              genCppSubscriptionHandlerPeriodic(inPort = p, nodeName = nodeName, portType = portDatatype, handOver = handOver)
+            subscriptionMessageGetters = subscriptionMessageGetters :+
+              genCppGetSubscriptionMessage(inPort = p, nodeName = nodeName, portType = portDatatype, handOver = handOver)
           }
           hasInPorts = T
         }
@@ -3703,7 +3956,7 @@ object Generator {
       fileBody =
         st"""${fileBody}
             |    // Used by receiveInputs
-            |    ${genCppInDataPortTupleVector(inPortNames)}"""
+            |    ${genCppInDataPortTupleVector(inDataPortNames)}"""
 
       fileBody =
         st"""${fileBody}
@@ -3777,14 +4030,20 @@ object Generator {
       if (!isSporadic(component)) {
         fileBody =
           st"""${fileBody}
-              |${genCppTimeTriggeredCaller(nodeName, inPortNames)}"""
+              |${genCppTimeTriggeredCaller(nodeName, inPortNames, inEventPortNames)}"""
       }
 
       fileBody =
         st"""${fileBody}
             |${genCppDispatchOperations(component, nodeName)}
+            |${genCppCompleteInitialization(nodeName)}
+            |${genCppAwaitInitializationSubscribers(nodeName, initWaits)}
             |${genCppEnqueue(nodeName)}
             |${genCppSendOutputs(nodeName)}"""
+    }
+
+    if (!strictAADLMode && !isSporadic(component)) {
+      fileBody = st"${fileBody}${genCppTimeTriggeredCallerLax(nodeName, laxEventPortNames)}"
     }
 
     val filePath: ISZ[String] = IS("src", packageName, "src", "base_code", fileName)
@@ -3798,11 +4057,18 @@ object Generator {
     val fileName = genCppNodeSourceHeaderName(nodeName)
 
     var subscriptionHandlers: ISZ[ST] = IS()
+    val triggerNames: ISZ[String] = for (t <- dispatchTriggers(component)) yield t.identifier
     if (component.dispatchesOnArrival()) {
       for (p <- generatedPorts(component)) {
         val portDatatype: String = genPortDatatype(p, packageName, datatypeMap, reporter)
         if (p.direction == Direction.In && !p.isInstanceOf[AadlDataPort]) {
-          if (strictAADLMode) {
+          if (strictAADLMode && !ISZOps(triggerNames).contains(p.identifier)) {
+            subscriptionHandlers = subscriptionHandlers :+
+              st"""// ${p.identifier} is not a Dispatch_Trigger: production never calls this handler; a trigger's handler
+                  |// reads the port's event with get_${p.identifier}() / has_${p.identifier}()
+                  |${genCppSubscriptionHandlerHeaderStrict(p, portDatatype)}"""
+          }
+          else if (strictAADLMode) {
             subscriptionHandlers = subscriptionHandlers :+ genCppSubscriptionHandlerHeaderStrict(p, portDatatype)
           }
           else {
@@ -3897,11 +4163,17 @@ object Generator {
     var subscriptionHandlers: ISZ[ST] = IS()
     if (component.dispatchesOnArrival()) {
       var firstSubscriptionHandler: B = true
+      val triggerNames: ISZ[String] = for (t <- dispatchTriggers(component)) yield t.identifier
 
       for (p <- generatedPorts(component)) {
         val portDatatype: String = genPortDatatype(p, packageName, datatypeMap, reporter)
         if (p.direction == Direction.In && !p.isInstanceOf[AadlDataPort]) {
-          if (strictAADLMode) {
+          if (strictAADLMode && !ISZOps(triggerNames).contains(p.identifier)) {
+            subscriptionHandlers = subscriptionHandlers :+
+              st"""// ${p.identifier} is not a Dispatch_Trigger: production never calls this handler; a trigger's handler
+                  |// reads the port's event with get_${p.identifier}() / has_${p.identifier}()
+                  |${genCppSubscriptionHandlerSporadicStrict(p, nodeName, portDatatype)}"""
+          } else if (strictAADLMode) {
             if (firstSubscriptionHandler) {
               subscriptionHandlers = subscriptionHandlers :+
                 genCppSubscriptionHandlerSporadicStrictWithExamples(p, nodeName, portDatatype, inDataPorts,
@@ -3997,16 +4269,52 @@ object Generator {
     return initializers
   }
 
-  // The node's runner, regenerated on every run: main only (the node's constructor is genCppNodeCtorFile's).
+  // An out port's publishers (the members genCppTopicPublisher creates) with the number of subscribers the model
+  // gives each: none for an unconnected port; with inverted topic bindings one publisher, subscribed by every
+  // connection's destination; otherwise one publisher per topic, each with (at least) one subscriber
+  def initializationSubscribers(p: AadlPort, connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
+                                invertTopicBinding: B): ISZ[(String, Z)] = {
+    // (with inverted topic bindings connectionMap maps an in port to its sources, so the port's destinations are
+    // the entries naming it)
+    val destinations: ISZ[ISZ[String]] =
+      if (invertTopicBinding) for (e <- connectionMap.entries if ISZOps(e._2).contains(p.path.toISZ)) yield e._1
+      else connectionMap.get(p.path).getOrElse(ISZ())
+    val connections: Z = destinations.size
+    if (connections == 0) {
+      return ISZ()
+    }
+    val portName = genPortName(p)
+    val topics: ISZ[String] =
+      if (invertTopicBinding) publisherTopicNames(p, getPortNames(IS(p.path.toISZ)))
+      else publisherTopicNames(p, getPortNames(connectionMap.get(p.path).get))
+    if (topics.size == 1) {
+      return ISZ((s"${portName}_publisher_", if (invertTopicBinding) connections else z"1"))
+    }
+    return for (i <- 1 to topics.size) yield (s"${portName}_publisher_${i}", z"1")
+  }
+
+  // The node's runner, regenerated on every run: main only (the node's constructor is genCppNodeCtorFile's).  A
+  // strict node's initialization outputs are released (completeInitialization) after construction and before the
+  // executor spins.
   //
   // The executor is multi-threaded, except for a Hybrid node, all of whose dispatches are in one mutually
   // exclusive group: more threads could run no more of them, and while a message waits behind a running
   // tick they spin (rclcpp 28.1: 41 % of a core against 1 % with a tick of 10 ms in 20).  What else the
   // node has, its parameter services and groups the user creates, waits for a running dispatch too
   // (doc/HybridDispatch-design.md).
-  def genCppNodeRunnerFile(packageName: String, component: AadlThread): (ISZ[String], ST, B, ISZ[Marker]) = {
+  def genCppNodeRunnerFile(packageName: String, component: AadlThread, strictAADLMode: B): (ISZ[String], ST, B, ISZ[Marker]) = {
     val nodeName = genNodeName(component)
     val fileName = genCppNodeRunnerName(nodeName)
+    val release: ST =
+      if (strictAADLMode)
+        st"""// The initialization entry point's outputs, released before spinning, once the subscribers the model gives
+            |// the ports holding one have matched (bounded: delivery is volatile, so an unmatched subscriber misses it)
+            |if (!node->awaitInitializationSubscribers(std::chrono::seconds(2))) {
+            |    RCLCPP_WARN(node->get_logger(), "initialization outputs released before every subscriber matched (2 s)");
+            |}
+            |node->completeInitialization();
+            |"""
+      else st""
 
     val fileBody =
       st"""#include "${packageName}/user_headers/${nodeName}${cpp_src_node_header_name_suffix}"
@@ -4020,7 +4328,7 @@ object Generator {
           |    rclcpp::init(argc, argv);
           |    auto executor = rclcpp::executors::${if (component.isHybrid()) "SingleThreadedExecutor" else "MultiThreadedExecutor"}();
           |    auto node = std::make_shared<${nodeName}>();
-          |    executor.add_node(node);
+          |    ${release}executor.add_node(node);
           |    executor.spin();
           |    rclcpp::shutdown();
           |    return 0;
@@ -4104,7 +4412,7 @@ object Generator {
         cpp_files :+ genCppNodeCtorFile(packageName = top_level_package_nameT, component = comp, datatypeMap = datatypeMap,
           reporter = reporter)
       cpp_files =
-        cpp_files :+ genCppNodeRunnerFile(top_level_package_nameT, comp)
+        cpp_files :+ genCppNodeRunnerFile(top_level_package_nameT, comp, strictAADLMode)
     }
 
     return cpp_files
