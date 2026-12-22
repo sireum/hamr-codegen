@@ -272,6 +272,62 @@ Exit criterion (§11): criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9
     (`phase5-tools/reports-legacy-vs-robust/` in the review archive). 22 are identical. The 18 JSON reports differ only
     by the robust reader's note. The 18 READMEs differ only in 130 classifier links one line later (DA1); the 12 GUMBO
     subclause links are unchanged. No tracked file was changed by the runs. Type check clean.
+- **Step 8 (2026-12-22, uncommitted).** The SysML adapter (DA5 (c), §7.11), in hamr/sysml.
+  - Module `hamr-sysml-adapter` (`hamr/sysml/adapter`, package `org.sireum.hamr.sysml.adapter`, not published),
+    depending only on `hamr-sysml-parser` and `hamr-codegen-shared`.
+  - Acceptance (`SysmlFrontEnd`, `SysmlAdapter.parse`):
+    - the front end runs with a fresh reporter, and its lexer's errors are reported;
+    - a file is accepted only if the front end reports no error, the AST builder's errors included;
+    - a halt, an exception, or a stack overflow becomes an error and no index.
+
+    The lexer errors use `SysMLParser_Ext.parseHL`/`parseSKL` with `reportLexErrors`, a new opt-in path. `parse`,
+    `parseH` and `parseSK` keep their behaviour: their lexer still prints errors and drops the character.
+  - `SysmlLexer`: a minimal lexer of the pinned grammar (`SysMLv2.g4` at `6320233`), used only to find where tokens end
+    and where the `/*{` … `}*/` annex delimiters are. It follows ANTLR's longest match and its edge cases (`/**/` is no
+    comment, `//` before a newline takes the next line, one character skipped per error).
+  - `SysmlIndex`:
+    - **Declarations:** packages, part, port, connection, attribute, interface, allocation, enumeration and metadata
+      definitions, and part, port, connection, attribute, item, reference and allocation usages. Each has its name,
+      qualified name, name span, whole span, owner, a usage's direction and type, and GUMBO subclauses and libraries.
+    - **Span normalization:** the front end gives a context from its first token's start to its last token's start
+      (0-based columns, a one-token context of length 0) and a terminal exactly. The two differ in the end column, so
+      a context is extended through its last token and a terminal is kept. A position whose line and column disagree
+      with its offset, or that does not start or end at a token, is an anomaly and its declaration is uncertain.
+    - **GUMBO:** each annex is found between the delimiters around the front end's subclause or library position,
+      which excludes them, and its body is re-read by `GumboSyntax` in the SysML dialect.
+    - **Lookups:** as AADL's (`named`, `owned`, `qualified`, `definition`, `usages`/`usage`, `annexes`, `gumboOf`,
+      `gumboClause`, `symbolAt`); names compare as written.
+  - `SysmlAdapterCorpusTest` (criteria 2, 4, 9):
+    - **Codegen test resources:** 111 of the 112 `.sysml` files are accepted and indexed: 5,831 declarations, 6,139
+      AST nodes (0 without a position), 101 GUMBO annexes (10 libraries) with 1,188 clauses, 0 anomalies, 0 lexical or
+      GUMBO errors. The 112th, `AGREE-SysMLv2/agree-in-language-comment/Integer_Toy.sysml` (an AGREE example no test
+      reads), is rejected by hamr/sysml's parser. It is listed as excluded, and the test fails if it is ever accepted.
+    - **Criterion 4 against the front end's own GUMBO AST:** each annex's re-scan holds exactly the AST's clauses (kind,
+      id, owner). All 839 compared clauses span what the AST's normalized position spans, except that the AST's 127
+      functions end before their `;` (`ruleFuncSpec: ruleSlangDefDef ';'`). All 390 descriptors are equal.
+    - **hamr/sysml's own test resources (reported only):** 267 of 319 accepted, with 0 anomalies and 0 GUMBO errors.
+      The 52 rejected are OMG examples beyond the subset hamr/sysml reads; 7 of them crash its builder (5 NPEs, 2 halts),
+      and the guard turns each into a diagnostic.
+    - **Speed:** on the corpus (17,038 lines) the adapter takes a median 70 ms against the front end's 443 ms. On
+      generated files of 2,500 to 20,000 lines it stays at 7.3–7.6 µs per line (10,000 lines: 76 ms). A qualified
+      definition plus a GUMBO clause in it takes 5.5 µs to look up.
+  - `SysmlAdapterUnitTest` (7 tests, criterion 7):
+    - **Spans:** each indexed kind, ending at its last token, with 1-based columns and code-point offsets (an emoji
+      before them).
+    - **GUMBO:** the annex delimiters and every clause kind in the SysML dialect: a multi-line descriptor, a case, a
+      handler, an alert, case-sensitive ids, a library, and infoflow endpoints read by the GUMBO parser alone.
+    - **Normalization:** contexts, a one-token context, a terminal, and both anomalies.
+    - **The lexer's edge cases;** CRLF.
+    - **Acceptance:** an empty subclause (the builder throws), a back-tick (a lexer error the default front end only
+      prints), a block comment in an annex, an unterminated `//*`, `rep`, truncation, all diagnostics.
+    - **A seeded fuzz of 600 mutations:** no exception escapes. All 178 mutated files the front end accepts normalize
+      completely, with no error from the adapter's lexer.
+  - **Front-end bug found, not fixed (hamr/sysml, owner's call):** `SysMLAstBuilder.visitInfoFlowClause` matches the
+    clause's tokens from its `:` on, with no case for `:`, `from`, `(`, `,` or `)`. Every SysML `infoflow` is therefore
+    a `MatchError`, which is why the SysML corpus has none. The unit test records it as rejected and fails once it is
+    fixed.
+  - hamr/sysml's `TestParser` (432/432) and `TestFrontEnd_SysMLv2_models` (6/6) pass with the `SysMLParser_Ext`
+    change. No tracked file was changed by the runs. Type check clean.
 
 ## Review of steps 0–4 (p5a, a Claude subagent: Codex was out of credits)
 
