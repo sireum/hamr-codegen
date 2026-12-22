@@ -106,12 +106,33 @@ object ReportUtil {
     return root.relativize(dir)
   }
 
+  /** The AADL model as the system report reads it (`doc/RobustParsers-phase5-plan.md`, step 7): its packages by name,
+    * and the names of packages declared in more than one file (`ambiguous`, not in `packages`: the robust reader only;
+    * the old scanner keeps the last one it reads). */
+  @datatype class ModelReport(val packages: Map[String, ModelPackageReport],
+                              val ambiguous: ISZ[String])
+
+  /** A package: its classifiers by name as written (`T`, `T.i`), its GUMBO library's position by annex name
+    * (`libraryAnnexes`), and the names of classifiers it declares more than once, in any case (`ambiguous`, not in
+    * `components`: the robust reader only). */
   @datatype class ModelPackageReport(val components: Map[String, ModelComponentReport],
-                                     val libraryAnnexes: Map[String, Position])
+                                     val libraryAnnexes: Map[String, Position],
+                                     val ambiguous: ISZ[String])
 
+  /** A classifier: its position (lines only), its GUMBO subclause's position by annex name (`annexSubclauses`), whether
+    * recovery from a syntax error touched it (`uncertain`) or its subclause (`uncertainAnnexes`), and the annex names
+    * it has more than one subclause for (`ambiguousAnnexes`, not in `annexSubclauses`); the last three from the robust
+    * reader only. */
   @datatype class ModelComponentReport(val pos: Position,
-                                       val annexSubclauses: Map[String, Position])
+                                       val annexSubclauses: Map[String, Position],
+                                       val uncertain: B,
+                                       val uncertainAnnexes: ISZ[String],
+                                       val ambiguousAnnexes: ISZ[String])
 
+  /** The old AADL scanner (`HAMR_AADL_PARSER=legacy`, the default; inventory §B.4): a line scanner of the
+    * `.aadl` files under `workspaceRoot` that reads lower-case `system`, `thread`, and `data` classifiers at the start of
+    * a line, their begin one line before the header, their end the first line containing `end <name>`, and the
+    * subclause `annex GUMBO` to the next line containing `**};`; one package per file (else it halts). */
   @pure def parseAadl(workspaceRoot: Os.Path, reportDir: Os.Path): Map[String, ModelPackageReport] = {
     var packages = Map.empty[String, ModelPackageReport]
     var libraryAnnexes = Map.empty[String, Position]
@@ -141,9 +162,11 @@ object ReportUtil {
             //println(s"searching for '${currentComponent.get._1}'")
             if (lineLower.contains(s"end ${ops.StringOps(currentComponent.get._1).toLower}")) {
               components = components + currentComponent.get._1 ~> ModelComponentReport(
-                buildPos(currentComponent.get._2 - 1, i, f, workspaceRoot, reportDir),
-                if (gumbo.nonEmpty) Map.empty[String, Position] + "GUMBO" ~> gumbo.get
-                else Map.empty)
+                pos = buildPos(currentComponent.get._2 - 1, i, f, workspaceRoot, reportDir),
+                annexSubclauses =
+                  if (gumbo.nonEmpty) Map.empty[String, Position] + "GUMBO" ~> gumbo.get
+                  else Map.empty,
+                uncertain = F, uncertainAnnexes = ISZ(), ambiguousAnnexes = ISZ())
               currentComponent = None()
               gumbo = None()
             }
@@ -190,7 +213,7 @@ object ReportUtil {
       } // line iter
 
       if (packageName.nonEmpty) {
-        packages = packages + packageName.get ~> ModelPackageReport(components, libraryAnnexes)
+        packages = packages + packageName.get ~> ModelPackageReport(components, libraryAnnexes, ISZ())
         packageName = None()
       }
 
@@ -208,6 +231,12 @@ object ReportUtil {
       }
     }
     return None()
+  }
+
+  /** a Markdown link to the AADL classifier `name` at `crOpt`'s position, or the bare name when it was not found */
+  @strictpure def classifierLink(name: String, crOpt: Option[ModelComponentReport]): ST = crOpt match {
+    case Some(cr) => st"[$name](${createLink(cr.pos)})"
+    case _ => st"$name"
   }
 
   /** a table cell linking to `posOpt` labelled `label`, or an empty cell when the artifact was not found */

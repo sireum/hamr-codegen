@@ -127,6 +127,68 @@ object Parsers_Ext {
     return Some(org.sireum.hamr.codegen.microkit.plugins.reporting.RustLegacyProjection.projectReport(idx, Some(uri), userModifable))
   }
 
+  /** The selector of the AADL reader (`doc/RobustParsers-phase5-plan.md`, DA4, as D4 for Rust): the system property
+    * `org.sireum.hamr.codegen.parsers.aadl`, else the environment variable `HAMR_AADL_PARSER`, `legacy` (the default)
+    * or `robust`; an unknown value gives a warning and the old reader. */
+  val aadlParserProperty: Predef.String = "org.sireum.hamr.codegen.parsers.aadl"
+  val aadlParserEnv: Predef.String = "HAMR_AADL_PARSER"
+
+  def aadlParser(reporter: Reporter): Predef.String = {
+    val v = scala.Option(System.getProperty(aadlParserProperty)).orElse(scala.Option(System.getenv(aadlParserEnv))).getOrElse("legacy").trim
+    v match {
+      case "legacy" | "robust" => v
+      case _ =>
+        reporter.warn(None(), "Parsers", s"Unknown AADL parser '$v' ($aadlParserProperty or $aadlParserEnv: legacy or robust); using legacy")
+        "legacy"
+    }
+  }
+
+  /** the `.aadl` files under `workspaceRoot` (directories and symbolic links not followed, as the old scanner walks) */
+  def aadlFiles(workspaceRoot: Os.Path): ISZ[Os.Path] =
+    for (p <- Os.Path.walk(workspaceRoot, F, F, p => p.ext.value == "aadl") if p.isFile) yield p
+
+  def parseAadlModel(workspaceRoot: Os.Path, reportDir: Os.Path, reporter: Reporter): ReportUtil.ModelReport = {
+    if (aadlParser(reporter) == "robust") {
+      return parseAadlModelRobust(workspaceRoot, reportDir, reporter)
+    }
+    // (the old scanner halts on a file with two packages, among others: no link then, codegen goes on)
+    return tryParse(workspaceRoot, reporter, (_: Reporter) => Some(ReportUtil.parseAadl(workspaceRoot, reportDir))) match {
+      case Some(packages) => ReportUtil.ModelReport(packages = packages, ambiguous = ISZ())
+      case _ => ReportUtil.ModelReport(packages = Map.empty, ambiguous = ISZ())
+    }
+  }
+
+  /** The robust AADL reader: every file's recovered index is used also when it has syntax errors, which are passed on
+    * as warnings; a file that cannot be read gives a warning and is left out (as `parseCRobust`). */
+  def parseAadlModelRobust(workspaceRoot: Os.Path, reportDir: Os.Path, reporter: Reporter): ReportUtil.ModelReport = {
+    // (the report records which reader produced it: once per run)
+    val note = s"AADL models were read with the robust parser ($aadlParserProperty=robust)"
+    if (!reporter.messages.elements.exists(m => m.text.value == note)) {
+      reporter.warn(None(), "Parsers", note)
+    }
+    var files = ISZ[(Os.Path, org.sireum.hamr.codegen.common.parsers.aadl.AadlIndex)]()
+    for (f <- aadlFiles(workspaceRoot)) {
+      val textOpt: scala.Option[String] =
+        try scala.Some(f.read)
+        catch {
+          case scala.util.control.NonFatal(e) =>
+            reporter.warn(None(), "Parsers", s"Could not read $f: $e")
+            scala.None
+        }
+      textOpt match {
+        case scala.Some(text) =>
+          val uri = reportDir.relativize(f).value
+          val local = Reporter.create
+          val idx = org.sireum.hamr.codegen.common.parsers.aadl.AadlSyntax.parse(
+            org.sireum.hamr.codegen.common.parsers.SourceText.create(Some(uri), text), local)
+          reporter.reports(for (m <- local.messages) yield if (m.level == Level.Error) m(level = Level.Warning) else m)
+          files = files :+ ((f, idx))
+        case _ =>
+      }
+    }
+    return AadlLegacyProjection.project(files, workspaceRoot, reportDir)
+  }
+
   def parseMSD(xml: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[system] = {
     return tryParse(xml, reporter, (r: Reporter) => MSDParser.parse(xml, rootDir, r))
   }

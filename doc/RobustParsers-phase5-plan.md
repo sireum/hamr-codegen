@@ -233,6 +233,45 @@ Exit criterion (§11): criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9
     0.2–2.3 µs); linear scaling (8 times the input, 7.9 times the time). `AadlParserUnitTest` gains a step 6 test.
     Under proyek: `AadlParserUnitTest` 9/9, `AadlParserRecoveryTest` 8/8 (580 AADL grid edits), and
     `AadlParserCorpusTest` 5/5; type check clean.
+- **Step 7 (2026-12-21, uncommitted).** AADL integration (criterion 5; DA1, DA2, DA4).
+  - `AadlLegacyProjection` (reporting package): the indexes of a workspace's `.aadl` files onto `ReportUtil.ModelReport`
+    by the matrix:
+    - every package of every file (A1, several per file allowed), and every classifier of every category with
+      feature group types (A2), by name as written;
+    - a classifier's position by lines only, from its header's own line (DA1 (b)) to its `end T;` line (A3);
+    - a subclause named `GUMBO` in any case, to its own `**};` line (DA2 (b), A4);
+    - each package's own GUMBO library (A5).
+
+    A package declared in several files, a classifier declared twice (any case), and a classifier with two GUMBO
+    subclauses are ambiguous and left out; what recovery touched is marked uncertain. `ModelReport` and the new fields
+    of `ModelPackageReport` and `ModelComponentReport` carry these; the old scanner fills them empty.
+  - The selector (DA4): `org.sireum.hamr.codegen.parsers.aadl=legacy|robust`, else `HAMR_AADL_PARSER`, default
+    `legacy`, an unknown value a warning and the old reader (`Parsers.parseAadlModel`). The robust path reads the files
+    the old scanner walks, passes syntax errors on as warnings, leaves out a file it cannot read (with a warning), and
+    notes the reader once per run. The old scanner now runs guarded: its halt (a file with two packages) is a warning
+    and no links, not a crash of codegen.
+  - The consumer (`MicrokitReporterPlugin.genReadme`): its `.get`s and its `assert` (a GUMBO subclause on both a thread
+    implementation and its type) are guarded lookups (`ReportLookup.aadlPackage`, `aadlClassifier`, `aadlSubclause`). A
+    missing or ambiguous artifact gives a warning and its name without a link; an uncertain one gives a warning and keeps
+    its link; with two subclauses the implementation's is linked.
+  - `AadlReporterParityTest` (4 tests) compares the old scanner and the projection on 114 resource model directories
+    (the old scanner halts on the 115th):
+    - equal: 1,732 classifiers, one line later (DA1) with the same end; 51 GUMBO subclauses.
+    - the rest in categories, each checked against the source:
+      - DA2: 8 subclauses named `gumbo`, and 1 that the old scanner ended at a later annex's `**};`;
+      - A2: 701 classifiers the old scanner does not read (other categories, `thread group`, other spellings);
+      - 17 packages declared in several files of `BaseBehaviorTest/gumbo`, which holds several models (ambiguous);
+      - two faults of the old scanner: 4 one-line `system X end X;` declarations that it read on to the next
+        `end X…` line, and the 4 implementations it thereby swallowed.
+
+    Differential fixtures (LF, CRLF, a later annex, `gumbo`, other categories, one-line classifiers, two files, a
+    classifier twice) each give exactly their categories. Negative tests (a moved end, a dropped subclause or
+    classifier, an earlier GUMBO end) are differences. A selector test covers legacy, robust, an unknown value, the
+    old scanner's halt, and a damaged classifier reported as uncertain.
+  - End to end: MicrokitTests 39/39 (4 ignored) with each reader; the 58 reports of each run are kept
+    (`phase5-tools/reports-legacy-vs-robust/` in the review archive). 22 are identical. The 18 JSON reports differ only
+    by the robust reader's note. The 18 READMEs differ only in 130 classifier links one line later (DA1); the 12 GUMBO
+    subclause links are unchanged. No tracked file was changed by the runs. Type check clean.
 
 ## Review of steps 0–4 (p5a, a Claude subagent: Codex was out of credits)
 

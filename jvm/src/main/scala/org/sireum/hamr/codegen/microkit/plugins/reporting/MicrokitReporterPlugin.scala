@@ -729,7 +729,9 @@ object MicrokitReporterPlugin {
       st"""|System: [$systemName]()|
           ||:--|"""
 
-    val packageContent = ReportUtil.parseAadl(workspaceRoot, sel4OutputDir)
+    // (the AADL reader selected by HAMR_AADL_PARSER; lookups are guarded: an artifact not found gives a warning and no
+    // link)
+    val aadlModel = Parsers.parseAadlModel(workspaceRoot, sel4OutputDir, reporter)
 
     var behaviorCodeReports: ISZ[ST] = ISZ()
 
@@ -739,34 +741,53 @@ object MicrokitReporterPlugin {
 
       val packageName = classifier(0)
       val componentName = ops.StringOps(classifier(classifier.lastIndex))
+      val qualified = s"$packageName::${componentName.s}"
 
-      val packageReport = packageContent.get(packageName).get
-      val componentReport = packageReport.components.get(componentName.s).get
+      val packageReportOpt = ReportLookup.aadlPackage(aadlModel, packageName, reporter)
+      val componentReportOpt: Option[ReportUtil.ModelComponentReport] = packageReportOpt match {
+        case Some(pr) => ReportLookup.aadlClassifier(pr, packageName, componentName.s, reporter)
+        case _ => None()
+      }
 
       var gumboOpt: Option[ST] =
-        componentReport.annexSubclauses.get("GUMBO") match {
-          case (Some(r)) => Some(
-            st"""<br>
-                |GUMBO: [Subclause](${ReportUtil.createLink(r)})""")
+        componentReportOpt match {
+          case Some(cr) =>
+            ReportLookup.aadlSubclause(cr, "GUMBO", qualified, reporter) match {
+              case Some(r) => Some(
+                st"""<br>
+                    |GUMBO: [Subclause](${ReportUtil.createLink(r)})""")
+              case _ => None()
+            }
           case _ => None()
         }
 
       val c: ST =
         if (componentName.contains(".")) {
           val typname = componentName.substring(0, componentName.lastIndexOf('.'))
-          val typeReport = packageReport.components.get(typname).get
-          typeReport.annexSubclauses.get("GUMBO") match {
-            case Some(r) =>
-              assert(gumboOpt.isEmpty)
-              gumboOpt = Some(
-                st"""<br>GUMBO: [Subclause](${ReportUtil.createLink(r)})""")
+          val typeReportOpt: Option[ReportUtil.ModelComponentReport] = packageReportOpt match {
+            case Some(pr) => ReportLookup.aadlClassifier(pr, packageName, typname, reporter)
+            case _ => None()
+          }
+          typeReportOpt match {
+            case Some(typeReport) =>
+              ReportLookup.aadlSubclause(typeReport, "GUMBO", s"$packageName::$typname", reporter) match {
+                case Some(r) =>
+                  if (gumboOpt.isEmpty) {
+                    gumboOpt = Some(
+                      st"""<br>GUMBO: [Subclause](${ReportUtil.createLink(r)})""")
+                  } else {
+                    reporter.warn(None(), ReportLookup.kind,
+                      s"Both $qualified and its type have GUMBO subclauses; only the implementation's is linked")
+                  }
+                case _ =>
+              }
             case _ =>
           }
-          var s = st"Type: [$typname](${ReportUtil.createLink(typeReport.pos)})<br>"
-          s = st"${s}Implementation: [${componentName.s}](${ReportUtil.createLink(componentReport.pos)})"
+          var s = st"Type: ${ReportUtil.classifierLink(typname, typeReportOpt)}<br>"
+          s = st"${s}Implementation: ${ReportUtil.classifierLink(componentName.s, componentReportOpt)}"
           s
         } else {
-          st"Implementation: [${componentName.s}](${ReportUtil.createLink(componentReport.pos)})"
+          st"Implementation: ${ReportUtil.classifierLink(componentName.s, componentReportOpt)}"
         }
 
       val properties: String = {
@@ -870,6 +891,10 @@ object MicrokitReporterPlugin {
   @pure def parseMSD(xml: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[system] = $
 
   @pure def parseRust(f: Os.Path, rootDir: Os.Path, userModifable: B, reporter: Reporter): Option[RustReportFile] = $
+
+  /** the `.aadl` files under `workspaceRoot` read by the selected reader (`HAMR_AADL_PARSER`); positions relative to
+    * `reportDir` */
+  @pure def parseAadlModel(workspaceRoot: Os.Path, reportDir: Os.Path, reporter: Reporter): ReportUtil.ModelReport = $
 }
 
 

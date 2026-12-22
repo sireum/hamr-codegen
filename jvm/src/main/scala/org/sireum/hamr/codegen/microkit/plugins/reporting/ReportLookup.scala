@@ -61,6 +61,48 @@ object ReportLookup {
     return None()
   }
 
+  /** the package `name` of the AADL model `m`, guarded: missing, or declared in several files, gives a warning and
+    * none */
+  @pure def aadlPackage(m: ReportUtil.ModelReport, name: String, reporter: Reporter): Option[ReportUtil.ModelPackageReport] = {
+    if (ops.ISZOps(m.ambiguous).contains(name)) {
+      reporter.warn(None(), kind, s"The AADL package $name is declared in several files; its classifiers are not linked")
+      return None()
+    }
+    return named(m.packages.get(name), s"the AADL package $name", reporter)
+  }
+
+  /** the classifier `name` (`T`, `T.i`) of the AADL package `pkg` (named `pkgName`), guarded: missing or declared more
+    * than once gives a warning and none; one recovery touched gives a warning and is kept */
+  @pure def aadlClassifier(pkg: ReportUtil.ModelPackageReport, pkgName: String, name: String,
+                           reporter: Reporter): Option[ReportUtil.ModelComponentReport] = {
+    if (ops.ISZOps(pkg.ambiguous).contains(name)) {
+      reporter.warn(None(), kind, s"Several candidates for the AADL classifier $pkgName::$name; it is not linked")
+      return None()
+    }
+    val r = named(pkg.components.get(name), s"the AADL classifier $pkgName::$name", reporter)
+    r match {
+      case Some(c) if c.uncertain =>
+        reporter.warn(None(), kind, s"The AADL classifier $pkgName::$name may not be what the source means (it is near a syntax error)")
+      case _ =>
+    }
+    return r
+  }
+
+  /** the subclause of annex `annexName` of the AADL classifier `c` (named `what`), guarded: none is no subclause (no
+    * warning); several give a warning and none; one recovery touched gives a warning and is kept */
+  @pure def aadlSubclause(c: ReportUtil.ModelComponentReport, annexName: String, what: String,
+                          reporter: Reporter): Option[Position] = {
+    if (ops.ISZOps(c.ambiguousAnnexes).contains(annexName)) {
+      reporter.warn(None(), kind, s"Several $annexName subclauses in $what; they are not linked")
+      return None()
+    }
+    val r = c.annexSubclauses.get(annexName)
+    if (r.nonEmpty && ops.ISZOps(c.uncertainAnnexes).contains(annexName)) {
+      reporter.warn(None(), kind, s"The $annexName subclause of $what may not be what the source means (it is near a syntax error)")
+    }
+    return r
+  }
+
   /** a value looked up by name in a report map, guarded */
   @pure def named[T](value: Option[T], what: String, reporter: Reporter): Option[T] = {
     if (value.isEmpty) {
