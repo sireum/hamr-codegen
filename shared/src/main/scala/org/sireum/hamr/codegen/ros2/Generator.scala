@@ -49,6 +49,8 @@ object Generator {
   // group is Reentrant).  It protects the pointer, not the message it points to.  A lax periodic
   // node's event hand-over (timeTriggeredCaller taking a dispatch's events) holds it too.
   val holder_mutex_name: String = "holder_mutex_"
+  val tick_running_name: String = "tickRunning_"
+  val skipped_tick_log_name: String = "skippedTickLog_"
   val test_mutex_name: String = "test_mutex_"
 
   // Size of the shared MESSAGE_TO_STRING scratch buffer.  The bound has to appear in the extern
@@ -2550,6 +2552,10 @@ object Generator {
   @strictpure def genCppHasApplicationInValueHeader(inPort: AadlPort): ST =
     st"bool has_${inPort.identifier}();"
 
+  // The rate limit of get_<port>'s absent-value error, per node (hamr::LogThrottle)
+  @strictpure def genCppAbsentGetThrottle(inPort: AadlPort): ST =
+    st"hamr::LogThrottle absentLog_${inPort.identifier}_{std::chrono::milliseconds(10000)};"
+
   // get_<port> reads the dispatch's frozen value (the application queue).  An event port holds one only when an
   // event arrived for this dispatch (has_<port>); reading an absent value logs an error and returns a
   // default-constructed message (in test mode it is also a component failure).
@@ -2562,8 +2568,10 @@ object Generator {
           |    std::lock_guard<std::mutex> lock(${state_mutex_name});
           |    HAMR_HOOK("GET", "${portName}", applicationIn_${portName});
           |    if (applicationIn_${portName}.empty()) {
-          |        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
-          |            "get_${portName}: port ${portName} holds no value for this dispatch (see has_${portName}); returning a default");
+          |        if (absentLog_${portName}_.allow()) {
+          |            RCLCPP_ERROR(this->get_logger(),
+          |                "get_${portName}: port ${portName} holds no value for this dispatch (see has_${portName}); returning a default");
+          |        }
           |        testFailure("get_${portName}: port ${portName} holds no value for this dispatch");
           |        return ${portType}();
           |    }
@@ -2862,7 +2870,9 @@ object Generator {
 
   // A lax periodic node's timer callback.  The callback group is Reentrant, so a tick can come while the previous
   // dispatch still runs: one dispatch at a time, without blocking (a tick that finds one running is skipped and
-  // logged, so it never replaces the events the running dispatch reads).  The hand-over: every held event is
+  // logged, so it never replaces the events the running dispatch reads).  The running dispatch is a flag, not a
+  // mutex: a test's tick nested in the running one (from an observer) is on that dispatch's thread, where trying
+  // a mutex it holds is undefined; the flag is released on an exception too.  The hand-over: every held event is
   // taken (moved out of its holder) under holder_mutex_ at the start; get_<event port> reads the taken copy;
   // an event arriving during the dispatch stays held for the next one.  Data holders are read as they are.
   // Returns whether it dispatched (false: the tick was skipped).
@@ -2886,13 +2896,20 @@ object Generator {
             |"""
     return st"""bool ${nodeName}::timeTriggeredCaller() {
                |    HAMR_HOOK("DISPATCH_ATTEMPT", "tick");
-               |    std::unique_lock<std::mutex> dispatch(${dispatch_mutex_name}, std::try_to_lock);
-               |    if (!dispatch.owns_lock()) {
+               |    bool idle = false;
+               |    if (!${tick_running_name}.compare_exchange_strong(idle, true, std::memory_order_acquire)) {
                |        HAMR_HOOK("SKIP_TICK");
-               |        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
-               |            "timeTriggered is still running: this period's dispatch is skipped");
+               |        if (${skipped_tick_log_name}.allow()) {
+               |            RCLCPP_WARN(this->get_logger(), "timeTriggered is still running: this period's dispatch is skipped");
+               |        }
                |        return false;
                |    }
+               |    struct Running {
+               |        std::atomic<bool> &running;
+               |        ~Running() {
+               |            running.store(false, std::memory_order_release);
+               |        }
+               |    } running{${tick_running_name}};
                |    HAMR_HOOK("DISPATCH_BEGIN", "tick");
                |    ${handOver}HAMR_HOOK("PRE", "tick");
                |    testObserve(false, "timeTriggered");
@@ -3503,6 +3520,7 @@ object Generator {
           if (p.isInstanceOf[AadlDataPort] || !isSporadic(component) || !ISZOps(triggerNames).contains(p.identifier)) {
             subscriptionMessageGetterHeaders = subscriptionMessageGetterHeaders :+ genCppGetApplicationInValueHeader(p, portDatatype)
             subscriptionMessageGetterHeaders = subscriptionMessageGetterHeaders :+ genCppHasApplicationInValueHeader(p)
+            inMsgVars = inMsgVars :+ genCppAbsentGetThrottle(p)
           }
         }
         else {
@@ -3814,7 +3832,9 @@ object Generator {
               |    // The timer's callback: one dispatch at a time (a tick that finds one running is skipped), the
               |    // held events handed over to it; returns whether it dispatched
               |    bool timeTriggeredCaller();
-              |    ${holderLock}std::mutex ${dispatch_mutex_name};
+              |    ${holderLock}// Set while timeTriggeredCaller dispatches
+              |    std::atomic<bool> ${tick_running_name}{false};
+              |    hamr::LogThrottle ${skipped_tick_log_name}{std::chrono::milliseconds(10000)};
           """
       }
     }
@@ -4582,7 +4602,14 @@ object Generator {
             |}""")
     }
     if (sporadic && !isData) {
-      return None()
+      // a lax handler gets its event as an argument, so the test API keeps the event of the running call_<port>
+      // (frozenEvent_<port>_, set for the call by genCppTestApiCalls)
+      return Some(
+        st"""// The event of ${n} that the running entry point (call_${n}'s handler) runs on (none: another port's
+            |// handler runs, or no handler)
+            |std::optional<${portType}> frozen_${n}() const {
+            |    return frozenEvent_${n}_;
+            |}""")
     }
     val doc: String =
       if (isData) s"The latched data of ${n} that the running entry point reads (none: nothing arrived)"
@@ -4600,7 +4627,7 @@ object Generator {
 
   // The test API's entry-point calls of one in event port (none for a strict non-trigger: production never runs
   // its handler)
-  def genCppTestApiCalls(p: AadlPort, portType: String, strict: B, isTrigger: B): Option[ST] = {
+  def genCppTestApiCalls(p: AadlPort, portType: String, strict: B, isTrigger: B, laxEvents: ISZ[(String, String)]): Option[ST] = {
     val n = p.identifier
     val pureEvent: B = isEventPort(portType)
     val param: ST = if (pureEvent) st"" else st"const ${portType} &value"
@@ -4623,10 +4650,18 @@ object Generator {
     val handler: ST =
       if (pureEvent) st"node_->event_handle_${n}(std::make_shared<${portType}>());"
       else st"node_->handle_${n}(std::make_shared<${portType}>(value));"
+    val event: ST = if (pureEvent) st"${portType}()" else st"value"
+    // the port's frozen event is the call's, the other ports' none, for the call (restored after a nested one)
+    val frozen: ISZ[ST] =
+      for (e <- laxEvents) yield
+        if (e._1 == n) st"hamr::ScopedValue<std::optional<${e._2}>> event_${e._1}(frozenEvent_${e._1}_, std::optional<${e._2}>(${event}));"
+        else st"hamr::ScopedValue<std::optional<${e._2}>> event_${e._1}(frozenEvent_${e._1}_, std::nullopt);"
     return Some(
-      st"""// ${n}: runs the port's handler on the event, as its subscription does
+      st"""// ${n}: runs the port's handler on the event, as its subscription does (meanwhile frozen_${n}() is the
+          |// event and the other ports' frozen_ none; a nested call's for that call only)
           |hamr::TestResult call_${n}(${param}) {
           |    return run([&]() {
+          |        ${(frozen, "\n")}
           |        node_->testObserve(false, "${n}");
           |        ${handler}
           |        node_->testObserve(true, "${n}");
@@ -4655,8 +4690,16 @@ object Generator {
     var outputs: ISZ[ST] = IS()
     var clears: ISZ[ST] = IS()
     var discards: ISZ[ST] = IS()
-    for (p <- generatedPorts(component)) {
-      val portType = genPortDatatype(p, packageName, datatypeMap, reporter)
+    var frozenEvents: ISZ[ST] = IS()
+    val typedPorts: ISZ[(AadlPort, String)] =
+      for (p <- generatedPorts(component)) yield (p, genPortDatatype(p, packageName, datatypeMap, reporter))
+    // a lax sporadic node's event ports (each call_<port> sets its own frozen event and clears the others')
+    val laxEvents: ISZ[(String, String)] =
+      if (strict || !sporadic) ISZ()
+      else for (tp <- typedPorts if tp._1.direction == Direction.In && !tp._1.isInstanceOf[AadlDataPort]) yield (tp._1.identifier, tp._2)
+    for (tp <- typedPorts) {
+      val p = tp._1
+      val portType = tp._2
       val n = p.identifier
       if (p.direction == Direction.In) {
         genCppTestApiPut(p = p, portType = portType, strict = strict, sporadic = sporadic) match {
@@ -4670,8 +4713,12 @@ object Generator {
           case Some(v) => frozen = frozen :+ v
           case _ =>
         }
+        if (!strict && sporadic && !p.isInstanceOf[AadlDataPort]) {
+          frozenEvents = frozenEvents :+
+            st"std::optional<${portType}> frozenEvent_${n}_;  // the event of the running call_${n} (frozen_${n})"
+        }
         if (sporadic && !p.isInstanceOf[AadlDataPort]) {
-          genCppTestApiCalls(p = p, portType = portType, strict = strict, isTrigger = ISZOps(triggerNames).contains(n)) match {
+          genCppTestApiCalls(p = p, portType = portType, strict = strict, isTrigger = ISZOps(triggerNames).contains(n), laxEvents = laxEvents) match {
             case Some(v) => calls = calls :+ v
             case _ =>
           }
@@ -4799,6 +4846,14 @@ object Generator {
             |"""
     // one template argument, so that both sections are indented
     val sections: ST = st"${observationSection}${inputSection}"
+    val observerError: ST =
+      st"std::exception_ptr observerError_;  // the first exception an observer threw during the call"
+    // with the lax handlers' frozen events (one template argument, so that it is indented)
+    val observerState: ST =
+      if (frozenEvents.isEmpty) observerError
+      else
+        st"""${observerError}
+            |${(frozenEvents, "\n")}"""
     val clearCaptured: ST =
       if (clears.isEmpty) st"void clearCaptured() {}"
       else
@@ -4929,7 +4984,7 @@ object Generator {
           |    ${msgTypeAlias}std::shared_ptr<${nodeName}> node_;
           |    bool failed_ = false;
           |    int running_ = 0;  // the entry-point calls running on the test's thread (nested: from an observer)
-          |    std::exception_ptr observerError_;  // the first exception an observer threw during the call
+          |    ${observerState}
           |
           |    // One entry-point call: the captures cleared, the call, an exception made a component failure (the
           |    // node then failed), the call's failures collected, an observer's exception rethrown
@@ -5020,9 +5075,11 @@ object Generator {
         st"const char* enumToString(const ${packageName}_interfaces::msg::${enumName}& value);"
     }
 
+    // The guard is the package's: one translation unit may include the headers of several packages
+    val guard: String = ops.StringOps(s"${packageName}_ENUM_CONVERTER_HPP").toUpper
     val fileBody =
-      st"""#ifndef ENUM_CONVERTER_HPP
-          |#define ENUM_CONVERTER_HPP
+      st"""#ifndef ${guard}
+          |#define ${guard}
           |
           |${CommentTemplate.doNotEditComment_slash}
           |
@@ -5150,6 +5207,7 @@ object Generator {
           |${CommentTemplate.doNotEditComment_slash}
           |
           |#include <atomic>
+          |#include <chrono>
           |#include <cstdlib>
           |#include <mutex>
           |#include <stdexcept>
@@ -5310,6 +5368,55 @@ object Generator {
           |    static std::recursive_mutex mutex;
           |    return mutex;
           |}
+          |
+          |// A rate limit for a diagnostic of one node, safe on any thread: allow() is true at most once per period,
+          |// the first call's included (the RCLCPP_*_THROTTLE macros keep an unsynchronized static per call site,
+          |// shared by every node of the type, which threads dispatching at once race on)
+          |class LogThrottle {
+          |public:
+          |    explicit LogThrottle(std::chrono::milliseconds period) : period_(period) {}
+          |
+          |    bool allow() {
+          |        const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+          |        std::lock_guard<std::mutex> lock(mutex_);
+          |        if (logged_ && now - last_ < period_) {
+          |            return false;
+          |        }
+          |        logged_ = true;
+          |        last_ = now;
+          |        return true;
+          |    }
+          |
+          |    LogThrottle(const LogThrottle &) = delete;
+          |    LogThrottle &operator=(const LogThrottle &) = delete;
+          |
+          |private:
+          |    std::mutex mutex_;
+          |    const std::chrono::milliseconds period_;
+          |    bool logged_ = false;
+          |    std::chrono::steady_clock::time_point last_;
+          |};
+          |
+          |// Sets slot to value for its scope and restores the previous value when the scope ends, also on an
+          |// exception (the test API's frozen event of a lax handler call, kept across a nested call)
+          |template <class T>
+          |class ScopedValue {
+          |public:
+          |    ScopedValue(T &slot, T value) : slot_(slot), saved_(std::move(slot)) {
+          |        slot_ = std::move(value);
+          |    }
+          |
+          |    ~ScopedValue() {
+          |        slot_ = std::move(saved_);
+          |    }
+          |
+          |    ScopedValue(const ScopedValue &) = delete;
+          |    ScopedValue &operator=(const ScopedValue &) = delete;
+          |
+          |private:
+          |    T &slot_;
+          |    T saved_;
+          |};
           |
           |}  // inline namespace v2
           |}  // namespace hamr
@@ -5622,9 +5729,12 @@ object Generator {
       }
     }
 
+    // The guard is the package's: one translation unit may include the headers of several packages (whose
+    // example_<type> functions must then have different type names: they are not in a namespace)
+    val guard: String = ops.StringOps(s"${packageName}_EXAMPLE_TYPES_HPP").toUpper
     val fileBody =
-      st"""#ifndef EXAMPLE_TYPES_HPP
-          |#define EXAMPLE_TYPES_HPP
+      st"""#ifndef ${guard}
+          |#define ${guard}
           |
           |${CommentTemplate.doNotEditComment_slash}
           |
@@ -5634,7 +5744,7 @@ object Generator {
           |
           |${(definitions, "\n\n")}
           |
-          |#endif  // EXAMPLE_TYPES_HPP
+          |#endif  // ${guard}
         """
 
     val filePath: ISZ[String] = IS("src", packageName, "include", packageName, "base_headers", "example_types.hpp")
@@ -8012,15 +8122,28 @@ object Generator {
       if (hasCppPkg)
         st"""- Everything under $baseDirs -- the base classes, which hold the ports and
             |  the dispatch, the C++ nodes' constructors (`<node>_ctor.cpp`), the shared support and
-            |  message-printing headers, and the runners -- is regenerated on every run: do not edit it."""
+            |  message-printing headers, and the runners -- is regenerated on every run, and so are the
+            |  test APIs under `include/${ros2PkgName}/test/`: do not edit them."""
       else
         st"""- Everything under $baseDirs -- the base classes, which hold the ports and
             |  the dispatch, and the runners -- is regenerated on every run: do not edit it.""")
     if (hasCppPkg) {
       notes = notes :+
         st"""- Each C++ node is built as a library, `<node>_lib` (the base class, the constructor and your
-            |  code), and an executable, `<node>_exe`, with only the runner's `main`.  A test of the node links
-            |  the library: add it in the `CMakeLists.txt` block, under `if(BUILD_TESTING)`."""
+            |  code), and an executable, `<node>_exe`, with only the runner's `main`.
+            |- A node's unit test is a GoogleTest file you write,
+            |  `src/${ros2PkgName}/test/<node>_test.cpp`.  When the file exists, the generated
+            |  `CMakeLists.txt` builds it as the target `<node>_test` (do not define that target
+            |  yourself), linking the node's library, and runs it in an isolated ROS domain.  It
+            |  includes the node's test API, `${ros2PkgName}/test/<node>_test_api.hpp`, whose class
+            |  `<node>_test_access` constructs the node in test mode under the test's own context
+            |  (`hamr::TestContext`): outputs are captured instead of published, and no executor, timer or
+            |  dispatch thread runs the node.  The test puts inputs as arrivals (`put_<port>`,
+            |  `put_concrete_inputs`), calls entry points, which run the production dispatch (`call_<port>`,
+            |  `dispatch_<port>`, `call_timeTriggered`), and reads the outputs (`get_<port>`, `captured_<port>`)
+            |  and each call's `hamr::TestResult`.  `set(<node>_TEST_LIBRARIES ...)` in the `CMakeLists.txt`
+            |  block links more, such as another node's library for a test of two node types.  `make test`
+            |  builds and runs the tests."""
     }
     if (hasMicroRos) {
       notes = notes :+
@@ -8049,7 +8172,7 @@ object Generator {
             |  `CMakeLists.txt` block comes before the node targets: there go `find_package` calls, a
             |  node's extra sources and libraries as `set(<node>_EXTRA_SOURCES src/user_code/helper.cpp)`
             |  and `set(<node>_EXTRA_LIBRARIES ...)` (the generated targets add them to the node's
-            |  library), and tests, under `if(BUILD_TESTING)`."""
+            |  library), and a node test's `set(<node>_TEST_LIBRARIES ...)`."""
     }
     if (hasPyPkg) {
       notes = notes :+
@@ -8576,6 +8699,12 @@ object Generator {
     val launchStem: String = defaultLaunchStem(systemComponents)
 
     val tab: String = "\t"
+    // make test's error when no test ran: Python node packages always have their linters' tests, so it names
+    // where a C++ node's test goes
+    val noTestRan: String =
+      if (nodesLanguage == CodegenNodesCodeLanguage.Cpp && ros2Threads.nonEmpty)
+        "ERROR: no test ran: no package here defines a test (a C++ node's test is src/$(ROS2_PKG)/test/<node>_test.cpp)."
+      else "ERROR: no test ran: no package here defines a test."
 
     // ROS_ARGS's line, followed for lax Python nodes by the middleware they run on; one block, so
     // ST does not indent its later lines (see genReadme)
@@ -8708,7 +8837,7 @@ object Generator {
             |
             |test: check-ros2
             |	bash -c "$$(SOURCE_BASE) && colcon build --cmake-args -DBUILD_TESTING=ON && colcon test-result --delete-yes > /dev/null && colcon test && colcon test-result --verbose"
-            |	@bash -c "$$(SOURCE_BASE) && colcon test-result" | grep -q '^Summary: [1-9]' || { echo "ERROR: no test ran: no package here defines a test."; exit 1; }
+            |	@bash -c "$$(SOURCE_BASE) && colcon test-result" | grep -q '^Summary: [1-9]' || { echo "${noTestRan}"; exit 1; }
             |
             |${genMakefileCheckTerminal(tab)}
             |
@@ -8771,7 +8900,7 @@ object Generator {
             |
             |test: check-ros2
             |	bash -c "$$(SOURCE_ROS) && colcon build --cmake-args -DBUILD_TESTING=ON && colcon test-result --delete-yes > /dev/null && colcon test && colcon test-result --verbose"
-            |	@bash -c "$$(SOURCE_ROS) && colcon test-result" | grep -q '^Summary: [1-9]' || { echo "ERROR: no test ran: no package here defines a test."; exit 1; }
+            |	@bash -c "$$(SOURCE_ROS) && colcon test-result" | grep -q '^Summary: [1-9]' || { echo "${noTestRan}"; exit 1; }
             |
             |${genMakefileCheckTerminal(tab)}
             |

@@ -1,7 +1,8 @@
 # Testing and Monitoring HAMR ROS 2 and C/C++ Components: Design
 
 **Status:** design settled after ten Codex reviews; milestone 0 (feasibility) done 2026-12-10,
-milestone 1 under way (the arsit CEP-Post fix and related ART and monitor fixes). Two user
+milestone 1 (the contract core) done 2026-12-20, milestone 2 (C++ test mode, the runtime fixes, the
+dispatch operations and the test API) built 2026-12-23 (section 2, "As built for C++"). Two user
 decisions shape it: contracts match Slang's fixed-width wrapping, and systems that mix Python with
 C/C++ are tested in one process. Section 8 adds runtime monitoring and section 10 sketches static
 verification of C components through ACSL (a future milestone). Earlier drafts and the reviews are
@@ -155,6 +156,10 @@ terminated string arrays (`CTypePlugin.scala` ~217, ~235, ~262; `MicrokitTypeUti
 
 ### What the ROS 2 generator emits today
 
+This is the generator as the design found it. Milestone 2 changed the C++ nodes (section 2, "As built
+for C++"): the library split, the dispatch operations, the event lifecycle and initialization release
+fixes, Dispatch_Trigger, test mode and the test API. The line numbers are those of that time.
+
 **C++ nodes** (`ros2/Generator.scala`). Per thread: a regenerated base class, a regenerated user
 header with one preserved block, the user source (generated once), and a regenerated runner. The
 runner holds the user class's constructor (default `init_<port>(T())` for incoming data ports,
@@ -178,11 +183,11 @@ section and no tests.
   check.
 - **Initialization outputs are never released.** The constructor calls `initialize()` with no
   following `sendOutputs()` (~3649), and `main()` constructs and spins. Slang/ART releases
-  initialization outputs.
+  initialization outputs. (Fixed for strict C++ in milestone 2: `completeInitialization()`.)
 - **Event lifecycle defect.** In strict periodic dispatch, nothing clears an event in the
   application queue after `timeTriggered()` (~2469), so a later dispatch with no arrival sees the
   old event. Python clears its event queues per dispatch (`GeneratorPy.scala` ~2137). This is the
-  "C++ event absence" item in `TODO.md`.
+  "C++ event absence" item in `TODO.md`. (Fixed in milestone 2, strict and lax C++.)
 - Codegen reports topic-graph edges that the model's connections do not contain (~325).
 
 **Python nodes** (`ros2/GeneratorPy.scala`). The same structure. Strict nodes have one dispatch
@@ -470,7 +475,8 @@ sets before calling the component's init and clears afterwards. The guard restor
 construction throws. The base code reads the flag once during construction and **latches** the
 mode into the instance, so a later change to the flag affects no existing node. Nodes are
 constructed on one thread; concurrent construction in test mode is not supported, and the guard
-reports an attempt.
+reports an attempt. (As built in C++, the test API serializes its own constructions, so tests on
+several threads each construct theirs; a guard started directly while another lives is refused.)
 
 In test mode the base code installs a **capturing output sink** instead of the publishing one.
 The node is then constructed normally: default data-port seeding and `initialize()` run in the
@@ -504,6 +510,18 @@ The compositions:
   cleanup of the event-lifecycle fix, `sendOutputs()`.
 - **ART sporadic** (system harness, section 4): `receiveInputs(all)`, each port of
   `pendingTriggers()` in order, `clearEvents(all)`, one `sendOutputs()`.
+- **Dispatch_Trigger** (strict C++, milestone 2): only a trigger's arrival requests a dispatch
+  (every event port is a trigger when the thread names none, as in ART). A trigger's dispatch also
+  freezes the waiting events of the event ports that are not triggers, its handler can read them
+  (`has_`/`get_`), and they are consumed with its own; an early exit (the trigger's event was taken
+  by an earlier dispatch) consumes nothing and leaves the non-trigger events waiting (it may have
+  copied the data ports' latched values, which the next dispatch copies again). An event
+  that arrives alone on a non-trigger port **waits** for a trigger's dispatch. ART's composition
+  consumes such a lone event without an entry point (`dispatchArt`, the harness's), so production
+  departs from ART there (section 9). Lax C++ and Python nodes dispatch on every event port's
+  arrival, Dispatch_Trigger or not, and codegen warns about the property; strict Python follows in
+  milestone 6 and micro-ROS in milestone 5. A trigger set that names no in event port is a
+  generation error for strict C++ (such a thread would never dispatch).
 
 Production keeps its admission, threading, locking and exception cleanup: `accept_<port>` = stage
 + request dispatch, the C++ per-acceptance detached thread and the Python deduplicating worker.
@@ -520,10 +538,12 @@ In test mode a dispatch request does nothing; the test API or the system harness
 operations. Milestone 2 first records today's production dispatch and then tests the refactored
 path differentially against it: pending A and B, and two arrivals on one port with one event left.
 
-**Sporadic event inputs have no getters.** In both C++ and Python, a strict sporadic node's event
-and event-data ports have no `get_` method: the handler receives its event as its argument, and
-only data ports have getters (`GeneratorPy.scala` ~2318; the C++ base likewise declares only
-`get_<data port>`). Getters for event ports exist only on periodic nodes. ART's API lets a
+**Sporadic trigger event inputs have no getters.** In both C++ and Python, a strict sporadic node's
+dispatch-trigger event and event-data ports have no `get_` method: the handler receives its event
+as its argument, and data ports have getters (`GeneratorPy.scala` ~2318; the C++ base likewise).
+Before milestone 2 that was every event port (each was a trigger); since milestone 2 a strict C++
+port that is not a dispatch trigger has `has_`/`get_` (Dispatch_Trigger, above). Otherwise getters
+for event ports exist only on periodic nodes. ART's API lets a
 sporadic handler also read other ports' frozen events, so in the ART sporadic composition the
 generated nodes can read less than an ART component could: B's handler cannot see A's event at
 all. This is an API difference shared by both languages (section 9), not a behaviour the harness
@@ -568,6 +588,12 @@ test mode the test API constructs the node, takes the initialization post-observ
 `completeInitialization()` into the capture sink. In lax nodes `put_` publishes at once, so there
 is nothing to release.
 
+As built for strict C++ (milestone 2): the release is volatile, as every publish is (D33); a subscriber in another process that has not yet been discovered misses it, and durability is
+decided later, for every language at once. To make that rare at start-up, the regenerated runner
+first waits, up to 2 s, until the publishers of each out port holding an initialization output have
+matched the model's subscribers (`awaitInitializationSubscribers`), and warns on a timeout. The
+Python and micro-ROS runners' release comes with their test modes, in milestones 6 and 5 (D36).
+
 **Runtime fixes, made first and called out as production changes:**
 
 1. **Event lifecycle** (C++ strict): clear application event queues after each dispatch, as
@@ -576,11 +602,12 @@ is nothing to release.
    consecutive periodic dispatches, and `get_` on an event that never arrived calls `front()` on
    an empty queue (undefined behaviour; a libstdc++ assertion with `_GLIBCXX_ASSERTIONS`). Then add `has_<port>()`. `get_<port>()` on an empty event queue logs an error and
    returns a default in production; in test mode it also records a component failure that fails
-   the test (D3).
+   the test (D3). Built for strict and lax C++ in milestone 2.
 2. **Initialization release** (C++ strict, Python strict, micro-ROS): `completeInitialization()`
    in the runners, as ART releases initialization outputs (D16). Today an initialization output
    waits for the first dispatch and is lost when that dispatch writes the same port (depth-1
-   replacement): milestone 0 saw `[8,8]` published instead of `[100,8]`.
+   replacement): milestone 0 saw `[8,8]` published instead of `[100,8]`. Built for strict C++ in
+   milestone 2; strict Python in milestone 6 and micro-ROS in milestone 5 (D36).
 3. **micro-ROS pointer fields (diagnostic):** a micro-ROS port whose model-defined type contains a
    `String` or an unbounded array has pointer fields (an unbounded `string`, a `__Sequence`) with
    no receive storage, and `put_`'s struct assignment copies only the pointer, so the published
@@ -691,6 +718,77 @@ exists. Staging and dispatch use the operations above.
 **Microkit C.** The user C source is compiled as C. The generated port API is replaced by
 deterministic storage (get/put, event consumption, capture, reset) with minimal Microkit header
 stubs. The real bridge and queue code is tested separately, because mocks cannot verify it.
+
+**As built for C++ (milestone 2, 2026-12-23).** Strict and lax C++ nodes; Python and micro-ROS
+follow in milestones 6 and 5.
+
+- **Structure.** Each node is a library, `<node>_lib` (base class, the regenerated constructor
+  `<node>_ctor.cpp`, user code), and an executable, `<node>_exe`, with only the runner's `main`. The
+  constructor takes its name and `NodeOptions` from `hamr::ConstructionGuard`
+  (`base_headers/hamr_ros2_support.hpp`, one copy per package with a version check, its types in
+  `hamr::v2`). The strict dispatch is built from the operations above (`receiveInputs(ports)`
+  replaces the argument-less one); `dispatch_<trigger>()` and `dispatchArt()` return whether an
+  entry point ran, as the lax `timeTriggeredCaller()` returns whether its tick was not skipped.
+- **The guard is for one node**: the first generated node constructed in its scope takes it, and
+  constructing another there throws. Test mode is latched at construction; a test-mode guard
+  started while another lives, on any thread, throws.
+- **Test mode.** Outputs are captured instead of published, once per release in strict nodes
+  (whatever the fan-out) and once per `put_` in lax nodes (D35). A dispatch request
+  does nothing, and the period timer is cancelled. Component failures are recorded: `get_` of an
+  absent event, `invoke_` with no event, and an exception, which fails the node (later calls are
+  refused). Strict staged outputs of a throwing call are discarded; a lax call's captures are kept,
+  since production had already published them.
+- **Observation.** The observer is told the entry point (an event port's name, or `timeTriggered`)
+  and reads what the entry point reads (`frozen_<in>()`) and, strict, what it has staged
+  (`staged_<out>()`); that is what milestone 3's per-handler contracts need. Strict `frozen_` reads
+  the frozen application queues; lax periodic `frozen_` the latched data and the events the tick
+  took; a lax handler's event is its argument, so the test API keeps the event of the running
+  `call_<port>` for it (`frozen_<port>()`; the other event ports' none). An entry point called from
+  an observer is refused in strict nodes (its dispatch lock is held) and runs nested in lax ones: a
+  nested `call_<port>` sees its own event and the outer call's is back afterwards; a nested
+  `call_timeTriggered` is a skipped tick, as an overlapping one in production (the running dispatch
+  is an atomic flag, not a mutex its own thread would try again). An exception from an observer
+  does not stop the entry point; the call rethrows it at its end without failing the node.
+- **Diagnostics** that several threads may reach at once (`get_` of an absent event, a skipped lax
+  tick) are rate-limited per node and per port by `hamr::LogThrottle`, which is synchronized; the
+  `RCLCPP_*_THROTTLE` macros keep an unsynchronized static per call site, shared by every node of
+  the type.
+- **Two packages in one translation unit.** The support header is shared (its version check); the
+  other generated headers have package-specific guards or `#pragma once`. The `example_<type>()`
+  functions of `example_types.hpp` are not in a namespace, so two packages with a record type of the
+  same name cannot both be included in one translation unit (user code calls them unqualified).
+- **The test API** (`include/<pkg>/test/<node>_test_api.hpp`, regenerated; class
+  `<node>_test_access`, the friend the node's headers name, so its name is global): the constructor
+  (under a test's own `hamr::TestContext`, without parameter services) runs `initialize()`, an
+  optional `afterInitialize` observation and, strict, `completeInitialization()` into the captures;
+  `put_<in>` as an arrival (strict `accept_<in>`, lax the subscription callback);
+  `put_concrete_inputs`, in port declaration order; entry points `call_<trigger>(value)` (put, then
+  dispatch), `dispatch_<trigger>()`, `callArt()` and `call_timeTriggered()`, each returning a
+  `hamr::TestResult`; there is no `call_` for a non-trigger, whose handler production never runs;
+  lax sporadic `call_<port>(value)` runs the handler. Outputs: `captured_<out>()`, `get_<out>()`
+  (the last), `clearCaptured()`; captures are cleared before each call. An in port named
+  `concrete_inputs` is a generation error.
+- **CMake.** Inside `if(BUILD_TESTING)`, `test/<node>_test.cpp`, when it exists, is built as
+  `<node>_test` with `ament_add_ros_isolated_gtest`, linking `<node>_lib` and the preserved block's
+  `<node>_TEST_LIBRARIES`; the test directory is globbed with `CONFIGURE_DEPENDS`, so adding or
+  deleting a test reconfigures. Both distributions (Jazzy and Humble) build and run it.
+- **Checked by** the regenerated expected trees (Ros2Tests, MicroRosTests); four gtest suites run by
+  Ros2Tests in compile mode (`resources/ros2-tools/cpp-tests`: dispatch-baseline strict and lax,
+  urgency, and the trigger-data model's Dispatch_Trigger node with a data port and a non-trigger
+  event data port), each of which must report its `suite.properties` number of tests run; and,
+  outside the repository, the same suites under AddressSanitizer with UndefinedBehaviorSanitizer and
+  under ThreadSanitizer, on Jazzy and Humble, each sanitizer with a deliberate fault it must report;
+  TSan stress of the strict and lax dispatch, with reports attributed through standard-library
+  frames to the package's sources and headers; negative controls (one broken mechanism each, which
+  must fail a named test or crash the test, not the harness); a smoke test of every node of every
+  C++ expected tree; and the recorded production traces of today's dispatch, unchanged where the
+  fixes do not apply. Humble's TSan runs pass their tests but fail on reports in its uninstrumented
+  Fast DDS.
+- **Cost.** Constructing a node in test mode takes about 2 ms (strict and lax, `-O2`, Jazzy), which
+  bounds milestone 3's fresh node per trial.
+- **Existing workspaces.** Regeneration does not reach the generated-once Makefile and readme;
+  `Ros2CppTestMode-migration.md` (beside this document) gives the manual Makefile change and the
+  run-time behaviour changes, for the release notes.
 
 ### 3. Unit testing
 
@@ -927,9 +1025,9 @@ event callbacks of sporadic lax nodes and timer callbacks of periodic lax nodes 
   itself; the wrapper therefore holds a separate **dispatch lock** for the whole dispatch,
   acquired without blocking, and a tick that finds it held is skipped (logged), so a second tick
   never replaces the taken events a running dispatch reads. This is what lax Python does
-  (`GeneratorPy.scala` ~1839). Milestone 2 checks both interleavings: an arrival during the
-  dispatch survives to the next one, and an overlapping tick is skipped without disturbing the
-  running dispatch.
+  (`GeneratorPy.scala` ~1839). Milestone 2 built it (`timeTriggeredCaller`) and checks both
+  interleavings: an arrival during the dispatch survives to the next one, and an overlapping tick
+  is skipped without disturbing the running dispatch.
 - **Event delivery to a lax sporadic node** joins that port's pending list, bounded by the
   subscription's QoS depth (oldest dropped, as keep-last). At the node's slot the harness
   snapshots the pending messages and runs one callback per message, in arrival order, each a
@@ -1316,10 +1414,15 @@ and feasibility check.
   the container in a `rawBits` sidecar, which the JVM cannot apply (its replay is then inexact, and
   says so).
 - RapidCheck's global discard budget stands in for per-case retries, and shrinking is added.
-- A sporadic handler cannot read other ports' frozen events, in C++ or Python: event ports have
-  no getters, and the handler gets its own event as its argument (ART's API can read them all).
+- A sporadic handler cannot read other trigger ports' frozen events, in C++ or Python: trigger event
+  ports have no getters, and the handler gets its own event as its argument (ART's API can read
+  them all). A strict C++ non-trigger event port has `has_`/`get_` (milestone 2).
 - Crashes, and failures found by the plain-C runner, get unminimized replay.
 - Lax nodes (which ART does not have) run their callbacks at their slots, not on arrival.
+- In production, an event that arrives alone on a port that is not a dispatch trigger waits for a
+  trigger's dispatch (strict C++); ART consumes it without an entry point, which the harness's ART
+  composition keeps. Lax C++ and Python nodes dispatch on every event port, Dispatch_Trigger or not
+  (codegen warns).
 - The C GUMBOX against arsit's GumboX:
   - **Invariants nobody uses.** A datatype with an invariant gets one in C even if no thread uses
     it; arsit emits none. GumboCOracle checks those.
@@ -1797,6 +1900,15 @@ the checks that read it.
    on one port giving one invocation and one early exit), so the refactored production path is
    tested differentially against it, in C++ and Python. The lax C++ event hand-over is checked with
    a forced interleaving.
+
+   **Status (2026-12-23).** Built for strict and lax C++ (section 2, "As built for C++"); Python's
+   part was the recorded baseline (D37). In order: the baseline traces of today's
+   dispatch (C++ and Python); the library split, the construction guard and the dispatch seam; the
+   dispatch operations, ART's sporadic composition included, with no behaviour change; the runtime
+   fixes (event lifecycle and `has_`, the initialization release with the bounded subscriber wait,
+   Dispatch_Trigger, the lax hand-over), whose production changes were checked against the
+   baseline; then test mode and the test API. Claude reviewed each piece and Codex the plan; all
+   findings are fixed or assigned. Committed locally, unpushed.
 3. **C++ unit testing.** Adapters, harness, generators, profiles and configurations, RapidCheck,
    supervisor, replay. Pilot: the temp-control model's C++ threads and the tutorial's Simple
    Isolette.
@@ -1811,9 +1923,12 @@ the checks that read it.
 5. **micro-ROS.** Pointer-field diagnostic, and the platform-provided diagnostic (an empty mirror
    and a non-empty mirror that omits a native field: no micro-ROS test build, production builds
    and `USER INIT` unchanged), host build, symbol localization, staging and reset, unit
-   tests, inclusion in the C++ harness.
+   tests, inclusion in the C++ harness. The runner's initialization release (section 2, runtime
+   fix 2; moved here from milestone 2, D36) and Dispatch_Trigger.
 6. **Python.** Binding package, test mode, Hypothesis unit tests, Python system harness (incl.
-   micro-ROS and C++ components; the mixed-model Python variants as acceptance fixtures).
+   micro-ROS and C++ components; the mixed-model Python variants as acceptance fixtures). The
+   strict runner's initialization release (section 2, runtime fix 2; moved here from milestone 2,
+   D36) and Dispatch_Trigger in strict Python nodes.
 7. **Microkit C** (section 11). Host unit harness on the same core and generators, with type
    conversions; C GUMBOX for Microkit C threads in place of their Rust predicates, called over FFI
    from the controller's and the monitor PDs' Rust layers on validated snapshots, with the
@@ -1933,6 +2048,11 @@ Also two discrepancies in the Microkit runtime monitor generated by
 | D30 | Arithmetic in the GUMBO → Verus specifications | align with Slang (per-operation wrapping, truncating division and remainder, explicit definedness, numeric bitwise operators), keeping the executable/specification bindings sound; leave it, documenting that Verus proves a mathematical reading | **known mismatch (2026-12-14), to fix:** align, with D28 where the bindings require it, at the latest before 11b |
 | D31 | The Slang runtime of arsit's generated JVM projects | its pinned JitPack runtime (6644fd93 today, without milestone 1's runtime fixes: conversion maxima, the N64 maximum, `U32.toU17`..`toU31`, a Z product no longer zero when it wraps to zero), so a generated JVM GumboX can disagree with the C GUMBOX; bump the pin with each release; generate against the generating sireum's runtime | open (raised in step 3, whose conformance test compiles against the working tree's runtime) |
 | D32 | C GUMBOX for devices | none (a warning, today); devices as threads, as arsit's GumboX covers them | open |
+| D33 | Durability of the initialization release (milestone 2) | volatile, as every publish (a subscriber not yet discovered misses it); transient-local | **decided (user, 2026-12-20):** volatile, right after construction; the regenerated runner first waits up to 2 s for the model's subscribers (user, 2026-12-21); durability is decided later, for every language at once |
+| D34 | A lone event on a port that is not a dispatch trigger (strict C++ production) | consumed without an entry point, as ART; waits for a trigger's dispatch | **decided (user, 2026-12-21):** waits; ART's composition, the harness's, consumes it (section 9) |
+| D35 | Lax C++ test mode | milestone 2; later | **decided (user, 2026-12-20):** milestone 2, lax `put_` captured |
+| D36 | The Python and micro-ROS initialization release | milestone 2; with their test modes | **decided (user, 2026-12-20):** milestones 6 and 5 |
+| D37 | Python in milestone 2 | the baseline and test mode; the baseline only | **decided (user, 2026-12-20):** the recorded baseline only; Python's test mode is milestone 6 |
 
 ### Open items (raised in milestone 1)
 
