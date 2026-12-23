@@ -152,211 +152,6 @@ object GumboRustPlugin {
     }
   }
 
-  /** Lets verified code call a GUMBO library function's executable version.
-    *
-    * A library crate's executable functions (`rustItems`, from GUMBOX) are plain Rust
-    * outside `verus!`, so Verus rejects a call to one from verified component code ("is
-    * not supported"). For each executable function whose spec twin `<name>_spec` is among
-    * `verusItems`, this emits, for the crate's `verus!` block,
-    *
-    * {{{
-    * pub assume_specification[ name ](a: A, ..) -> (res: R)
-    *   ensures res == name_spec(a, ..);
-    * }}}
-    *
-    * (the result is `res`, with underscores appended while a parameter has that name), so
-    * Verus reasons about a call through the spec. Only the functions in `withSpecs`
-    * (`libraryFnsWithExecSpecs`) get one; the others are listed in a comment.
-    *
-    * For a GUMBO function with a body this is trusted, not proved: the executable body is
-    * GUMBOX's rendering of the GUMBO expression (non-short-circuit `&`/`|`, quantifiers as
-    * loops), which Verus could not verify against the spec in general. The trust is that
-    * the two renderings of the same expression agree, which GUMBOX's run-time checks already
-    * rely on. Arithmetic is where they could not be relied on to agree (machine integers
-    * against mathematical ones, e.g. on overflow), so a function using it gets no
-    * specification. For a GUMBO spec
-    * function the executable wrapper only delegates to the developer's
-    * `<name>__developer_gumbox`, which is itself verified to equal
-    * `<name>__developer_verus`, the spec twin's definition. The executable functions stay
-    * outside `verus!`, where the crate's existing marker layout puts them, so a project
-    * regenerated in place keeps a valid layout.
-    */
-  @pure def libraryExecSpecs(rustItems: ISZ[RAST.Item], verusItems: ISZ[RAST.Item], withSpecs: Set[String]): ISZ[RAST.Item] = {
-    var specNames: Set[String] = Set.empty
-    for (i <- verusItems) {
-      i match {
-        case f: RAST.Fn => specNames = specNames + f.ident.string
-        case _ =>
-      }
-    }
-    var ret: ISZ[RAST.Item] = ISZ()
-    var without: ISZ[String] = ISZ()
-    for (i <- rustItems) {
-      i match {
-        case f: RAST.FnImpl if specNames.contains(s"${f.ident.string}_spec") && !withSpecs.contains(f.ident.string) =>
-          without = without :+ f.ident.string
-        case f: RAST.FnImpl if specNames.contains(s"${f.ident.string}_spec") =>
-          f.sig.fnDecl.outputs match {
-            case RAST.FnRetTyImpl(retTy) =>
-              val paramNames: ISZ[String] = for (p <- f.sig.fnDecl.inputs) yield p.ident.string
-              // the result's name must differ from every parameter's (Verus rejects a
-              // collision), so append underscores to `res` until it does
-              var resName: String = "res"
-              while (ops.ISZOps(paramNames).contains(resName)) {
-                resName = s"${resName}_"
-              }
-              ret = ret :+ RAST.ItemST(
-                st"""pub assume_specification[ ${f.ident.string} ](${(for (p <- f.sig.fnDecl.inputs) yield p.prettyST, ", ")}) -> ($resName: ${retTy.prettyST})
-                    |  ensures $resName == ${f.ident.string}_spec(${(paramNames, ", ")});""")
-            case _ =>
-          }
-        case _ =>
-      }
-    }
-    if (without.nonEmpty) {
-      ret = ret :+ RAST.ItemST(
-        st"""// No assume_specification, so not callable from verified code: ${(without, ", ")}.
-            |// Each uses arithmetic or calls something outside this library (such as a conversion
-            |// or another library's function), directly or through a function of this library it
-            |// calls, where the executable version (machine integers) and the spec version
-            |// (mathematical integers) can disagree.""")
-    }
-    return ret
-  }
-
-  val libraryArithmeticOps: ISZ[String] = ISZ("+", "-", "*", "/", "%", "<<", ">>", ">>>")
-
-  /** What in a GUMBO library function's body could make its executable and spec versions
-    * disagree: arithmetic (`libraryArithmeticOps`, or negating anything but a literal),
-    * which GUMBOX computes in machine integers and Verus in mathematical ones, and calls to
-    * anything other than the library's own functions, such as conversions or another
-    * library's functions. A callee is identified by its resolved method, owner and name:
-    * a function of this library resolves to a method of `libOwner`
-    * (`<package>::GUMBO__Library`) named in `libraryFns`, so a same-named function of
-    * another library does not pass for it. Calls are found wherever a method is referenced:
-    * a positional or named invocation, or a parameterless reference (`Ident` / `Select`).
-    * An invocation whose callee did not resolve to a method counts as another call. The
-    * library functions it calls are collected in `calls`. */
-  @record class LibraryBodyScan(val libOwner: ISZ[String], val libraryFns: Set[String]) extends org.sireum.hamr.ir.MTransformer {
-    var hasArithmetic: B = F
-    var hasOtherCall: B = F
-    var calls: Set[String] = Set.empty
-
-    override def pre_langastExpBinary(o: SAST.Exp.Binary): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      if (ops.ISZOps(libraryArithmeticOps).contains(o.op)) {
-        hasArithmetic = T
-      }
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[SAST.Exp]())
-    }
-
-    override def pre_langastExpUnary(o: SAST.Exp.Unary): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      if (o.op == SAST.Exp.UnaryOp.Minus) {
-        o.exp match {
-          case _: SAST.Exp.LitZ => // a negative constant
-          case _: SAST.Exp.StringInterpolate => // a negative typed constant, e.g. s32"5"
-          case _ => hasArithmetic = T
-        }
-      }
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[SAST.Exp]())
-    }
-
-    /** Records a call of the method `res` resolved to: one of this library's functions, or
-      * anything else (including an unresolved callee, `None`). */
-    def noteCallee(res: Option[SAST.ResolvedInfo]): Unit = {
-      res match {
-        case Some(m: SAST.ResolvedInfo.Method) if m.owner == libOwner && libraryFns.contains(m.id) =>
-          calls = calls + m.id
-        case _ =>
-          hasOtherCall = T
-      }
-    }
-
-    /** The resolved callee of an invocation: the invocation's own, else its name's. */
-    @strictpure def calleeOf(attr: SAST.ResolvedAttr, ident: SAST.Exp.Ident): Option[SAST.ResolvedInfo] =
-      if (attr.resOpt.nonEmpty) attr.resOpt else ident.attr.resOpt
-
-    override def pre_langastExpInvoke(o: SAST.Exp.Invoke): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      noteCallee(calleeOf(o.attr, o.ident))
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[SAST.Exp]())
-    }
-
-    override def pre_langastExpInvokeNamed(o: SAST.Exp.InvokeNamed): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      noteCallee(calleeOf(o.attr, o.ident))
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[SAST.Exp]())
-    }
-
-    // a method referenced without an argument list, and the name of an invocation (which
-    // resolves to the same method as the invocation, so it adds nothing new there)
-    override def pre_langastExpIdent(o: SAST.Exp.Ident): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      o.attr.resOpt match {
-        case Some(_: SAST.ResolvedInfo.Method) => noteCallee(o.attr.resOpt)
-        case _ =>
-      }
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[SAST.Exp]())
-    }
-
-    override def pre_langastExpSelect(o: SAST.Exp.Select): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      o.attr.resOpt match {
-        case Some(_: SAST.ResolvedInfo.Method) => noteCallee(o.attr.resOpt)
-        case _ =>
-      }
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[SAST.Exp]())
-    }
-  }
-
-  /** The functions of GUMBO library `lib` whose executable versions get an
-    * `assume_specification` (`libraryExecSpecs`). A spec function always does: its
-    * executable wrapper delegates to the developer's verified `__developer_gumbox`. A
-    * function with a body does when `LibraryBodyScan` finds neither arithmetic nor a call
-    * of anything outside `lib` in it (callees are matched by resolved owner and name, so a
-    * same-named function of another library does not count as `lib`'s), and every function
-    * of `lib` it calls also qualifies, so that its executable and spec versions compute the
-    * same value. */
-  @pure def libraryFnsWithExecSpecs(lib: GclLib): Set[String] = {
-    var libraryFns: Set[String] = Set.empty
-    for (m <- lib.methods) {
-      libraryFns = libraryFns + m.id
-    }
-    // the object a call of one of this library's own functions resolves to
-    val libOwner: ISZ[String] = lib.containingPackage.name :+ GclResolver.GUMBO__Library
-    var ok: Set[String] = Set.empty
-    var candidates: ISZ[(String, ISZ[String])] = ISZ() // body functions that pass the scan, with their library calls
-    for (m <- lib.methods) {
-      m match {
-        case s: GclSpecMethod => ok = ok + s.id
-        case b: GclBodyMethod =>
-          val scan = LibraryBodyScan(libOwner, libraryFns)
-          b.method.bodyOpt match {
-            case Some(body) =>
-              for (stmt <- body.stmts) {
-                scan.transform_langastStmt(stmt)
-              }
-            case _ =>
-          }
-          if (!scan.hasArithmetic && !scan.hasOtherCall) {
-            candidates = candidates :+ ((b.id, scan.calls.elements))
-          }
-        case _ =>
-      }
-    }
-    // a candidate qualifies once every library function it calls has (a fixpoint, since
-    // library functions may call each other in any order)
-    var changed: B = T
-    while (changed) {
-      changed = F
-      for (c <- candidates if !ok.contains(c._1)) {
-        var allOk: B = T
-        for (callee <- c._2 if !ok.contains(callee)) {
-          allOk = F
-        }
-        if (allOk) {
-          ok = ok + c._1
-          changed = T
-        }
-      }
-    }
-    return ok
-  }
 }
 
 @sig trait GumboRustContributions extends StoreValue {
@@ -1785,7 +1580,27 @@ object GumboRustPlugin {
         var localStore = store
         var resources: ISZ[Resource] = ISZ()
 
+        // the verified executable functions of every library (plan step 8b); a spec method gets
+        // one when GUMBOX generated its developer realization, which it delegates to
+        var developerGumbox: Set[String] = Set.empty
         for (e <- c.getTheLibraryAnnexes.entries) {
+          for (d <- e._2.verusDeveloperItems if GumboRustPlugin.isDeveloperFn(d, GumboRustPlugin.developerGumboxSuffix)) {
+            developerGumbox = developerGumbox + GumboRustLibraryExec.key(e._1, GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerGumboxSuffix))
+          }
+        }
+        val libraryExec: Map[String, GumboRustLibraryExec.LibraryExec] = GumboRustLibraryExec.generate(
+          libs = GumboRustPlugin.getGclLibraryAnnexes(symbolTable),
+          developerGumbox = developerGumbox,
+          types = types,
+          tp = CRustTypePlugin.getCRustTypeProvider(store).get,
+          store = store,
+          reporter = reporter)
+
+        for (e <- c.getTheLibraryAnnexes.entries) {
+          val exec: GumboRustLibraryExec.LibraryExec = libraryExec.get(e._1) match {
+            case Some(x) => x
+            case _ => GumboRustLibraryExec.LibraryExec(items = ISZ(), verified = ISZ(), unverified = ISZ())
+          }
 
           val rootDir = s"${options.sel4OutputDir.get}/crates/${e._1}"
 
@@ -1811,19 +1626,27 @@ object GumboRustPlugin {
                 st"""// the developer's executable realizations of the GUMBO spec functions (preserved files)
                     |${(for (d <- gumboxDevs) yield st"""include!("${GumboRustPlugin.developerGumboxFile(GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerGumboxSuffix))}");""", "\n")}""") +: ISZ[RAST.Item]()
 
+            // GUMBOX's plain-Rust rendering of the functions that are not verified (codegen
+            // warned why); the verified ones are in the verus! block below
+            var unverifiedItems: ISZ[RAST.Item] = ISZ()
+            for (i <- e._2.rustItems) {
+              i match {
+                case f: RAST.Fn if !ops.ISZOps(exec.unverified).contains(f.ident.string) =>
+                case _ => unverifiedItems = unverifiedItems :+ i
+              }
+            }
+            val rustNote: ISZ[RAST.Item] = ISZ(RAST.ItemST(
+              if (unverifiedItems.isEmpty) st"// The library's functions are verified: they are in the verus! block below."
+              else st"// Not verified, so verified code can't call them (codegen warned why); the library's other functions are in the verus! block below."))
+
             val rustSection = RAST.MarkerWrap(
               marker = rustMarker,
-              items = e._2.rustItems ++ gumboxIncludes,
+              items = rustNote ++ unverifiedItems ++ gumboxIncludes,
               sep = "\n\n",
               optLastItemSep = None())
 
             val verusMarker = Marker.createSlashMarker(GumboRustUtil.GumboMarkers.gumboLibVerus)
             markers = markers :+ verusMarker
-
-            var withExecSpecs: Set[String] = Set.empty
-            for (lib <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable) if lib.name(0) == e._1) {
-              withExecSpecs = withExecSpecs ++ GumboRustPlugin.libraryFnsWithExecSpecs(lib.annex).elements
-            }
 
             // the specs live in data_inv; a Verus build sees them here too (an ordinary build
             // erases spec items, so the re-export is ghost-gated)
@@ -1845,7 +1668,7 @@ object GumboRustPlugin {
             val verusSection: ISZ[RAST.Item] = ISZ[RAST.Item] (
               RAST.MarkerWrap(
                 marker = verusMarker,
-                items = reexport ++ GumboRustPlugin.libraryExecSpecs(e._2.rustItems, e._2.verusItems, withExecSpecs),
+                items = reexport ++ (for (i <- exec.items) yield RAST.ItemST(i).asInstanceOf[RAST.Item]),
                 sep = "\n\n",
                 optLastItemSep = None()))
 

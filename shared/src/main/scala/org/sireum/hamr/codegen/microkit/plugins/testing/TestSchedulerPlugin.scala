@@ -3434,6 +3434,9 @@ object StaticContent {
               |    harness::line(format_args!("TEST | INFO  {} pre: {:?}", thread, pre));
               |  }
               |}
+              |Event::CepPreSkippedInvalidPre { thread } => {
+              |  harness::line(format_args!("TEST | INFO  {} CEP_Pre not checked: its inputs or state broke their data invariants", thread));
+              |}
               |Event::CepPostSkippedInvalidPre { thread } => {
               |  harness::line(format_args!("TEST | INFO  {} CEP_Post not checked: its inputs or state broke their data invariants", thread));
               |}""")

@@ -1485,6 +1485,54 @@ Part A design:
      declarations above it); TOML adoption keeps blanks inside quotes significant. Tests after
      the fixes: MarkerMigrationTests 30/30, GumboLibraryTests 15/15, DataInvariantTests 51/51,
      MicrokitTests 39/0/0/4.
+   **8b implemented 2026-12-23** (plan §2 8b with R8-R10, R13):
+   - **Verified library functions** (`GumboRustLibraryExec`). Every function of a library
+     crate is, inside its `verus!` block, `pub fn f(..) -> (res: R) requires <D-Inv of each
+     parameter> ensures res == f_spec(..), <D-Inv of res, split + summary>`, and Verus proves
+     it. `assume_specification`, `LibraryBodyScan` and its selection are gone, so nothing about
+     a library function is trusted. A body is the GUMBO expression in the machine types (R8):
+     each arithmetic operation of the model is one in the program, so Verus reports an
+     overflow, a division by zero or an out-of-range index that the parameters' invariants and
+     the guards don't rule out. `&`, `|` and implications short-circuit. Sizes, indices and
+     quantified variables are computed in i128. A GUMBO spec method's function delegates to the
+     developer's `f__developer_gumbox`.
+   - **Quantifiers** over an integer range are calls of a generated helper with a `while` loop.
+     The helper takes every variable in scope, and requires, and keeps as a loop invariant, the
+     function's `requires` plus the guards and enclosing ranges that dominate the quantifier
+     (R9). Its `ensures` and loop invariant are the quantifier as `SlangExpUtil` renders it for
+     the spec, the invariant over the part of the range done so far.
+   - **Not verified, with a warning** (8b.4, Q1): a function the translation can't render
+     (signed division and remainder, record or array equality, other quantifiers, unbounded
+     integer parameters or results, floats, characters, strings, calls of anything but library
+     functions and conversions), a recursive one, and one that calls such a function, keep
+     GUMBOX's plain-Rust rendering in the RUST region, outside `verus!`.
+   - **The developer's `__developer_gumbox` stub** of a library spec method gets `requires` the
+     parameters' D-Inv and `ensures` the result's (R9). An existing stub keeps its contract; one
+     whose result type has a D-Inv fails Verus until it ensures it.
+   - **The observer** checks a dispatch's input and state D-Inv before its CEP_Pre, whose library
+     calls require them; when they fail, CEP_Pre isn't evaluated (`CepPreSkippedInvalidPre`)
+     (R10). Arguments that a contract builds or transforms are not covered: in unverified
+     run-time code, such a call may break `f`'s `requires` (a run-time limitation of 8b).
+   - **Standalone verification** (R13): a library's `make verus` runs `cargo-verus verify`, which
+     also verifies the crates it depends on that are marked for verification (`data`,
+     `data_inv`, the callee libraries), as the step-3 probe showed for components. No stamp
+     files were needed.
+   - **Tests**: `GumboLibraryTests` (20 before the review fixes): the verified functions and their paths, a guard
+     that makes arithmetic safe (Collision's `Foreign::f`), the result name; new models
+     `GumboLibrary/sysml-exec` (D-Inv-typed parameters and result, a quantifier whose body needs
+     the D-Inv, a guarded unsigned division, a spec method's stub, signed division and its
+     caller not verified) and `GumboLibrary/sysml-overflow` (Verus rejects `x + 1` on an
+     unbounded i32); Verus on the library crates, and on a component that calls `next` with a
+     port value (verifies) and with a value it built that breaks the D-Inv ("precondition not
+     satisfied").
+   - **Codex's implementation review** (`codex-step8b-impl-review.md`: 3 P2, 1 P3;
+     `8/review-fixes-8b.md`): a quantifier's helper allocates its loop variable, bounds, result
+     and own name fresh against the model's names; an integer-valued conditional whose branches
+     the spec renders at different types is not verified; an inclusive range returns at its
+     last value instead of incrementing past it (i128::MAX); inside a nested helper, quantified
+     variables in scope render as `(<v> as int)` in spec text. Quantifiers over array elements
+     stay unsupported: the spec rendering has none either. Tests: `GumboLibraryTests` 22, new
+     codegen-only model `GumboLibrary/sysml-mixed`.
 9. Tests and models: `GumboTest/data-invariants` (floats: expect the lint error); Isolette
    (`Temp_i` etc.; run Verus on all components); firewall-simple
    (`StructuredEthernetMessage_i`, enum-only invariant); a SysML model with an indexed

@@ -181,6 +181,9 @@ object ContractObserverPlugin {
               |  log::warn!("*** CONTRACT VIOLATION: {} state variables do not satisfy their data invariants ***", thread);
               |  log::warn!("{} pre: {:?}", thread, pre);
               |}
+              |$crateName::Event::CepPreSkippedInvalidPre { thread } => {
+              |  log::warn!("{} pre check skipped: its inputs or state broke their data invariants", thread);
+              |}
               |$crateName::Event::CepPostSkippedInvalidPre { thread } => {
               |  log::warn!("{} post check skipped: its inputs or state broke their data invariants", thread);
               |}""")
@@ -849,6 +852,17 @@ object ContractObserverPlugin {
             }
             if (items.isEmpty) None() else Some(st"${(items, "\n")}")
           }
+          // the D-Inv checks come first: CEP_Pre may call a GUMBO library function, whose
+          // executable version requires its arguments' invariants (plan step 8b, §5 R10)
+          val guardedPreCheck: ST =
+            if (inputsDInvOpt.nonEmpty)
+              st"""if self.inv_ok_$threadId {
+                  |  $preCheck
+                  |} else {
+                  |  out.report(crate::Event::CepPreSkippedInvalidPre { thread: "$threadId" });
+                  |  self.pre_ok_$threadId = true;
+                  |}"""
+            else preCheck
           dispatchArms = dispatchArms :+
             st"""crate::Thread::$threadId => {
                 |  s.focus(Some(crate::Thread::$threadId));
@@ -861,8 +875,8 @@ object ContractObserverPlugin {
                 |    self.pre_$threadId = None;
                 |    self.pre_ok_$threadId = true;
                 |  } else {
-                |    $preCheck
                 |    $dInvCheckOpt
+                |    $guardedPreCheck
                 |    self.pre_$threadId = Some(pre);
                 |  }
                 |}"""
@@ -1451,6 +1465,9 @@ object ContractObserverPlugin {
           st"""/// A thread's pre-state state variables break their data invariants: the thread's own
               |/// fault (its previous dispatch, or something between dispatches), not a sender's.
               |StateDInvViolation { thread: &'static str, pre: &'a dyn core::fmt::Debug },
+              |/// The dispatch's inputs or state broke their data invariants, so its CEP_Pre, whose
+              |/// library calls require them, wasn't evaluated.
+              |CepPreSkippedInvalidPre { thread: &'static str },
               |/// The dispatch's inputs or state broke their data invariants, so its CEP_Post, whose
               |/// other parts may rely on them, wasn't evaluated.
               |CepPostSkippedInvalidPre { thread: &'static str },""")

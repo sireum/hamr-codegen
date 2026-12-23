@@ -6,7 +6,7 @@ import org.sireum.hamr.codegen.common.CommonUtil.{IdPath, Store}
 import org.sireum.hamr.codegen.common.{STUtil, StringUtil}
 import org.sireum.hamr.codegen.common.util.HamrCli
 import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlThread, GclAnnexClauseInfo, GclSymbolTable, SymbolTable}
-import org.sireum.hamr.codegen.common.types.{AadlTypes, SlangType}
+import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, SlangType}
 import SlangExpUtil.{Context, TargetLanguage}
 import org.sireum.hamr.codegen.microkit.plugins.rust.component.CRustComponentPlugin
 import org.sireum.hamr.codegen.microkit.plugins.rust.types.{CRustTypeNameProvider, CRustTypeProvider}
@@ -465,13 +465,34 @@ object GumboRustUtil {
           |
           |The semantics of the GUMBO spec function are entirely defined by the developer-supplied implementation.""")))
 
+    // A library's developer realization may assume the D-Inv of its parameters and must
+    // establish that of its result, which the library function it backs requires and ensures
+    // (plan step 8b, §5 R9)
+    @pure def aadlTypeOf(t: SAST.Type): AadlType = {
+      val ids: ISZ[String] = for (id <- t.asInstanceOf[SAST.Type.Named].name.ids) yield id.value
+      return tp.getRepresentativeType(aadlTypes.getTypeByPath(ids))
+    }
+    var developerRequires: ISZ[RAST.Expr] = ISZ()
+    var developerEnsures: ISZ[RAST.Expr] = ISZ(RAST.ExprST(st"res == ${verusFunctionName}(${(developerArgs, ", ")})"))
+    if (isLibraryMethod) {
+      for (p <- m.sig.params) {
+        GumboRustDInvContracts.dInvOf(aadlTypeOf(p.tipe), tp, store) match {
+          case Some(info) => developerRequires = developerRequires :+ GumboRustDInvContracts.combined(info, p.id.value, s"parameter ${p.id.value}")
+          case _ =>
+        }
+      }
+      GumboRustDInvContracts.dInvOf(aadlTypeOf(m.sig.returnType), tp, store) match {
+        case Some(info) => developerEnsures = developerEnsures ++ GumboRustDInvContracts.split(info, "res", "result", T, store)
+        case _ =>
+      }
+    }
     val developerContract: Option[RAST.FnContract] = {
       if (target == TargetLanguage.rust)
         Some(RAST.FnContract(
           optRequiresMarker = None(),
-          requires = ISZ(),
+          requires = developerRequires,
           optEnsuresMarker = None(),
-          ensures = ISZ(RAST.ExprST(st"res == ${verusFunctionName}(${(developerArgs, ", ")})"))))
+          ensures = developerEnsures))
       else None()
     }
 
