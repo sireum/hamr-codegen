@@ -172,7 +172,16 @@ object MicrokitReporterPlugin {
 
       val threadid = MicrokitUtil.getComponentIdPath(t)
 
-      val protectionDomain = msd.getProtectionDomain(threadid).get.protection_domains(0)
+      // (guarded, ReportLookup: a missing monitor or child protection domain gives a warning, and no memory-map links)
+      val protectionDomainOpt: Option[MSDContainers.protection_domain] = msd.getProtectionDomain(threadid) match {
+        case Some(mon) if mon.protection_domains.nonEmpty => Some(mon.protection_domains(0))
+        case Some(_) =>
+          reporter.warn(None(), ReportLookup.kind, s"The protection domain ${threadid}_MON in microkit.system has no child protection domain; its memory maps are not linked")
+          None()
+        case _ =>
+          reporter.warn(None(), ReportLookup.kind, s"Could not find the protection domain ${threadid}_MON in microkit.system; its memory maps are not linked")
+          None()
+      }
 
       val inPorts = t.getPorts().filter(p => p.direction == Direction.In && !StoreUtil.isSynthetic(p.path, localStore))
       val outPorts = t.getPorts().filter(p => p.direction == Direction.Out && !StoreUtil.isSynthetic(p.path, localStore))
@@ -223,13 +232,19 @@ object MicrokitReporterPlugin {
           case _ =>
         }
 
-        protectionDomain.maps.filter(m => ops.StringOps(m.setvar_vaddr.get).startsWith(key)) match {
-          case ISZ(e) =>
-            realizations = realizations :+ PortLanguageArtifact(
-              name = "Memory Map",
-              title = "Memory Map",
-              pos = e.pos)
-          case x => halt(s"Didn't find a unique map for ${key}: Found ${x.size} in $x")
+        protectionDomainOpt match {
+          case Some(protectionDomain) =>
+            // (guarded: a map without setvar_vaddr is not a candidate; none or several give a warning and no link)
+            val cands = protectionDomain.maps.filter(m => m.setvar_vaddr.nonEmpty && ops.StringOps(m.setvar_vaddr.get).startsWith(key))
+            ReportLookup.unique(cands = cands, what = s"the memory map of $key", path = "microkit.system", reporter = reporter) match {
+              case Some(e) =>
+                realizations = realizations :+ PortLanguageArtifact(
+                  name = "Memory Map",
+                  title = "Memory Map",
+                  pos = e.pos)
+              case _ =>
+            }
+          case _ =>
         }
 
         if (p.feature.identifier.pos.nonEmpty) {

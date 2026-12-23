@@ -447,3 +447,63 @@ The first run's fixture failures were all oracle conventions, now handled in the
 - xmllint exits 0 after a namespace error, so any `error :` line now counts as a rejection.
 
 Not reviewed: step 7 and its tools.
+
+## Step 8: MSD integration (2026-12-23, uncommitted)
+
+**The projection.** `MsdLegacyProjection` (Slang, in the reporter's package) projects the general-purpose XML index
+onto `MSDContainers.system`, as matrix rows M1–M5 say. It is the only Microkit-specific reading of the index.
+- **M1:** elements and attributes are matched by name as written, as the old reader matches SAX's qualified names.
+  Where the old reader throws, the projection warns and goes on:
+  - an unknown element is skipped;
+  - a missing attribute is an empty value;
+  - a channel without exactly two `end` children is skipped;
+  - a missing `program_image`, `vcpu`, or `xi:include` is an empty one at its parent's position;
+  - a missing schedule file is a warning; the old reader errors on it, and the report was suspended.
+
+  A root other than `system`, or none, gives a warning and no system.
+- **M2 (DF1 (b)):** each position is the element's real span (`SourceText.pos`), from the start tag's `<` through the
+  end tag's `>`, which is inclusive, with offset and length.
+- **M3–M5:** kinds from names, the index's logical attribute values, and document order.
+- An element recovery touched gives a warning and is projected.
+
+**The selector (DF3).** `Parsers_Ext.parseMSD` reads the system property `org.sireum.hamr.codegen.parsers.msd`, else
+the environment variable `HAMR_MSD_PARSER`, with the values `legacy` (the default) and `robust`. An unknown value
+warns and uses the old reader.
+- `parseMSDRobust` passes XML syntax errors on as warnings and uses the recovered index.
+- It adds the note "The Microkit system description was read with the robust parser" to the report, once per run.
+
+**The consumer (`MicrokitReporterPlugin`).** Both readers now go through guarded lookups.
+- `getProtectionDomain(…).get.protection_domains(0)` became a guarded lookup. A missing monitor, or one without a
+  child protection domain, gives a warning, and the thread's memory maps are not linked.
+- The map lookup no longer takes `.get` of a missing `setvar_vaddr`. Its `halt` became `ReportLookup.unique`: none
+  or several give a warning and no link.
+
+**Parity (criterion 5).** `MsdReporterParityTest` has 4 tests, all passing.
+- **Corpus:** 183 system descriptions: 43 in resources, 95 in results, and 45 from the bundles, written out with
+  their schedule files.
+  - The old reader reads 165, with 9,314 elements; all are equal in content and order.
+  - Every begin is equal (the `<` of the element's own name), and every end is the old one less one column (DF1 (b)).
+  - Every robust position has an offset and a length. No difference fell into another category.
+  - On the 18 the old reader rejects (VM board files, initial drafts without a schedule), the robust reader reads or
+    warns, without an exception.
+- **Differential fixtures:** LF, CRLF, references in attributes, a comment before a tag, a multi-line start tag,
+  irqs, setvars, a virtual machine, nested protection domains. Each gives exactly its categories: the old reader's
+  begin quirks (another `<` after the tag on the line where it ends; another start tag ending on that line) appear
+  only where the source has them.
+- **Negative tests:** a dropped memory region or map, reordered protection domains, a changed attribute, a renamed
+  domain, dropped channels, and a moved begin are each differences.
+- **Damage the old reader rejects:** an unknown element, a missing attribute, a one-ended channel, a missing
+  `program_image`, `vcpu`, or `xi:include`, and an unclosed element. Each is projected with its warning. A root other
+  than `system` gives a warning and none.
+- **The selector:** the default, `robust` with its note, and an unknown value.
+
+**End to end.** MicrokitTests passed 39 of 39 (4 ignored) with each reader, in separate clones of the core, one run
+after the other.
+- The 40 reports of each run are kept in the review archive (`phase6-tools/reports-legacy-vs-robust/`, with
+  `reportdiff.py` and its output).
+- The 20 READMEs are byte-identical, since links use only begin lines and those are unchanged.
+- The 20 JSON reports differ only by the robust reader's note, and in 169 memory-map positions: the end column one
+  less, offset and length filled in. That is DF1 (b), and nothing else.
+- No expected output and no tracked file was changed by the runs. Type check clean.
+
+Not reviewed: steps 6–8.
