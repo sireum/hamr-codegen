@@ -779,8 +779,13 @@ object GumboXGen {
 
             assert (handler.port.typedOpt.nonEmpty)
             val aadlPort = component.getPorts().filter(p => p.identifier == handlerId)
-            val (aadlPortType, _) = GumboXGenUtil.getAadlType(handler.port.typedOpt.get.asInstanceOf[AST.Typed.Name], aadlTypes)
             assert(aadlPort.size == 1)
+            // The port's own AADL type: the handler's Slang typing of an array-typed port is IS[I, E], which
+            // getAadlType cannot map back (an event port's art.Empty it can)
+            val aadlPortType: AadlType = aadlPort(0) match {
+              case p: AadlFeatureData => p.aadlType
+              case _ => GumboXGenUtil.getAadlType(handler.port.typedOpt.get.asInstanceOf[AST.Typed.Name], aadlTypes)._1
+            }
             val aadlPortParam = GGPortParam(
               port = aadlPort(0),
               componentNames = componentNames,
