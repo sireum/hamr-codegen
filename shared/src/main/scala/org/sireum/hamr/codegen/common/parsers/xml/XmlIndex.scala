@@ -105,14 +105,23 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
 
   /** the child elements of element `id` (-1: the top-level ones) named `name` as written (`*`: any) */
   @pure def childElements(id: Z, name: String): ISZ[XmlNode] = {
+    if (name != "*") {
+      // (a named step through the index by parent and name: the path query's steps do not scan siblings)
+      return for (c <- byChild.lookup(st"$id:$name".render)) yield nodes(c)
+    }
     val r = Buffer.create[XmlNode]()
     for (c <- children(id)) {
       val nd = nodes(c)
-      if (nd.isElement && (name == "*" || nd.name == name)) {
+      if (nd.isElement) {
         r.append(nd)
       }
     }
     return r.toIS
+  }
+
+  /** the elements by parent and name as written (`<parent id>:<name>`, -1 at the top level; built once) */
+  @memoize def byChild: StrIndex = {
+    return StrIndex.build(for (nd <- nodes) yield if (nd.isElement) Some(st"${nd.parent}:${nd.name}".render) else None[String]())
   }
 
   /** the elements by name as written (built once, for repeated lookups) */

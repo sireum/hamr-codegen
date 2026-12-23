@@ -208,26 +208,42 @@ object JsonSyntax {
   }
 
   /** A container at the cursor opens deeper than `limits.maxDataNesting`: it is added, reported, and uncertain, and its
-    * content, through its matching closer (openers and closers of either kind counted: linear), skipped as one recovered
-    * region */
+    * content skipped as one recovered region, matching closers as the parser does (Codex p6c #2): openers keep their kind
+    * on an explicit stack; a closer closes up to the nearest opener of its kind inside the skipped region (searched at
+    * most `maxSearch` deep), and one matching none there ends the skip before it (left to the parser: it closes, or is
+    * reported by, a container outside). Linear. */
   def tooDeep(): Unit = {
     val t = cur
     val kind: JsonValueKind.Type = if (t.kind == JsonTokenKind.LBrace) JsonValueKind.Object else JsonValueKind.Array
     val id = add(kind, t.span)
-    var depth: Z = 0
+    val kinds = Buffer.create[B]()
+    kinds.append(t.kind == JsonTokenKind.LBrace)
     var e = t.span.end
-    var more = T
-    while (more && cur.kind != JsonTokenKind.Eof) {
+    advance()
+    var stop = F
+    while (kinds.size > 0 && !stop && cur.kind != JsonTokenKind.Eof) {
       val k = cur.kind
       if (k == JsonTokenKind.LBrace || k == JsonTokenKind.LBracket) {
-        depth = depth + 1
+        kinds.append(k == JsonTokenKind.LBrace)
+        e = cur.span.end
+        advance()
       } else if (k == JsonTokenKind.RBrace || k == JsonTokenKind.RBracket) {
-        depth = depth - 1
-      }
-      e = cur.span.end
-      advance()
-      if (depth == 0) {
-        more = F
+        val isObj = k == JsonTokenKind.RBrace
+        val floor: Z = if (kinds.size > limits.maxSearch) kinds.size - limits.maxSearch else 0
+        var j = kinds.size - 1
+        while (j >= floor && kinds.data(j) != isObj) {
+          j = j - 1
+        }
+        if (j >= floor) {
+          kinds.len = j
+          e = cur.span.end
+          advance()
+        } else {
+          stop = T
+        }
+      } else {
+        e = cur.span.end
+        advance()
       }
     }
     err(t.span, s"Nested too deep (more than ${limits.maxDataNesting} containers open); the content is skipped")
@@ -289,6 +305,17 @@ object JsonSyntax {
 
   /** an object whose `{` is missing opens at the cursor (a member where a value belongs), reported and uncertain */
   def implicitObject(): Unit = {
+    if (open.size >= limits.maxDataNesting) {
+      // (no object past the nesting limit, Codex p6c #4: the member's key and `:` are skipped, its value missing)
+      err(cur.span, s"Nested too deep (more than ${limits.maxDataNesting} containers open); the member is skipped")
+      val b = cur.span.offset
+      advance()
+      val e = cur.span.end
+      advance()
+      regions.append(Region(RegionKind.Recovered, Span(b, e - b), "nested too deep"))
+      add(JsonValueKind.Missing, Span(b, 0))
+      return
+    }
     err(cur.span, "Expected '{' before the member")
     val id = add(JsonValueKind.Object, Span(cur.span.offset, 0))
     vals.data(id) = vals.data(id)(uncertain = T)

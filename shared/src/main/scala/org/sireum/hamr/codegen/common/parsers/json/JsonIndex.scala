@@ -125,7 +125,8 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
       for (c <- cur) {
         val v = values(c)
         if (v.kind == JsonValueKind.Object) {
-          for (m <- children(c) if key(m) == tok) {
+          // (through the member index: a step does not scan the object's members)
+          for (m <- byMember.lookup(st"$c:$tok".render)) {
             next.append(m)
           }
         } else if (v.kind == JsonValueKind.Array && index >= 0) {

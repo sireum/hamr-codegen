@@ -563,33 +563,85 @@ object XmlSyntax {
     }
   }
 
-  /** Element `id` opens deeper than `limits.maxDataNesting`: it is reported and uncertain, and its content, through
-    * its matching end tag, is skipped as one recovered region (start and end tags counted from the tokens: linear) */
+  /** Element `id` opens deeper than `limits.maxDataNesting`: it is reported and uncertain, and its content is skipped
+    * as one recovered region, matching tags as the parser does (Codex p6c #1): a start tag counts when its name is read
+    * (one missing its `>` included) and an empty-element tag closes it; an end tag closes up to the nearest open element
+    * of its name inside the skipped region (searched at most `maxSearch` deep), and one matching none there but an
+    * element open outside it ends the skip before it (left to the parser, which closes the skipped element as not
+    * closed); one matching nothing is skipped. The skipped element's names are kept on an explicit stack: linear. */
   def tooDeep(id: Z): Unit = {
     val b = cur.span.offset
     var e = b
-    var depth: Z = 1
+    val names = Buffer.create[String]()
+    names.append(nodes.data(id).name)
     var inStart = F
-    var inEnd = F
-    while (depth > 0 && cur.kind != XmlTokenKind.Eof) {
+    var stop = F
+    while (names.size > 0 && !stop && cur.kind != XmlTokenKind.Eof) {
       val k = cur.kind
       if (k == XmlTokenKind.TagOpen) {
         inStart = T
-      } else if (k == XmlTokenKind.EndTagOpen) {
-        inEnd = T
-      } else if (k == XmlTokenKind.EmptyTagClose) {
-        inStart = F
-      } else if (k == XmlTokenKind.TagClose) {
-        if (inEnd) {
-          depth = depth - 1
-        } else if (inStart) {
-          depth = depth + 1
+        e = cur.span.end
+        advance()
+        if (cur.kind == XmlTokenKind.Name) {
+          names.append(source.text(cur.span))
+          e = cur.span.end
+          advance()
+        } else {
+          inStart = F
         }
+      } else if (k == XmlTokenKind.EmptyTagClose && inStart) {
+        names.len = names.size - 1
         inStart = F
-        inEnd = F
+        e = cur.span.end
+        advance()
+      } else if (k == XmlTokenKind.TagClose && inStart) {
+        inStart = F
+        e = cur.span.end
+        advance()
+      } else if (k == XmlTokenKind.EndTagOpen) {
+        inStart = F
+        val nameOpt: Option[String] =
+          if (pos + 1 < ts.size && ts(pos + 1).kind == XmlTokenKind.Name) Some(source.text(ts(pos + 1).span)) else None()
+        val floor: Z = if (names.size > limits.maxSearch) names.size - limits.maxSearch else 0
+        var j = names.size - 1
+        while (j >= floor && Some(names.data(j)) != nameOpt) {
+          j = j - 1
+        }
+        var outside = F
+        if (j < floor) {
+          // (an element open outside, searched at most `maxSearch` deep, as the parser searches)
+          val ofloor: Z = if (open.size > limits.maxSearch) open.size - limits.maxSearch else 0
+          var o = open.size - 1
+          while (o >= ofloor && !outside) {
+            if (Some(nodes.data(open.data(o)).name) == nameOpt) {
+              outside = T
+            }
+            o = o - 1
+          }
+        }
+        if (j < floor && outside) {
+          // (it closes an element open outside the skipped region: the parser closes this one as not closed)
+          stop = T
+        } else {
+          // (the end tag, through its `>`)
+          e = cur.span.end
+          advance()
+          while (cur.kind == XmlTokenKind.Name || cur.kind == XmlTokenKind.Bad) {
+            e = cur.span.end
+            advance()
+          }
+          if (cur.kind == XmlTokenKind.TagClose) {
+            e = cur.span.end
+            advance()
+          }
+          if (j >= floor) {
+            names.len = j
+          }
+        }
+      } else {
+        e = cur.span.end
+        advance()
       }
-      e = cur.span.end
-      advance()
     }
     val nd = nodes.data(id)
     err(nd.startTagSpan, s"'${nd.name}' is nested too deep (more than ${limits.maxDataNesting} elements open); its content is skipped")

@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.microkit.plugins.reporting
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.xml.{XmlIndex, XmlNode}
+import org.sireum.hamr.codegen.common.parsers.xml.{XmlIndex, XmlLexer, XmlNode}
 import org.sireum.hamr.codegen.microkit.plugins.reporting.MSDContainers._
 import org.sireum.message.{Position, Reporter}
 
@@ -44,12 +44,14 @@ object MsdLegacyProjection {
     }
     note(idx, root, reporter)
     var schedule: Option[domain_schedule] = None()
+    // (the protection domains built so far, by element id: one table for the whole projection, Codex p6c #5)
+    val built = MSZ.create[Option[protection_domain]](idx.nodes.size, None())
     val pds = Buffer.create[protection_domain]()
     val mrs = Buffer.create[memory_region]()
     val chs = Buffer.create[channel]()
     for (c <- idx.childElements(root.id, "*")) {
       if (c.name == "protection_domain") {
-        pds.append(protectionDomainTree(idx, c, reporter))
+        pds.append(protectionDomainTree(idx, c, built, reporter))
       } else if (c.name == "memory_region") {
         note(idx, c, reporter)
         mrs.append(memory_region(name = attr(idx, c, "name", reporter), size = attr(idx, c, "size", reporter),
@@ -108,22 +110,27 @@ object MsdLegacyProjection {
   }
 
   /** whether `raw`, an attribute value as written, holds an entity reference other than the five predefined ones
-    * (which only a DTD could define) */
+    * (which only a DTD could define). An `&` looks ahead only over the name characters after it, and the scan goes on
+    * after them: linear (Codex p6c #6). */
   @pure def unexpanded(raw: String): B = {
     val cs = conversions.String.toCis(raw)
     var i: Z = 0
     while (i < cs.size) {
       if (cs(i) == '&' && i + 1 < cs.size && cs(i + 1) != '#') {
         var j = i + 1
-        while (j < cs.size && cs(j) != ';') {
+        while (j < cs.size && XmlLexer.isNameChar(cs(j))) {
           j = j + 1
         }
-        val name = conversions.String.fromCis(ops.ISZOps(cs).slice(i + 1, j))
-        if (j < cs.size && name != "lt" && name != "gt" && name != "amp" && name != "apos" && name != "quot") {
-          return T
+        if (j < cs.size && cs(j) == ';' && j > i + 1) {
+          val name = conversions.String.fromCis(ops.ISZOps(cs).slice(i + 1, j))
+          if (name != "lt" && name != "gt" && name != "amp" && name != "apos" && name != "quot") {
+            return T
+          }
         }
+        i = if (j > i + 1) j else i + 1
+      } else {
+        i = i + 1
       }
-      i = i + 1
     }
     return F
   }
@@ -167,7 +174,7 @@ object MsdLegacyProjection {
 
   /** the protection domain `top` with every one nested in it: their elements listed in preorder by an explicit stack,
     * then each built after the ones nested in it (no recursion) */
-  def protectionDomainTree(idx: XmlIndex, top: XmlNode, reporter: Reporter): protection_domain = {
+  def protectionDomainTree(idx: XmlIndex, top: XmlNode, built: MSZ[Option[protection_domain]], reporter: Reporter): protection_domain = {
     val order = Buffer.create[Z]()
     val stack = Buffer.create[Z]()
     stack.append(top.id)
@@ -182,7 +189,6 @@ object MsdLegacyProjection {
         k = k - 1
       }
     }
-    val built = MSZ.create[Option[protection_domain]](idx.nodes.size, None())
     var j = order.size - 1
     while (j >= 0) {
       val id = order.data(j)

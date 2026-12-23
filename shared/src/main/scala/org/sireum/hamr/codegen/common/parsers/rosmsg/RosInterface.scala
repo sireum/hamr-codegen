@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.common.parsers.rosmsg
 import org.sireum._
 import org.sireum.message.Reporter
 import org.sireum.hamr.codegen.common.parsers.{CommentMeta, EditPolicyHeader, LineComment, ParserLimits, Region,
-  RegionKind, SourceText, Span, Trivia, TriviaKind}
+  RegionKind, SourceText, Span, StrIndex, Trivia, TriviaKind}
 
 @enum object RosInterfaceKind {
   /** `.msg`: one section */
@@ -86,13 +86,14 @@ import org.sireum.hamr.codegen.common.parsers.{CommentMeta, EditPolicyHeader, Li
     return r.toIS
   }
 
-  /** the fields named `name`, in any section */
+  /** the fields named `name`, in any section, in order (through an index built once) */
   @pure def field(name: String): ISZ[RosEntry] = {
-    val r = Buffer.create[RosEntry]()
-    for (e <- entries if !e.isConstant && e.name == name) {
-      r.append(e)
-    }
-    return r.toIS
+    return for (id <- byFieldName.lookup(name)) yield entries(id)
+  }
+
+  /** the fields by name */
+  @memoize def byFieldName: StrIndex = {
+    return StrIndex.build(for (e <- entries) yield if (e.isConstant) None[String]() else Some(e.name))
   }
 
   /** the constants, in every section */
