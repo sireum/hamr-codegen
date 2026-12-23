@@ -394,3 +394,56 @@ section.
 The unit tests still pass after these fixes: `XmlParserUnitTest` 7, `JsonParserUnitTest` 5, `TomlParserUnitTest` 6,
 `RosInterfaceUnitTest` 5, each corpus sweep with no errors. The type check is clean. Not reviewed: step 6 and these
 fixes.
+
+## Step 7: corpus and oracles (2026-12-23, uncommitted)
+
+**Criterion 2.** The new `DataParserCorpusTest` is the recorded corpus run: 1 test, passing.
+- **Corpora,** per format:
+  - `resources`: the test resources, INSPECTA-models included; the expected-result bundles are themselves JSON
+    files here;
+  - `results`: what the test suites generated;
+  - `bundles`: the generated files inside the expected-result bundles, which are not on disk and which the unit-test
+    sweeps never read.
+- **Formats:** XML by content (a `.system` file is XML only when it starts with `<`); JSON by mode (strict, JSONC
+  under `.vscode/`, hash comments for `colcon.meta`); ROS 2 interfaces by kind.
+- **Manifest:** each corpus prints one, with files, bytes, tokens, the tokens parsed and those in opaque, recovered,
+  and uncertain regions, and the items by kind.
+- **Result:** 5,406 files in 10.6 s.
+  - Every file parses without an error and losslessly, so `knownDefects` is empty.
+  - No file has a recovered or uncertain region, and no XML file has an internal DTD subset (the one opaque
+    construct).
+
+| Format | Corpus | Files | Tokens | Items |
+|---|---|---|---|---|
+| XML | resources / results / bundles | 483 / 1,230 / 86 | 80,155 / 178,852 / 36,260 | 27,045 elements, 29,701 attributes, 3,908 markers |
+| JSON | resources / results / bundles | 472 / 211 / 3 | 10,348,370 / 232,857 / 120 | 2.8 M values, 69 hash-comment files, 81 policy headers |
+| TOML | resources / results / bundles | 290 / 746 / 338 | 26,756 / 68,866 / 31,357 | 19,615 keys, 6,738 Cargo dependencies |
+| ROS 2 | resources / results | 467 / 1,080 | 4,250 / 8,711 | 1,561 fields, 1,110 constants |
+
+**DF2 (a), the oracles.** The tools, outside the repository, are `phase6-tools/` in the review archive:
+`run-oracle6.sh`, `oracle/Oracle6.scala`, `Fixtures6.scala`, `xml6.py`, `toml6.py`, and a README. The run is recorded in
+`oracle/recorded-run-2026-12-23/`.
+- **XML:** the event stream against StAX, each start tag's end position included (line and UTF-16 column), and the
+  verdict against xmllint.
+- **JSON:** the token stream against Jackson's streaming parser, each token's UTF-16 offset included.
+- **TOML:** the whole typed document tree against Python's `tomllib`.
+- **ROS 2:** 38 fixtures that encode rosidl's jazzy `parser.py`.
+- **Agreement fixtures:** 89 for XML, JSON, and TOML. Good ones must be accepted by both sides with equal results,
+  bad ones rejected by both. The `-lenient` ones are those StAX or Jackson are known to accept; there the robust
+  verdict is held to xmllint's, or stands alone for JSON.
+- **Self-tests:** each comparator has one. Each kind of wrong record (a dropped, renamed, swapped, or changed event, a
+  shifted position, a flipped verdict, a changed value, kind, or key) must fail. All 924 mutations were caught.
+
+**Result:** no difference on any corpus file or fixture.
+- XML: 121,595 events;
+- JSON: 6.16 M tokens;
+- TOML: 19,615 keys;
+- xmllint: verdicts agree on all 1,799 XML files and 38 fixtures;
+- rosidl: all 38 fixtures agree.
+
+The first run's fixture failures were all oracle conventions, now handled in the adapters:
+- StAX and Jackson skip a leading BOM only on byte input; the adapters strip it and shift the positions back.
+- Jackson's streaming parser accepts an empty input, so that fixture is marked lenient.
+- xmllint exits 0 after a namespace error, so any `error :` line now counts as a rejection.
+
+Not reviewed: step 7 and its tools.
