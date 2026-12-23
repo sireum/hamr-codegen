@@ -542,8 +542,9 @@ the same envelope):
   its own, so it is exempt from criteria 1, 3, and 6.
   - Codegen corpus: 1 of 112 files rejected (`Integer_Toy.sysml`, an AGREE example).
   - hamr/sysml's own resources: 52 of 319 rejected, OMG examples beyond the subset the front end reads.
-- **What is indexed:** packages; part, port, connection, attribute, interface, allocation, enumeration, and metadata
-  definitions; part, port, connection, attribute, item, reference, and allocation usages; GUMBO subclauses and
+- **What is indexed:** packages; part, port, connection, attribute, interface, allocation, and enumeration
+  definitions (and metadata definitions once the front end builds them: its `visitMetadataDefinition` is never called,
+  so a `metadata def` is dropped before the adapter sees it); part, port, connection, attribute, item, reference, and allocation usages; GUMBO subclauses and
   libraries. Comments, documentation, textual representations, imports, aliases, and metadata placeholders are counted, not
   indexed (308 in
   the codegen corpus). A node without a front-end position is counted and not indexed: 0 in the codegen corpus, 31 in
@@ -573,12 +574,12 @@ The test resources held another session's untracked model at the time (`models/C
 | Criterion | AADL and GUMBO |
 |---|---|
 | 1 No crash | Every corpus file parses without a crash; the seeded fuzz runs 1,200 mutations of 60 files with no crash and nothing lossy (`AadlParserRecoveryTest`) |
-| 2 Coverage | Test resources: 335 files, 138,332 tokens, 0 errors; 16,287 declarations, 1,238 GUMBO clauses; 7.25% of tokens opaque (property values 9,870, non-GUMBO annex bodies 157), none uncertain or recovered. External (CASE, AGREE, gumbo- and gumbox-case-studies, HAMR-Examples, hamr-tutorials): 451 files, 0 errors outside the 5 known HAMR-Examples files in an older GUMBO grammar; 5.97% opaque. OSATE's plugin examples: 112 files, 0 errors; 5.19% opaque |
+| 2 Coverage | AADL layer (an annex body is one token). Test resources: 335 files, 138,332 tokens, 0 errors; 16,287 declarations, 1,238 GUMBO clauses; 7.25% of tokens opaque (property values 9,870, non-GUMBO annex bodies 157), none uncertain or recovered. External (CASE, AGREE, gumbo- and gumbox-case-studies, HAMR-Examples, hamr-tutorials): 451 files, 0 errors outside the 5 known HAMR-Examples files in an older GUMBO grammar; 5.97% opaque. OSATE's plugin examples: 112 files, 0 errors; 5.19% opaque. GUMBO layer (each annex's own tokens, Codex p5d #7): test resources 28,573 tokens, 31.48% parsed, 68.52% opaque (the expressions: predicates, function bodies, `modifies` lists), none uncertain or recovered; external 5,320 tokens, 68.55% opaque, 213 recovered (4.00%) and 6 uncertain, in the 5 known-defect files, the only ones with errors |
 | 2 Oracle (DA3) | OSATE's own model of every file: 334 resource and 558 external files compared, 0 failures (`phase5-tools/oracle/recorded-run-2026-12-23`, self-test 25 of 25 kinds caught) |
 | 3 Recovery | Inside the envelope: 360 cases with 0 failures; missing `end`: 56; outside it: 120; AADL grid: 580 cases; GUMBO grid: 420 cases; all 0 failures, with negative tests for unaffected siblings |
 | 4 GUMBO | Every clause of every annex against OSATE's: kind, id, owner chain, begin, end, id offset, predicates, descriptor (the oracle); and GUMBO parity of the projection (below) |
 | 5 Parity | 115 of 116 models the old scanner reads: 1,738 classifiers equal but for DA1, 51 GUMBO subclauses equal; every other difference in a category the source confirms (A2 703, DA2 9, ambiguous 17, the old scanner's one-line quirks 8). MicrokitTests 39/39 (4 ignored) with each reader; the 18 READMEs differ only in 130 links one line later (DA1) |
-| 6 Round trip | The tokens and trivia of each of the fuzz's 1,200 mutations of 60 corpus files, of every damage case, and of the round-trip fixtures (Unicode, NUL, a BOM, CRLF, unterminated strings and annex bodies, EOF trivia) reproduce the input exactly, GUMBO annex bodies tiling too, and UTF-8 re-encodes byte for byte (`AadlParserRecoveryTest`) |
+| 6 Round trip | The tokens and trivia reproduce the input exactly, GUMBO annex bodies tiling too: each of the fuzz's 1,200 mutations of 60 corpus files; every damage case inside the envelope (360), missing `end` (56), and outside it (120); every AADL (580) and GUMBO (420) grid edit (the last three groups since p5d #8); and the round-trip fixtures (Unicode, NUL, a BOM, CRLF, unterminated strings and annex bodies, EOF trivia), whose UTF-8 also re-encodes byte for byte (`AadlParserRecoveryTest`) |
 | 7 Positions | `AadlParserUnitTest` 9 fixture groups: every declaration kind, case-insensitivity, feature group types and `inverse of`, multi-line descriptors with `--`, every GUMBO clause kind with `alert` and bindings |
 | 9 Speed | Below |
 
@@ -586,7 +587,7 @@ The test resources held another session's untracked model at the time (`models/C
 |---|---|
 | 2 Coverage (on the AST) | Codegen corpus: 111 of 112 files accepted; 6,139 AST nodes met, 0 without a position; 5,831 declarations; 101 GUMBO annexes (10 libraries) re-scanned, 1,188 clauses; 0 anomalies, 0 lexical or GUMBO errors. hamr/sysml's resources (reported): 267 of 319 accepted, 4,584 declarations, 55 annexes |
 | 4 GUMBO | Against the front end's GUMBO AST: 923 clauses by kind, id, and owner, each span equal (127 functions but for their `;`); 463 descriptors; 651 predicates and 52 `modifies` expressions exactly what their clauses' delimiters give, the AST's positions within them as the front end puts them; 101 annex hosts by name and position, 101 qualified names; 35 schema elements and their spans |
-| 7 Positions | `SysmlAdapterUnitTest` 11 tests: every indexed kind, normalization (every form and anomaly), every GUMBO clause kind, the cross-check's refusals and tampered indexes, the lexer's edge cases, CRLF, acceptance, a 600-mutation fuzz |
+| 7 Positions | `SysmlAdapterUnitTest` 12 tests: the name and item spans of every indexed kind the front end builds (p5d #6), normalization (every form and anomaly), every GUMBO clause kind, the cross-check's refusals and tampered indexes, the lexer's edge cases, CRLF, acceptance, a 600-mutation fuzz |
 | 9 Speed | Below |
 
 **Speed (criterion 9).** Medians of timed rounds after warm-up, on one thread.
@@ -606,12 +607,57 @@ The test resources held another session's untracked model at the time (`models/C
 
 Runs (`p8/rec` in the session scratchpad):
 - `AadlParserUnitTest` 9/9, `AadlParserRecoveryTest` 8/8, `AadlParserCorpusTest` 5/5, `AadlReporterParityTest` 6/6;
-- `SysmlAdapterUnitTest` 11/11, `SysmlAdapterCorpusTest` 3/3;
+- `SysmlAdapterUnitTest` 11/11 (12/12 after the p5d fixes), `SysmlAdapterCorpusTest` 3/3;
 - MicrokitTests with each reader 39/39 (4 ignored).
 
 No tracked file was changed by the runs.
 
+After the p5d fixes (tests, the oracle, and this text only; no production code), the classes they touch ran again on a
+new core with the same results but the added checks: `AadlParserUnitTest` 9/9, `AadlParserRecoveryTest` 8/8,
+`AadlParserCorpusTest` 5/5 (with the GUMBO layer above), `AadlReporterParityTest` 6/6, `SysmlAdapterUnitTest` 12/12,
+`SysmlAdapterCorpusTest` 3/3; the oracle as in its recorded run (238 fixtures).
+
 Phase 5's exit criterion (§11) is met: criteria 1–7 and 9 for AADL, and 2 (on the AST), 4, 7, and 9 for the SysML
-adapter, from this recorded run, with the limitations above. Three reviews (p5a by a Claude subagent, p5b and p5c by
-Codex) had all their findings fixed. The p5c fixes and this step have not been reviewed.
+adapter, from this recorded run, with the limitations above. Four reviews (p5a by a Claude subagent; p5b, p5c, and p5d
+by Codex) had all their findings fixed (p5d below).
+
+## Codex verification of the p5c fixes and step 9 (p5d)
+
+Brief, snapshot, and review: `codex-p5d-*` in the review archive. Of the 8 p5c findings, 1, 2, and 7 are fixed in
+general; 3–6 and 8 were partial. 8 new findings (all P2), all fixed (2026-12-23):
+
+1. **An inline GUMBO header was not counted**, so its subclause could vanish.
+2. **The parity test's source checks read strings.**
+
+   Both are fixed by reading the files' tokens (`AadlLexer`, tied to OSATE by the oracle) instead of lines:
+   - a classifier header is its category words and its name at a declaration boundary (after `;`, `public`,
+     `private`, or the file's start), and its end the first `end <name> ;` after it;
+   - a GUMBO subclause is `annex gumbo` and its body token, at any column;
+   - an ambiguity is counted by headers;
+   - strings, comments, and annex bodies are single tokens or trivia.
+
+   New fixtures cover a string holding `end pr;` and an inline subclause, each with a mutation.
+3. **A lost schema `}` excused the next property:** the parser stops a schema at `property` or `abstract`, closed or
+   not. So a lost closer excuses the composition's clauses only up to there, and no "next clause after a closer";
+   a lost opener still excuses the rest (its extra `}` closes the composition early). A negative test drops the
+   property after the schema's `}` is lost.
+4. **The oracle accepted an implementation offset at its type's name in a comment:** the index's offset must be the
+   type's token in the implementation's header. A sixth `implname` fixture puts a comment holding the type's name, and
+   the self-test mutation puts the offset at a later occurrence of it; 26 kinds caught.
+5. **Schema element names and references were checked by text only:** they are now derived from the element's own
+   tokens (`label l`, `c`, `c @ l`) and compared exactly. New mutations move the name to the same name elsewhere and
+   drop the references.
+6. **Position spot checks were missing for most indexed SysML kinds:** a new unit test pins the name and item spans
+   of every other kind. A `metadata def` is not built by the front end at all (`visitMetadataDefinition` is never
+   called), which the test records and the limitations now say.
+7. **Coverage counted AADL tokens only:** the corpus test reports the GUMBO layer too (step 9's table).
+8. **The round-trip row claimed more than was run:** the damage cases and both grids now check it, as the row says.
+
+Runs after the fixes: see step 9 (the classes they touch, on a new core; the oracle's recorded run). No tracked file
+was changed by the runs.
+
+**Phase 5 is closed** (2026-12-23). That covers every step (0–9), four reviews (p5a, p5b, p5c, p5d) with all their
+findings fixed, the documented limitations, and the recorded run of step 9 as amended by the p5d section. The default
+AADL reader stays the old scanner (`HAMR_AADL_PARSER=legacy`) until Phase 9's switch-over; the SysML adapter waits for
+a consumer.
 
