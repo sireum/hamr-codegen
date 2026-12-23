@@ -173,9 +173,12 @@ object SourceText {
   * expression, pattern, and type nesting together; deeper input is reported and kept as one opaque
   * region, never a stack overflow. `maxSearch` is how far down the delimiter or marker stack a
   * mismatched closer is matched, bounding those passes to O(n · maxSearch). `maxReported` is how many
-  * parse errors of a file go to the reporter; all are counted. */
-@datatype class ParserLimits(val maxNesting: Z, val maxSearch: Z, val maxReported: Z)
+  * parse errors of a file go to the reporter; all are counted. `maxDataNesting` bounds the nesting of XML elements and
+  * JSON containers (their parsers keep explicit stacks, and real data nests deeper: the AIR models reach 105 levels);
+  * an element or container beyond it is reported and its content skipped to its matching closer as one recovered
+  * region (owner, 2026-12-23, Phase 6 option (a)). */
+@datatype class ParserLimits(val maxNesting: Z, val maxSearch: Z, val maxReported: Z, val maxDataNesting: Z)
 
 object ParserLimits {
-  val default: ParserLimits = ParserLimits(maxNesting = 128, maxSearch = 256, maxReported = 10000)
+  val default: ParserLimits = ParserLimits(maxNesting = 128, maxSearch = 256, maxReported = 10000, maxDataNesting = 10000)
 }

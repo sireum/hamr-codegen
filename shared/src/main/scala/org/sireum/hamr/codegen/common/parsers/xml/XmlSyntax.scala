@@ -26,7 +26,9 @@ import org.sireum.hamr.codegen.common.parsers.{CommentMeta, LineComment, ParserL
   * element uncertain); an attribute without `=` or a value, a duplicate attribute, a second root element, text or
   * CDATA outside the root, and a misplaced declaration or DOCTYPE are reported and kept. Lexical damage (an
   * unterminated comment, CDATA section, PI, DOCTYPE, or quoted value) runs to the end of the input, as the lexer
-  * reports. Never halts: no recursion; linear in the tokens (times `maxSearch` for a mismatched end tag). */
+  * reports. An element nested deeper than `limits.maxDataNesting` (10,000 by default) is reported and uncertain, its
+  * content skipped through its matching end tag as one recovered region. Never halts: no recursion; linear in the
+  * tokens (times `maxSearch` for a mismatched end tag). */
 object XmlSyntax {
 
   val kind: String = "XmlParser"
@@ -552,10 +554,47 @@ object XmlSyntax {
       contentSpanOpt = None(), value = "", attributes = ids.toIS, uncertain = !closedOk))
     if (empty) {
       scope.len = scopeBefore
+    } else if (open.size >= limits.maxDataNesting) {
+      scope.len = scopeBefore
+      tooDeep(id)
     } else {
       open.append(id)
       openScope.append(scopeBefore)
     }
+  }
+
+  /** Element `id` opens deeper than `limits.maxDataNesting`: it is reported and uncertain, and its content, through
+    * its matching end tag, is skipped as one recovered region (start and end tags counted from the tokens: linear) */
+  def tooDeep(id: Z): Unit = {
+    val b = cur.span.offset
+    var e = b
+    var depth: Z = 1
+    var inStart = F
+    var inEnd = F
+    while (depth > 0 && cur.kind != XmlTokenKind.Eof) {
+      val k = cur.kind
+      if (k == XmlTokenKind.TagOpen) {
+        inStart = T
+      } else if (k == XmlTokenKind.EndTagOpen) {
+        inEnd = T
+      } else if (k == XmlTokenKind.EmptyTagClose) {
+        inStart = F
+      } else if (k == XmlTokenKind.TagClose) {
+        if (inEnd) {
+          depth = depth - 1
+        } else if (inStart) {
+          depth = depth + 1
+        }
+        inStart = F
+        inEnd = F
+      }
+      e = cur.span.end
+      advance()
+    }
+    val nd = nodes.data(id)
+    err(nd.startTagSpan, s"'${nd.name}' is nested too deep (more than ${limits.maxDataNesting} elements open); its content is skipped")
+    regions.append(Region(RegionKind.Recovered, Span(b, e - b), "nested too deep"))
+    set(id, nd(span = Span(nd.span.offset, e - nd.span.offset), contentSpanOpt = Some(Span(b, e - b)), uncertain = T))
   }
 
   /** the logical value of an attribute value at `span`, its bad references reported */

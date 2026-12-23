@@ -7,7 +7,7 @@ import org.sireum.hamr.codegen.common.parsers.{CommentMeta, EditPolicyHeader, Li
   RegionKind, SourceText, Span, TriviaKind}
 
 /** The JSON parser (§7.5) over `JsonLexer`'s tokens, by mode: an explicit stack of open objects and arrays (no
-  * recursion, so nesting is bounded by memory only), every value indexed with its span, members with their keys' spans.
+  * recursion; nesting is bounded by `limits.maxDataNesting`), every value indexed with its span, members with their keys' spans.
   * The comments of `HashComment` and `Jsonc` go to `CommentMeta` (markers, placeholders, edit-policy headers); a
   * top-level `"_comment"` member is the file's edit-policy header (§4).
   *
@@ -20,7 +20,9 @@ import org.sireum.hamr.codegen.common.parsers.{CommentMeta, EditPolicyHeader, Li
   * matches (searched at most `limits.maxSearch` deep), each container it skips reported and uncertain; one that matches
   * none, and any other token where it cannot stand, is reported and skipped (a recovered region). A value missing
   * where one is required is a `Missing` value. Containers open at the end of the input close there, reported and
-  * uncertain; the values of a container recovery closed are uncertain too (they may be its parent's). A second top-level value is reported and kept. Lexical damage (an unterminated string ends at its line's
+  * uncertain; the values of a container recovery closed are uncertain too (they may be its parent's). A container
+  * nested deeper than `limits.maxDataNesting` (10,000 by default) is reported and uncertain, its content skipped
+  * through its matching closer as one recovered region. A second top-level value is reported and kept. Lexical damage (an unterminated string ends at its line's
   * end; an unterminated block comment runs to the end) is the lexer's. Never halts; linear in the tokens (times
   * `maxSearch` for a mismatched closer). */
 object JsonSyntax {
@@ -183,6 +185,10 @@ object JsonSyntax {
   def value(): Unit = {
     val t = cur
     val k = t.kind
+    if ((k == JsonTokenKind.LBrace || k == JsonTokenKind.LBracket) && open.size >= limits.maxDataNesting) {
+      tooDeep()
+      return
+    }
     if (k == JsonTokenKind.LBrace) {
       val id = add(JsonValueKind.Object, t.span)
       open.append(id)
@@ -199,6 +205,34 @@ object JsonSyntax {
       add(vk, t.span)
     }
     advance()
+  }
+
+  /** A container at the cursor opens deeper than `limits.maxDataNesting`: it is added, reported, and uncertain, and its
+    * content, through its matching closer (openers and closers of either kind counted: linear), skipped as one recovered
+    * region */
+  def tooDeep(): Unit = {
+    val t = cur
+    val kind: JsonValueKind.Type = if (t.kind == JsonTokenKind.LBrace) JsonValueKind.Object else JsonValueKind.Array
+    val id = add(kind, t.span)
+    var depth: Z = 0
+    var e = t.span.end
+    var more = T
+    while (more && cur.kind != JsonTokenKind.Eof) {
+      val k = cur.kind
+      if (k == JsonTokenKind.LBrace || k == JsonTokenKind.LBracket) {
+        depth = depth + 1
+      } else if (k == JsonTokenKind.RBrace || k == JsonTokenKind.RBracket) {
+        depth = depth - 1
+      }
+      e = cur.span.end
+      advance()
+      if (depth == 0) {
+        more = F
+      }
+    }
+    err(t.span, s"Nested too deep (more than ${limits.maxDataNesting} containers open); the content is skipped")
+    regions.append(Region(RegionKind.Recovered, Span(t.span.offset, e - t.span.offset), "nested too deep"))
+    vals.data(id) = vals.data(id)(span = Span(t.span.offset, e - t.span.offset), uncertain = T)
   }
 
   /** a value is missing at the cursor (before the token there) */

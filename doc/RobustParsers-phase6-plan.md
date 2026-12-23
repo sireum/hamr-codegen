@@ -93,7 +93,16 @@ for the other consumers: a missing or ambiguous artifact is a warning and no lin
   dtd models, e.g. in order to determine the memory layout for a board. So we eventually want dtd and schema support."
   The owner then made clear that "dtd models" means device trees (`.dts`, which describe a board's memory layout),
   a format of its own and not XML. So the later work is a device-tree parser alongside XML schema support. Neither
-  is in this phase, and the XML parser still reads no DTD: an entity reference other than the five predefined ones is kept as written
+  is in this phase, and the XML parser still reads no DTD. The owner added (2026-12-23): "we will want to support
+  device tree parsing and, if possible, resolution". Resolution means producing the resolved tree a board's memory
+  layout is read from:
+  - `/include/` and C-preprocessor includes;
+  - overlays and `&label { … }` extensions;
+  - `/delete-node/` and `/delete-property/`;
+  - labels and phandle references;
+  - `#address-cells` and `#size-cells` for `reg` and `ranges`.
+
+  That work is a separate deliverable after this phase. an entity reference other than the five predefined ones is kept as written
   (an error without a DOCTYPE), and a DTD's attribute defaults and types are not applied. The MSD projection warns
   where an attribute it uses holds such a reference (where SAX, the old reader, would expand it).
 - DF1 (b): the MSD projection gives real spans, from the `<` of the start tag through the `>` of its end tag (or of an
@@ -593,3 +602,176 @@ decided. All 17 are fixed (2026-12-23, uncommitted); the owner's direction on fi
   run's, so the uniqueness guards changed no link.
 
 Not reviewed: these fixes.
+
+## Step 9: limitations and the recorded run (2026-12-23, uncommitted)
+
+### Limitations: XML (§7.4)
+
+- **No DTD, no schema.** The parser reads XML 1.0 and Namespaces 1.0 without a DTD.
+  - A DOCTYPE's internal subset is an opaque token; its declarations are not read.
+  - An entity reference other than the five predefined ones is kept as written. That is an error without a DOCTYPE;
+    with one, it is allowed but not expanded.
+  - A DTD's attribute defaults, types, and normalization are not applied.
+  - External entities and XInclude are not followed; `xi:include` is an element like any other.
+  - No vocabulary is known: Microkit's lives only in the MSD projection.
+  - Schema support, a separate layer over the index, waits for a later deliverable (owner, 2026-12-23).
+- **Encoding.** Input is decoded text (UTF-8 in practice). The declaration's `encoding` is checked for form, not
+  used; a BOM is trivia.
+- **Recovery envelope** (`XmlSyntax`'s Scaladoc states it):
+  - an end tag that matches nothing is an `Error` node;
+  - a mismatched end tag closes up to its element, searched at most `maxSearch` (128) deep, each element it skips
+    not closed and uncertain;
+  - an element closed by recovery makes its direct children uncertain too (p6b #4);
+  - a start tag missing its `>` ends at its last attribute;
+  - lexical damage (an unterminated comment, CDATA, PI, DOCTYPE, or quoted value) runs to the end of the input.
+
+  A destroyed start tag (a lost `<` or name) makes its contents part of its parent, unflagged: the parser cannot tell
+  a lost start tag from text. Text runs are not compared in the grids: a damaged tag's text joins them.
+- **Nesting limit `limits.maxDataNesting` (10,000 by default, configurable; owner, option (a)).** An element beyond
+  it is reported and uncertain, and its content through its matching end tag is skipped as one recovered region. The
+  parser has no recursion (explicit stacks), and a larger limit reads 200,000 levels whole. The corpus's deepest XML
+  is 5 levels.
+
+### Limitations: JSON (§7.5)
+
+- **Modes.** Strict (RFC 8259), `HashComment` (`colcon.meta`), and `Jsonc` (comments and trailing commas).
+- **What is not judged.**
+  - A lone surrogate escape (`"\ud800"`) is accepted, as RFC 8259's grammar allows, and kept as written.
+  - Numbers are checked for form only, not range.
+  - Duplicate keys are kept as candidates.
+- **Recovery envelope** (`JsonSyntax`):
+  - a missing `,` or `:` is assumed; a missing key reads the member without one;
+  - a non-string key is taken as the key;
+  - a closer that matches nothing is skipped;
+  - a mismatched closer closes up to its container, at most `maxSearch` deep;
+  - a member inside an array closes the arrays up to its object; a member where a value belongs (or at the top level)
+    opens an object without its `{`;
+  - a container closed by recovery makes its values uncertain;
+  - an unterminated string ends at its line, and an unterminated block comment at the input's end.
+
+  The unescaped-quote heuristic (codegen's templates) continues a string only before a word that is not a literal. A
+  lost or added `{`, `[`, `}`, or `]` makes the next closer close another container, so later members are read in
+  another one (the Phase 5 AADL grid rule).
+- **Nesting limit `limits.maxDataNesting`,** as for XML: a container beyond it is reported and uncertain, and its
+  content through its matching closer is skipped. The corpus's deepest JSON is 105 levels: an AIR instance model,
+  `Initialize_Entrypoint_s_impl_Instance.json`.
+
+### Limitations: TOML (§7.6)
+
+- **TOML 1.0.0 in full,** semantic errors included (redefinitions, tables below values, inline tables extended,
+  arrays of tables and other kinds under one name).
+- **A leap second (`:60`) is accepted,** as TOML 1.0.0's grammar allows; Python's `tomllib` rejects it.
+- **Paths.** An array-of-tables element is the path segment `[n]`, so a quoted key spelled `[n]` reads like an index
+  in `value(path)`. The oracle tells them apart by the headers.
+- **Recovery envelope: a line.**
+  - A line that cannot be read is reported and skipped.
+  - An array missing its `]` ends where a line starts a new entry, every open array included.
+  - What cannot start a value inside an array is skipped to the next `,` or `]`.
+  - An inline table missing its `}` ends at its line.
+  - A single-line string ends at its line; a multi-line one runs to the end.
+- **Nesting limit `limits.maxNesting` (128)** for arrays and inline tables, reported, the rest of the line skipped.
+- **Cargo helpers** read every §7.6 table and written form; `cargoDependencies` rebuilds its tables on each call.
+
+### Limitations: ROS 2 interface files (§7.9)
+
+- **rosidl's jazzy rules, as its `parser.py` has them:**
+  - a line is split at its first `#`, inside quotes too;
+  - names follow its patterns;
+  - array and string bounds are positive;
+  - an empty string constant is allowed;
+  - a service has exactly one `---` line and an action two, matched exactly.
+- **Not checked:** what a field's default or a constant's value is for its type (rosidl converts values; this
+  parser keeps them as written), and whether a named type exists.
+- **Recovery envelope: a line.** A line without a name is reported and skipped; nothing spans lines.
+
+### Limitations: the MSD adapter
+
+- **Equal to the old reader** on every description it reads (M1, M3–M5), with real positions (DF1 (b)), except:
+  - a DTD-defined entity in an attribute is kept as written, with a warning (the one documented content difference);
+  - where the old reader throws, the projection warns and goes on, so a damaged or unusual description still gives a
+    report.
+- **The schedule file is checked to exist, not read,** as before.
+- **The default reader stays `legacy`** (DF3) until Phase 9's switch-over.
+
+### The recorded run
+
+Each class ran in its own clone of one compiled core (`out/p6-core`), with its own temp folder and log
+(`--java -Xmx6g`), on an Apple M3 Max with 16 cores. Other sessions' JVMs kept the load average between 11 and 30.
+`testmodes` was empty and `HAMR_REGEN_EXPECTED` unset.
+- **Revisions:** codegen `440674df` and test `70e3b003`. The working tree also had this text and the benchmark test,
+  uncommitted, and another session's uncommitted `arsit/gcl/GumboXGen.scala`.
+- **Corpus:** INSPECTA-models at `c2e54413`.
+- **Results:** `results/` holds what the test suites last generated, which is why the corpus test reads more files
+  (5,570) than in step 7 (5,406).
+
+| Criterion | XML | JSON | TOML | ROS 2 interfaces |
+|---|---|---|---|---|
+| 1 No crash | Fuzz: 1,008 mutations, 21 seeds, no crash, all lossless | 1,008 strict and 1,008 JSONC | 1,008 | 1,008 |
+| 2 Coverage | 1,847 files (resources, results, bundles), 300,859 tokens, 0 errors, no opaque (no internal subset), recovered, or uncertain token | 691 files (203.7 MB), 10.7 M tokens, 0 errors | 1,374 files, 126,979 tokens, 0 errors | 1,658 files, 13,906 tokens, 0 errors |
+| 2 Oracles (DF2) | StAX: events with written names, namespace declarations, and positions; xmllint: verdicts, 0 differences on 1,799 corpus files and 38 fixtures | Jackson: tokens and offsets, 0 differences on 686 files and 26 fixtures | tomllib: whole typed trees, 0 differences on 1,374 files and 25 fixtures | 38 rosidl fixtures, 0 disagreements |
+| 3 Recovery | Grid 202 edits; inside the envelope 10 damages; outside it 4; 0 failures, parents compared | Grid 104 + 36; inside 10; outside 2; 0 failures | Grid 224; inside 8; outside 2; 0 failures | Grid 64; inside 5; 0 failures |
+| 6 Round trip | 210 variants (BOM, NUL, non-BMP, combining, CRLF, CR) and every corpus file under 2 MB byte for byte, all formats |  |  |  |
+| 7 Positions | `XmlParserUnitTest` 7 | `JsonParserUnitTest` 5 | `TomlParserUnitTest` 6 | `RosInterfaceUnitTest` 5 |
+| 9 Speed | Below |  |  |  |
+
+**MSD adapter (criterion 5).** `MsdReporterParityTest` passes 4 of 4.
+- The old reader reads 165 of 183 descriptions, with 9,314 elements, all equal.
+- Each position is checked against an independent tag scan, and every old begin is what its rule gives.
+- MicrokitTests passes 39 of 39 (4 ignored) with each reader. The 20 READMEs are identical; the 20 JSON reports
+  differ only by the robust reader's note and by 169 memory-map ends (DF1 (b)).
+
+**Speed (criterion 9).** Medians of timed rounds after warm-up, one thread, I/O excluded (`DataParserCorpusTest`,
+under a load average of 11 to 21):
+
+| Measure | Result |
+|---|---|
+| XML corpus (1,847 files, 3.1 MB) | 690 ms; largest file (`monitor.microkit.system`, 30 KB) 4.6 ms |
+| JSON corpus (691 files, 203.7 MB) | 13.6 s (67 ms per MB) |
+| TOML corpus (1,374 files, 1.3 MB) | 265 ms; largest file 0.8 ms |
+| ROS 2 corpus (1,658 files, 179 KB) | 29 ms |
+| Generated 10,000-line files | XML 100 ms, JSON 82 ms, TOML 38 ms, ROS 2 21 ms, against the one-second target |
+| Largest AIR model (14.1 MB, DF5) | 1,196 ms median, 999 ms min: 849 ms per 10 MB, against one second (the test holds the target only below a load average equal to the core count; at load 21 to 30 an earlier run gave 1,062 ms per 10 MB, and one alone at load about 10 gave 0.81 s, or 580 ms per 10 MB) |
+| Scaling (×8 input; linear 8) | 24 shapes (parse, recovery, lookups, markers, the MSD projection), 4.5 to 13.2 |
+| Lookups on a built index | XML `elements(name)` 4.5 µs, `path` 14 µs; JSON `pointer` 11 µs and `member` 0.6 µs on the 305,691-value AIR model; TOML `value(path)` 5.9 µs, `cargoDependencies` 160 µs (rebuilt each call) |
+| MSD, the old reader against the robust one (124 descriptions) | old SAX reader 288 ms with reads; robust parse and projection 117 ms on the texts in memory |
+
+Runs: `XmlParserUnitTest` 7/7, `JsonParserUnitTest` 5/5, `TomlParserUnitTest` 6/6, `RosInterfaceUnitTest` 5/5,
+`DataParserRecoveryTest` 6/6, `DataParserCorpusTest` 2/2 (manifest and benchmark), `MsdReporterParityTest` 4/4. Their
+logs are kept in the review archive (`phase6-tools/recorded-run-2026-12-23/`), with MicrokitTests' (each reader,
+39/39) and the oracles'. No tracked file was changed by the runs.
+
+### Possible optimizations (not done; owner, 2026-12-23: keep track of them)
+
+1. **The Slang runtime boxes every character and integer it reads.**
+   - `ISZ[C]` element access allocates a boxed `C`, and `Z` arithmetic allocates `Z$MP$Long` (`Boxer.lookup`,
+     `Boxer.copyMut`).
+   - This dominates the JSON parse of the AIR model (async-profiler, cpu and allocation). It is spread over every
+     lexer loop, with no single hotspot, and its GC pressure makes identical rounds vary from 0.8 to 2.2 s.
+   - Every parser in this family pays it.
+2. **`conversions.String.toCis` boxes every character** (Phase 2). `SourceText.create` on 14 MB takes 70 to 170 ms.
+3. **The runtime's immutable `HashSMap` and `HashSSet` copy their storage on every update,** so building one entry
+   by entry is quadratic. The parsers use `StrTable` (mutable) and `StrIndex` (immutable, built once) instead. A
+   runtime fix would help every Slang program.
+4. **`ISZ :+` in a loop is quadratic;** the parsers use `Buffer`.
+5. **`TomlIndex.cargoDependencies` rebuilds its tables on each call** (160 µs on a 46-key manifest); it could be
+   memoized like the other lookups.
+
+### Decided: the data nesting limit (owner, 2026-12-23, option (a))
+
+§4 asks for "a documented, configurable nesting limit; exceeding it produces a diagnostic and a recovered region". The
+XML and JSON parsers had none: their explicit stacks bounded depth only by memory. The corpus's deepest XML is 5
+levels, and its deepest JSON 105 (an AIR model), close to the shared limit of 128.
+
+The owner chose option (a): a limit of their own.
+- `ParserLimits.maxDataNesting`, 10,000 by default, is configurable through `parseWith`.
+- An XML element or JSON container beyond it is added, reported ("nested too deep"), and uncertain, and its content
+  through its matching closer is skipped as one recovered region. The closers are counted from the tokens, so this is
+  linear.
+- `DataParserRecoveryTest` parses 200,000 levels:
+  - by default, it reports the depth and skips;
+  - after the skipped content, the parse continues: a comment after it, and an element after it in the enclosing
+    array, are read;
+  - with the limit raised to 300,000, it reads the input whole, without an error.
+- `JsonParserUnitTest` does the same for 100,000 levels.
+- After the change, all seven Phase 6 classes passed again in the recorded run's clones. The AIR model then parsed in
+  1,040 ms, or 739 ms per 10 MB, at a load average of 13.6.
