@@ -894,7 +894,7 @@ Part A design:
   | Library parameter `requires` (O10) | one recursive combined `Inv` per parameter |
   | Library result `ensures Inv(res)` (O10) | split plus combined summary; keep `res == f_spec(..)` |
   | Checker calls to checked library fns | prove the call's preconditions from facts already established on that path; a failure is a checker-generation bug |
-  | GUMBOX / runtime checks (O6) | per-clause evaluation, reporting type, clause, field path and array index (step 5: per-clause checkers exist; GUMBOX still returns one bool, so the harness message doesn't name the clause, field path or index yet) |
+  | GUMBOX / runtime checks (O6) | per-clause evaluation, reporting type, clause, field path and array index (step 5: per-clause checkers; step 7: `D_Inv_Failure_<T>` and the GUMBOX companions name the value, clause, field and first 4 indices in the harness messages; the runtime observers don't yet) |
 
   Why:
   - **Plain errors name the clause.** A combined `requires` reports only
@@ -930,7 +930,9 @@ Part A design:
   lemma-verification policy (§4.2). Step 2 settled the verification policy for the system and
   system-proof targets; step 3 the component manifests: a `GUMBO CARGO DEPENDENCIES` marker
   region holds `data_inv`, and an existing manifest without it gets codegen's missing-marker
-  error and a `Cargo.toml_fixme` (§7 step 3). Still open: library-crate manifests (step 8).
+  error and a `Cargo.toml_fixme` (§7 step 3). Step 7: the writer now adds the missing region
+  itself where that is certain to be right (§7 step 7). Still open: library-crate manifests
+  (step 8).
 - **O10. Q5. DECIDED 2026-12-18 (§6.1):** option (b) with the layout below.
   - **Layout for (b), DECIDED 2026-12-18** (Claude's proposal reviewed by Codex 2026-12-18,
     `codex-o10-review.md`). Codex picks its option 3, a common contract crate, with `data_inv`
@@ -1354,6 +1356,63 @@ Part A design:
      contract (Isolette), the headers of `trusted_assumptions.rs` and `TRUSTED_ASSUMPTIONS.md`
      no longer describe "the components below".
 7. Manifest migration and diagnostics (O9).
+   **Implemented 2026-12-22, as revised after the plan review (`7/plan-step7.md` §7,
+   `codex-step7-review.md`):**
+   - Migration (`microkit/util/MarkerMigration`, called by the writer in `CodeGen` before it
+     falls back to a `_fixme`): an existing user-editable file that lacks a region codegen now
+     emits gets the region inserted when its slot is certain, read off the generated content.
+     Only an allowlist: the component `Cargo.toml`'s GUMBO CARGO DEPENDENCIES (appended to
+     `[dependencies]`; a manifest with a multiline string, a `[dependencies.x]` subtable, a
+     dotted `dependencies.` key or two headers falls back; a key the user declared by hand is an
+     error naming the line, without a `_fixme`), and the contract regions TIME TRIGGERED
+     REQUIRES/ENSURES, NOTIFY REQUIRES/ENSURES and INITIALIZATION ENSURES, in the file's own
+     syntax (`verus!` or `#[verus_spec]`, whatever `verusAttributeSyntax` is now), reusing a
+     `requires`/`ensures` keyword the file has (a deleted placeholder leaves it), before any
+     handwritten clauses. The fn must occur once, be Verus code (a plain-Rust component falls
+     back with a message to move it to a Verus template), have balanced generics and no `where`,
+     and a contract with only requires/ensures, each keyword on its own line; comments,
+     literals and the existing marker blocks are masked before scanning. The result must
+     collect with every expected region exactly once. A warning names the regions and lines
+     added; a second run changes nothing.
+   - Retired regions: a block of NOTIFY REQUIRES/ENSURES or GUMBO CARGO DEPENDENCIES that the
+     model no longer generates at all (its last invariant went away) is an error naming its
+     lines, and the file is left alone (the collector only knows current markers, so it used to
+     keep them silently).
+   - Diagnostics (O7): `data_inv_exec` has `DInvFailure` (clause `<Pkg>::<T>::<id>`, static field
+     path with `[]` per array level, the first 4 indices) and per type `D_Inv_Failure_<T>`, the
+     checker flattened through the nested types (no strings composed at run time, no alloc),
+     verified safe; agreement with `D_Inv_<T>` is tested, not proved. The name is claimed in
+     `data_inv`'s collision check. GUMBOX gets a companion per D-Inv site
+     (`initialize_IEP_Post_DInv_failure`, `compute_CEP_Pre_DInv_failure`,
+     `compute_CEP_Pre_State_DInv_failure`, `compute_CEP_Post_DInv_failure`); the harness messages
+     name the value and clause ("Postcondition failed: out port alarm breaks the data invariant
+     Contracts::Temp::Bounds"), and a generated input or state that breaks its D-Inv is rejected
+     with that reason without indices (`HarnessResult::RejectedDInv(String)`, only in components
+     with data invariants, so the other models' harnesses are unchanged). `data_inv/README.md`
+     (overwritten, so it reaches existing projects, whose Makefiles codegen doesn't rewrite)
+     explains the messages and the `--expand-errors` override.
+   - Tests: new `MarkerMigrationTests` (17, fixtures from INSPECTA's mmm, tcp_tct and
+     ArduPilot app files; the `verus!` results are checked with Verus), `DataInvariantTests`
+     49/49 (the old-manifest test now expects migration; new: the harness names the value and
+     clause, `D_Inv_Failure_<T>` agrees with `D_Inv_<T>` on a grid, a failing GUMBOX test names
+     the bad output). MicrokitTests: the 7 models with data invariants differ only in
+     `data_inv/README.md`, `data_inv_exec`, GUMBOX and `cb_apis.rs`. MicrokitBehaviorTests
+     20/1 (was 18/3): Isolette and temp-control are migrated in place, with no `_fixme`;
+     isolate-ethernet's ArduPilot and LowLevelEthernetDriver fall back (plain Rust). On copies
+     of the migrated INSPECTA projects, `make verus` and `make test` pass for all 15 Isolette
+     and temp-control component crates except drf/dmf's `verus`, the known O3 initialize
+     put-flag failure (`internal_failure_put`).
+   - Codex's implementation review (`codex-step7-impl-review.md`) found that migration could
+     insert a region inside a block comment (P1), misread other TOML spellings of the table and
+     keys, take a block in a contract for the fn body, and treat a `#[verus_verify]` elsewhere
+     in the file as making the fn Verus code, and that a package named `DInvFailure` collides
+     with the failure type (P2s). Fixed: no insertion at a line that starts inside a comment or
+     literal; headers and keys compared in any spacing and quoting (or a fallback), unique keys
+     afterwards; the body `{` must end the item; `#[verus_verify]` must be on the fn or on an
+     item enclosing it; an error for packages named `DInvFailure`/`DInvFailureKind`. With
+     regressions for each, attribute-syntax tests that run Verus, and a bad state from
+     initialize reported as a named failure (MarkerMigrationTests 22/22, DataInvariantTests
+     50/50, MicrokitTests 39/0/0/4, MicrokitBehaviorTests 20/1 as before).
 8. O10 (decided layout, §6.3):
    - move every library's spec closure and the developer spec bodies into `data_inv`
      (namespaced `data_inv::libraries::<Lib>`);

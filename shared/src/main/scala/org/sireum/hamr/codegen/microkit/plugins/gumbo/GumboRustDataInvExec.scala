@@ -21,6 +21,13 @@ import org.sireum.message.{Position, Reporter}
 //   pub fn <T>_<clause>(value: T) -> (r: bool) ensures r == data_inv::<Pkg>::<T>_<clause>_spec(value)
 //   pub fn D_Inv_<T>(value: T) -> (r: bool) ensures r == data_inv::<Pkg>::D_Inv_<T>_spec(value)
 //   pub fn D_Inv_Guard_<T>(value: Option<T>) -> (r: bool) ensures r == data_inv::<Pkg>::D_Inv_Guard_<T>_spec(value)
+//   pub fn D_Inv_Failure_<T>(value: T) -> Option<DInvFailure>
+//
+// D_Inv_Failure_<T> (plan step 7, O7) names the first clause `value` breaks, for test messages:
+// the clause (`<Pkg>::<T>::<id>`), the field it applies to (a static path, `[]` per array
+// level) and the indices of the first 4 array levels.  It is the D-Inv checker flattened at
+// codegen through the nested types, so it composes no strings at run time (no_std, no alloc).
+// Verus verifies it safe; that it fails exactly when D_Inv_<T> does is tested, not proved.
 //
 // Each checker is verified against its spec, so it is safe on any value, valid or not: Verus
 // rejects an overflow, a division by zero or an out-of-bounds index on some path (O6).  The
@@ -57,6 +64,17 @@ object GumboRustDataInvExec {
   @strictpure def checkerPath(info: TypeInv): String = s"$crateName::${info.module}::${checkerName(simpleName(info))}"
 
   @strictpure def guardCheckerPath(info: TypeInv): String = s"$crateName::${info.module}::${guardCheckerName(simpleName(info))}"
+
+  @strictpure def failureName(simpleTypeName: String): String = s"D_Inv_Failure_$simpleTypeName"
+
+  @strictpure def failurePath(info: TypeInv): String = s"$crateName::${info.module}::${failureName(simpleName(info))}"
+
+  // the failure types data_inv_exec's root declares, next to the package modules
+  val failureTypeName: String = "DInvFailure"
+  val failureKindTypeName: String = "DInvFailureKind"
+
+  // the array levels whose indices a DInvFailure records
+  val failureIndices: Z = 4
 
   // a rendered subexpression: its text and what it is
   @datatype class RV(val text: ST,
@@ -341,7 +359,56 @@ object GumboRustDataInvExec {
       return (v.text, proofs, !failed)
     }
 
-    for (info <- infos.values if info.hasDInv) {
+    // The checks of D_Inv_Failure_<T> for the value at `valueExpr` of the type keyed `key`: its own
+    // clauses, then its fields' (records) or elements' (arrays, a loop per level; `idx` are the
+    // enclosing loops' index variables and bounds).  Mirrors the D_Inv_<T> checker.
+    @pure def failureChecks(key: String, valueExpr: String, path: String, idx: ISZ[(String, Z)]): ISZ[ST] = {
+      val info = infos.get(key).get
+      var r: ISZ[ST] = ISZ()
+      val indexArgs: ISZ[String] = for (k <- 0 until failureIndices) yield if (k < idx.size) idx(k)._1 else "0"
+      val depth: Z = if (idx.size < failureIndices) idx.size else failureIndices
+      var i: Z = 0
+      while (i < info.clausePredicates.size && i < info.clauseIds.size) {
+        r = r :+
+          st"""if !crate::${info.module}::${clauseCheckerName(info.clausePredicates(i))}($valueExpr) {
+              |  return Some(crate::DInvFailure { clause: "${info.aadlTypeName}::${info.clauseIds(i)}", field: "$path", index: [${(indexArgs, ", ")}], depth: $depth });
+              |}"""
+        i = i + 1
+      }
+      types.typeMap.get(info.aadlTypeName) match {
+        case Some(t0) =>
+          rep(t0) match {
+            case at: ArrayType =>
+              val ek = rep(at.baseType).name
+              if (infos.get(ek).nonEmpty && infos.get(ek).get.hasDInv) {
+                val n = at.dimensions(0)
+                val iv = s"i${idx.size}"
+                val outer: ISZ[ST] = for (o <- idx) yield st"0 <= ${o._1} < ${o._2},"
+                r = r :+
+                  st"""let mut $iv: usize = 0;
+                      |while $iv < $n
+                      |  invariant
+                      |    ${(outer, "\n")}
+                      |    0 <= $iv <= $n,
+                      |  decreases $n - $iv,
+                      |{
+                      |  ${(failureChecks(key = ek, valueExpr = s"$valueExpr[$iv]", path = s"$path[]", idx = idx :+ ((iv, n))), "\n")}
+                      |  $iv = $iv + 1;
+                      |}"""
+              }
+            case _ =>
+              for (f <- info.dInvFields) {
+                val fieldPath: String = if (path == "") f._1 else s"$path.${f._1}"
+                r = r ++ failureChecks(key = f._2, valueExpr = s"$valueExpr.${f._1}", path = fieldPath, idx = idx)
+              }
+          }
+        case _ =>
+      }
+      return r
+    }
+
+    for (entry <- infos.entries if entry._2.hasDInv) {
+      val info = entry._2
       types.typeMap.get(info.aadlTypeName) match {
         case Some(t0) =>
           val t = rep(t0)
@@ -429,6 +496,14 @@ object GumboRustDataInvExec {
                 |    Some(v) => ${checkerName(simple)}(v),
                 |    None => true,
                 |  }
+                |}
+                |
+                |// the first clause of D-Inv of ${info.aadlTypeName} that `value` breaks, or None (for test
+                |// messages; safe, but not proved to agree with ${checkerName(simple)}: the tests check that)
+                |pub fn ${failureName(simple)}(value: $qualifiedType) -> (r: Option<crate::DInvFailure>)
+                |{
+                |  ${(failureChecks(key = entry._1, valueExpr = "value", path = "", idx = ISZ()), "\n")}
+                |  None
                 |}"""
           addItems(info.module, items)
         case _ =>
@@ -458,6 +533,12 @@ object GumboRustDataInvExec {
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/${m._1}.rs", content, T)
     }
 
+    // the crate root declares the failure types next to the package modules
+    for (m <- moduleItems.keys if m == failureTypeName || m == failureKindTypeName) {
+      reporter.error(None(), MicrokitCodegen.toolName,
+        s"The AADL package $m has data invariants, and data_inv_exec declares a type $m of its own next to the package's module; rename the package")
+    }
+
     { // src/lib.rs
       val content =
         st"""#![cfg_attr(not(test), no_std)]
@@ -469,7 +550,76 @@ object GumboRustDataInvExec {
             |// The executable data-invariant checkers of the GUMBO data types, each verified equal to
             |// its spec predicate in data_inv (and so safe on any value), one module per AADL package
             |
+            |use vstd::prelude::*;
+            |
             |${(for (m <- moduleItems.keys) yield st"pub mod $m;", "\n")}
+            |
+            |verus! {
+            |
+            |/// Where a value breaks its type's data invariant (D_Inv_Failure_<T>): the clause
+            |/// (`<Pkg>::<T>::<id>`), the field it applies to (empty for the value itself, `[]` per array
+            |/// level) and the indices of the first $failureIndices array levels (`depth` of them are set).
+            |#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            |pub struct DInvFailure {
+            |  pub clause: &'static str,
+            |  pub field: &'static str,
+            |  pub index: [usize; $failureIndices],
+            |  pub depth: usize,
+            |}
+            |
+            |}
+            |
+            |impl DInvFailure {
+            |  /// the field path with the recorded indices filled in, written to `f`
+            |  fn write_field(&self, f: &mut core::fmt::Formatter<'_>, with_indices: bool) -> core::fmt::Result {
+            |    let mut rest = self.field;
+            |    let mut k: usize = 0;
+            |    while let Some(p) = rest.find("[]") {
+            |      write!(f, "{}", &rest[..p])?;
+            |      if with_indices && k < self.depth {
+            |        write!(f, "[{}]", self.index[k])?;
+            |      } else {
+            |        write!(f, "[]")?;
+            |      }
+            |      k = k + 1;
+            |      rest = &rest[p + 2..];
+            |    }
+            |    write!(f, "{}", rest)
+            |  }
+            |
+            |  /// the clause and field without the indices, so that proptest counts rejections by kind
+            |  pub fn without_indices(&self) -> DInvFailureKind {
+            |    DInvFailureKind(*self)
+            |  }
+            |}
+            |
+            |/// `the data invariant <clause> (field <path with indices>)`
+            |impl core::fmt::Display for DInvFailure {
+            |  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            |    write!(f, "the data invariant {}", self.clause)?;
+            |    if !self.field.is_empty() {
+            |      write!(f, " (field ")?;
+            |      self.write_field(f, true)?;
+            |      write!(f, ")")?;
+            |    }
+            |    Ok(())
+            |  }
+            |}
+            |
+            |/// A DInvFailure displayed without its indices
+            |pub struct DInvFailureKind(pub DInvFailure);
+            |
+            |impl core::fmt::Display for DInvFailureKind {
+            |  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            |    write!(f, "the data invariant {}", self.0.clause)?;
+            |    if !self.0.field.is_empty() {
+            |      write!(f, " (field ")?;
+            |      self.0.write_field(f, false)?;
+            |      write!(f, ")")?;
+            |    }
+            |    Ok(())
+            |  }
+            |}
             |"""
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/lib.rs", content, T)
     }

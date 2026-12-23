@@ -351,6 +351,10 @@ object GumboRustDataInv {
       }
       claim(info.module, dInvName(simple), s"the D-Inv of ${t.name}", pos)
       claim(info.module, dInvGuardName(simple), s"the D-Inv guard of ${t.name}", pos)
+      // data_inv_exec's failure finder D_Inv_Failure_<T> (plan step 7), which would be the checker of
+      // a type Failure_<T>
+      claim(module = info.module, fnName = s"D_Inv_Failure_${simple}_spec",
+        what = s"the D-Inv failure finder of ${t.name} in data_inv_exec", posOpt = pos)
     }
 
     // one spec fn per GUMBO invariant clause of t: (predicate name, item, clause id)
@@ -479,6 +483,48 @@ object GumboRustDataInv {
             |${(for (m <- moduleItems.keys) yield st"pub mod $m;", "\n")}
             |"""
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/lib.rs", content, T)
+    }
+
+    { // README.md: how a data-invariant failure shows up (plan step 7, O7); overwritten, so it reaches
+      // existing projects, whose Makefiles codegen doesn't rewrite
+      val content =
+        st"""${CommentTemplate.doNotEditComment_xml}
+            |
+            |# data_inv: the data invariants of the GUMBO data types
+            |
+            |For each data type with GUMBO `invariants`, this crate has a spec predicate per clause
+            |(`<T>_<clause>_spec`), their conjunction with the invariants of the types it contains
+            |(`D_Inv_<T>_spec`), and its guard for event data ports (`D_Inv_Guard_<T>_spec`, no value or a
+            |valid one). The component contracts use them, as do the system proofs; `data_inv_exec` has
+            |their executable checkers, verified equal to them, for GUMBOX and the runtime monitors.
+            |
+            |## When Verus reports a data-invariant failure
+            |
+            |- A setter's `requires`, and the `ensures` of `initialize`, compute and `notify` on state
+            |  variables and out data ports, list a type's clauses one per line
+            |  (`// D-Inv <type>::<clause>`), so the error names the clause that failed.
+            |- Elsewhere (getters, compute's `requires`, nested fields, arrays) the clause is the
+            |  combined `D_Inv_<T>_spec`. To see which conjunct failed, ask Verus to expand it, keeping the
+            |  crate's other options:
+            |
+            |  ```
+            |  make verus SMT_OPTS='--rlimit 100 --smt-option smt.random_seed=7 --expand-errors --multiple-errors 10'
+            |  ```
+            |
+            |  Add `CARGO_VERUS_OPTS='--fwd-verus-args-to roots'` to pass the options to the component's
+            |  crate only. `--expand-errors` expands one failure per function, and for an array it reaches
+            |  the quantified element without naming its index.
+            |
+            |## When a GUMBOX test reports one
+            |
+            |A test whose post-condition fails names the first value that breaks its data invariant, the
+            |clause, the field inside the value and the array indices (`data_inv_exec`'s
+            |`D_Inv_Failure_<T>`), e.g. `Postcondition failed: state variable currentSetPoint breaks the data
+            |invariant TempControl_SysVerif::SetPoint::SetPoint_Data_Invariant`. A generated input or state
+            |that breaks its data invariant is rejected with such a reason (without the indices), which
+            |proptest counts when it gives up after too many rejections.
+            |"""
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/README.md", content, T)
     }
 
     { // Cargo.toml

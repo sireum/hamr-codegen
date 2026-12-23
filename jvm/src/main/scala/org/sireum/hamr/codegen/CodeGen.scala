@@ -15,7 +15,7 @@ import org.sireum.hamr.codegen.common.util.ModelUtil.ModelElements
 import org.sireum.hamr.codegen.common.util.{CodeGenResults, ExperimentalOptions, ModelUtil}
 import org.sireum.hamr.codegen.common.{CommonUtil, DirectoryUtil, StringUtil}
 import org.sireum.hamr.codegen.microkit.MicrokitCodegen
-import org.sireum.hamr.codegen.microkit.util.{JvmMicrokitUtil, MicrokitUtil}
+import org.sireum.hamr.codegen.microkit.util.{JvmMicrokitUtil, MarkerMigration, MicrokitUtil}
 import org.sireum.hamr.ir.Aadl
 import org.sireum.message._
 import org.sireum.ops.StringOps
@@ -596,6 +596,25 @@ object CodeGen {
     return ret
   }
 
+  // the sections one side has and the other lacks (see writeOutResources)
+  @pure def unmatchedSections(invertMarkers: B,
+                              newSections: HashSMap[String, StringUtil.PosMarker],
+                              existingSections: HashSMap[String, StringUtil.PosMarker]): ISZ[String] = {
+    if (invertMarkers) {
+      return for (k <- newSections.keys if !existingSections.contains(k) &&
+        !newSections.get(k).get.marker.isInstanceOf[PlaceholderMarker]) yield k
+    } else {
+      return for (k <- existingSections.keys if !newSections.contains(k)) yield k
+    }
+  }
+
+  // the expected block markers an existing file lacks (a deleted placeholder is fine)
+  @pure def missingSectionMarkers(markers: ISZ[Marker],
+                                  existingSections: HashSMap[String, StringUtil.PosMarker]): ISZ[Marker] = {
+    return markers.filter((m: Marker) =>
+      !m.isInstanceOf[PlaceholderMarker] && !ops.ISZOps(existingSections.keys).contains(m.id))
+  }
+
   def writeOutResources(resources: ISZ[Resource], reporter: Reporter): Unit = {
     // Every generator's output funnels through here, so this is where "codegen emits
     // each resource exactly once" can actually be enforced.  A repeated path is at
@@ -671,34 +690,73 @@ object CodeGen {
                 }
               } else if (p.exists && i.markers.nonEmpty) {
 
-                val existingContent = conversions.String.toCis(p.read)
+                val existingText: String = p.read
+                // a block of a region the model no longer generates at all (e.g. its last data
+                // invariant went away): the collector doesn't know its id, so look for it here
+                val retired = MarkerMigration.retiredBlocks(existingText, i.markers)
+                if (retired.nonEmpty) {
+                  reporter.error(None(), toolName,
+                    st"""Not updating ${p.toUri}: the model no longer generates these regions. Delete each block (in
+                        |Rust, also its requires/ensures keyword if no clause remains):
+                        |  ${(for (rb <- retired) yield st"${rb._1} (lines ${rb._2}-${rb._3})", "\n  ")}""".render)
+                } else {
+
+                var existingContent = conversions.String.toCis(existingText)
                 val newContent = conversions.String.toCis(render(i))
                 val numErrors = reporter.errors.size
-                val existingSections = StringUtil.collectSectionsR(Some(p.toUri), existingContent, toolName, i.markers, reporter)
-                val newSections = StringUtil.collectSectionsR(Some(p.toUri), newContent, toolName, i.markers, reporter)
+                var existingSections = StringUtil.collectSectionsR(
+                  uriOpt = Some(p.toUri), content = existingContent, errorKind = toolName, markers = i.markers, reporter = reporter)
+                val newSections = StringUtil.collectSectionsR(
+                  uriOpt = Some(p.toUri), content = newContent, errorKind = toolName, markers = i.markers, reporter = reporter)
                 // A section that one side has and the other lacks can't be carried over: e.g. an
                 // existing block whose expected marker is now a placeholder the generated content
                 // doesn't hold, or one the collection rejected (reported above).  Don't write then.
-                val unmatched: ISZ[String] =
-                  if (i.invertMarkers) for (k <- newSections.keys if !existingSections.contains(k) &&
-                    !newSections.get(k).get.marker.isInstanceOf[PlaceholderMarker]) yield k
-                  else for (k <- existingSections.keys if !newSections.contains(k)) yield k
-
+                var unmatched: ISZ[String] = unmatchedSections(i.invertMarkers, newSections, existingSections)
                 // note we allow the user to delete placeholder markers after they are generated
-                val missingMarkers = i.markers.filter((m: Marker) =>
-                  !m.isInstanceOf[PlaceholderMarker] && !ops.ISZOps(existingSections.keys).contains(m.id))
+                var missingMarkers = missingSectionMarkers(i.markers, existingSections)
+
+                // the regions the existing file lacks: add them where that is certain to be right
+                // (MarkerMigration), else the user copies them from a _fixme
+                var migrationReason: Option[String] = None()
+                var migrationFatal: B = F
+                if (reporter.errors.size == numErrors && unmatched.isEmpty && missingMarkers.nonEmpty && !i.invertMarkers) {
+                  val mig = MarkerMigration.migrate(
+                    fileName = p.name, existing = existingText, generated = conversions.String.fromCis(newContent),
+                    markers = i.markers, missing = missingMarkers)
+                  mig.textOpt match {
+                    case Some(migrated) =>
+                      existingContent = conversions.String.toCis(migrated)
+                      existingSections = StringUtil.collectSectionsR(
+                  uriOpt = Some(p.toUri), content = existingContent, errorKind = toolName, markers = i.markers, reporter = reporter)
+                      unmatched = unmatchedSections(i.invertMarkers, newSections, existingSections)
+                      missingMarkers = missingSectionMarkers(i.markers, existingSections)
+                      reporter.warn(None(), toolName,
+                        st"Migrated ${p.toUri}: added ${(mig.notes, ", ")}. Review the change.".render)
+                    case _ =>
+                      migrationReason = Some(st"${(mig.reasons, "; ")}".render)
+                      migrationFatal = mig.fatal
+                  }
+                }
 
                 if (reporter.errors.size > numErrors || unmatched.nonEmpty) {
                   if (unmatched.nonEmpty) {
                     reporter.error(None(), toolName,
                       st"Not updating ${p.toUri}: the generated and the existing content disagree on the sections ${(unmatched, ", ")}".render)
                   }
+                } else if (missingMarkers.nonEmpty && migrationFatal) {
+                  reporter.error(None(), toolName,
+                    st"Not updating ${p.toUri}: ${migrationReason.get}".render)
                 } else if (missingMarkers.nonEmpty) {
                   val fixme = p.up / s"${p.name}_fixme"
                   fixme.writeOver(conversions.String.fromCis(newContent))
+                  val why: ST = migrationReason match {
+                    case Some(reason) => st"""
+                                        |Codegen didn't add them itself: $reason"""
+                    case _ => st""
+                  }
                   val msg =
                     st"""Existing file did not contain the following markers. Copy the markers/content found in ${fixme.toUri}
-                        |to the corresponding locations in ${p.toUri}
+                        |to the corresponding locations in ${p.toUri}$why
                         |
                         |  ${(missingMarkers, "\n\n")}"""
                   reporter.error(None(), toolName, msg.render)
@@ -717,6 +775,7 @@ object CodeGen {
                   }
 
                   reporter.info(None(), toolName, s"Wrote and preserved existing content: ${p}")
+                }
                 }
 
               } else {

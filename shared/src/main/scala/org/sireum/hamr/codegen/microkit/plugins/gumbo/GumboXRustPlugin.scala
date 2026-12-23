@@ -61,6 +61,7 @@ object GumboXRustPlugin {
                                v <- values) yield v.prettyST)
 
     entries = entries ++ (for (i <- contribs.initializeContributions.IEP_Guarantee) yield i.prettyST)
+    entries = entries ++ (for (f <- contribs.initializeContributions.IEP_Post_DInvFailure.toIS) yield f.prettyST)
 
     entries = entries ++ (for (a <- contribs.computeContributions.CEP_T_Assum__methods) yield a.prettyST)
     if (contribs.computeContributions.CEP_Pre.nonEmpty) {
@@ -72,6 +73,8 @@ object GumboXRustPlugin {
     if (contribs.computeContributions.CEP_Pre_InputsDInv.nonEmpty) {
       entries = entries :+ contribs.computeContributions.CEP_Pre_InputsDInv.get.prettyST
     }
+    entries = entries ++ (for (f <- contribs.computeContributions.CEP_Pre_DInvFailure.toIS ++
+      contribs.computeContributions.CEP_Pre_State_DInvFailure.toIS) yield f.prettyST)
 
     entries = entries ++ (for (g <- contribs.computeContributions.CEP_T_Guar__methods) yield g.prettyST)
     entries = entries ++ (for (c <- contribs.computeContributions.CEP_T_Case__methods) yield c.prettyST)
@@ -79,6 +82,7 @@ object GumboXRustPlugin {
     if (contribs.computeContributions.CEP_Post.nonEmpty) {
       entries = entries :+ contribs.computeContributions.CEP_Post.get.prettyST
     }
+    entries = entries ++ (for (f <- contribs.computeContributions.CEP_Post_DInvFailure.toIS) yield f.prettyST)
 
     return st"""${CommentTemplate.doNotEditComment_slash}
                |
@@ -183,14 +187,21 @@ object GumboXComponentContributions {
 }
 
 object GumboXInitializeContributions {
-  @strictpure def empty: GumboXInitializeContributions = GumboXInitializeContributions(ISZ(), ISZ())
+  @strictpure def empty: GumboXInitializeContributions =
+    GumboXInitializeContributions(IEP_Post_Params = ISZ(), IEP_Guarantee = ISZ(), IEP_Post_DInvFailure = None())
 }
 
 @datatype class GumboXInitializeContributions(val IEP_Post_Params: ISZ[GGParam],
-                                              val IEP_Guarantee: ISZ[RAST.Fn])
+                                              val IEP_Guarantee: ISZ[RAST.Fn],
+                                              // plan step 7: names IEP-Post's first D-Inv failure for the harness
+                                              val IEP_Post_DInvFailure: Option[RAST.Fn])
 
 object GumboXComputeContributions {
-  @strictpure def empty: GumboXComputeContributions = GumboXComputeContributions(ISZ(), ISZ(), ISZ(), ISZ(), None(), ISZ(), None(), None(), None())
+  @strictpure def empty: GumboXComputeContributions = GumboXComputeContributions(
+    CEP_T_Assum__methods = ISZ(), CEP_T_Guar__methods = ISZ(), CEP_T_Case__methods = ISZ(),
+    CEP_Pre_Params = ISZ(), CEP_Pre = None(), CEP_Post_Params = ISZ(), CEP_Post = None(),
+    CEP_Pre_StateDInv = None(), CEP_Pre_InputsDInv = None(),
+    CEP_Pre_DInvFailure = None(), CEP_Pre_State_DInvFailure = None(), CEP_Post_DInvFailure = None())
 }
 
 @datatype class GumboXComputeContributions(val CEP_T_Assum__methods: ISZ[RAST.Fn],
@@ -213,7 +224,13 @@ object GumboXComputeContributions {
                                            // plan step 5 (implementation review): the D-Inv of the in ports and
                                            // the pre-state state variables together, for the runtime observers,
                                            // which don't evaluate CEP_Post on inputs that broke them
-                                           val CEP_Pre_InputsDInv: Option[RAST.Fn])
+                                           val CEP_Pre_InputsDInv: Option[RAST.Fn],
+
+                                           // plan step 7: name the first D-Inv failure of CEP-Pre's in ports, of
+                                           // the pre-state state variables and of CEP-Post's values, for the harness
+                                           val CEP_Pre_DInvFailure: Option[RAST.Fn],
+                                           val CEP_Pre_State_DInvFailure: Option[RAST.Fn],
+                                           val CEP_Post_DInvFailure: Option[RAST.Fn])
 
 @datatype class GumboXComponentContributions(val integrationConstraints: Map[PortIdPath, ISZ[RAST.Fn]],
 
@@ -739,6 +756,107 @@ object GumboXComputeContributions {
     return ret
   }
 
+  // How a test message names a GUMBOX param
+  @pure def dInvValueName(p: GGParam): String = {
+    if (p.isStateVar) {
+      return s"state variable ${p.originName}"
+    } else if (p.isInPort) {
+      return s"in port ${p.originName}"
+    } else {
+      return s"out port ${p.originName}"
+    }
+  }
+
+  // Plan step 7 (O7): a companion of a GUMBOX site that checks D-Inv, for the test harness's
+  // messages: the first of the site's params of the given kinds that breaks its type's data
+  // invariant, named, with data_inv_exec's DInvFailure (clause, field, indices); None if none.
+  // None (no fn) when no such param has a D-Inv type.
+  @pure def dInvFailureFn(name: String, site: String, params: ISZ[GGParam], kinds: ISZ[SymbolKind.Type], types: AadlTypes,
+                          crustTypeProvider: CRustTypeProvider, store: Store, options: HamrCli.CodegenOption): Option[RAST.Fn] = {
+    var ps: ISZ[GGParam] = ISZ()
+    var checks: ISZ[ST] = ISZ()
+    for (p <- params if ops.ISZOps(kinds).contains(p.kind)) {
+      types.getTypeByPathOpt(p.aadlType) match {
+        case Some(t) =>
+          GumboRustDInvContracts.dInvOf(t, crustTypeProvider, store) match {
+            case Some(info) =>
+              ps = ps :+ p
+              val finder = GumboRustDataInvExec.failurePath(info)
+              val what = dInvValueName(p)
+              checks = checks :+ (
+                if (p.isOptional)
+                  st"""if let Some(v) = ${p.name} {
+                      |  if let Some(f) = $finder(v) {
+                      |    return Some(("$what", f));
+                      |  }
+                      |}"""
+                else
+                  st"""if let Some(f) = $finder(${p.name}) {
+                      |  return Some(("$what", f));
+                      |}""")
+            case _ =>
+          }
+        case _ =>
+      }
+    }
+    if (ps.isEmpty) {
+      return None()
+    }
+    return Some(RAST.FnImpl(
+      comments = ISZ(RAST.CommentST(
+        st"""/** The first of $site's values that breaks its data invariant, for a test's message
+            |  *
+            |  ${(paramsToComment(ps), "\n")}
+            |  */""")),
+      sig = RAST.FnSig(
+        ident = RAST.IdentString(name),
+        fnDecl = RAST.FnDecl(
+          inputs = for (p <- ps) yield p.toRustParam,
+          outputs = RAST.FnRetTyImpl(RAST.TyFixMe(st"Option<(&'static str, ${GumboRustDataInvExec.crateName}::DInvFailure)>"))),
+        verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
+      attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
+      verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
+      body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
+        st"""${(checks, "\n")}
+            |None"""))))))
+  }
+
+  // the call of a companion with the harness's variables of the same names
+  @pure def dInvFailureCall(fn: RAST.Fn): ST = {
+    return st"GUMBOX::${fn.sig.ident.prettyST}(${(for (i <- fn.sig.fnDecl.inputs) yield i.ident.prettyST, ", ")})"
+  }
+
+  // a failed post-condition's message (plan step 7): the first value that breaks its D-Inv, if any
+  @pure def postFailure(failureOpt: Option[RAST.Fn], generic: String): ST = {
+    failureOpt match {
+      case Some(fn) =>
+        return (
+          st"""TestCaseError::Fail(match ${dInvFailureCall(fn)} {
+              |  Some((what, f)) => format!("Postcondition failed: {} breaks {}", what, f),
+              |  None => "$generic".to_string(),
+              |}.into())""")
+      case _ => return st"""TestCaseError::Fail("$generic".into())"""
+    }
+  }
+
+  // the state variables initialize left that break their D-Inv (plan step 7)
+  @pure def stateAfterInitFailure(failureOpt: Option[RAST.Fn]): ST = {
+    return postFailure(failureOpt, "A state variable does not satisfy its data invariant after initialize")
+  }
+
+  // a generated input or state that breaks its D-Inv (plan step 7): rejected, naming the value and
+  // clause without indices, so that proptest's count of rejections by reason groups them
+  @pure def preDInvReject(failureOpt: Option[RAST.Fn]): Option[ST] = {
+    failureOpt match {
+      case Some(fn) =>
+        return Some(
+          st"""if let Some((what, f)) = ${dInvFailureCall(fn)} {
+              |  return HarnessResult::RejectedDInv(format!("Precondition failed: {} breaks {}", what, f.without_indices()));
+              |}""")
+      case _ => return None()
+    }
+  }
+
   // The D-Inv checks as an early return, before anything else of the contract is evaluated on
   // values that may break them (plan step 5 review: the other parts may rely on the D-Inv)
   @pure def dInvEarlyReturn(checks: ISZ[ST], desc: String): ST = {
@@ -921,7 +1039,15 @@ object GumboXComputeContributions {
           else rest)))),
         meta = ISZ())
     }
-    return GumboXInitializeContributions(sorted_IEP_Post_Params, IEP_Guarantee)
+    val IEP_Post_DInvFailure: Option[RAST.Fn] =
+      if (IEP_Guarantee.nonEmpty && D_Inv_Guards.nonEmpty)
+        dInvFailureFn(name = s"${GumboXRustUtil.getInitialize_IEP_Post_MethodName}_DInv_failure", site = "IEP-Post",
+          params = sorted_IEP_Post_Params,
+          kinds = ISZ(SymbolKind.StateVar, SymbolKind.ApiVarOutData, SymbolKind.ApiVarOutEventData), types = types,
+          crustTypeProvider = crustTypeProvider, store = store, options = options)
+      else None()
+    return GumboXInitializeContributions(
+      IEP_Post_Params = sorted_IEP_Post_Params, IEP_Guarantee = IEP_Guarantee, IEP_Post_DInvFailure = IEP_Post_DInvFailure)
   }
 
 
@@ -1487,7 +1613,28 @@ object GumboXComputeContributions {
       CEP_Post_Params = CEP_Post_Params.elements,
       CEP_Post = CEP_Post,
       CEP_Pre_StateDInv = CEP_Pre_StateDInv,
-      CEP_Pre_InputsDInv = CEP_Pre_InputsDInv)
+      CEP_Pre_InputsDInv = CEP_Pre_InputsDInv,
+      CEP_Pre_DInvFailure =
+        if (CEP_Pre.nonEmpty)
+          dInvFailureFn(name = s"${GumboXRustUtil.getCompute_CEP_Pre_MethodName}_DInv_failure", site = "CEP-Pre",
+            params = sortParams(CEP_Pre_Params.elements),
+            kinds = ISZ(SymbolKind.ApiVarInData, SymbolKind.ApiVarInEventData), types = types,
+            crustTypeProvider = crustTypeProvider, store = store, options = options)
+        else None(),
+      CEP_Pre_State_DInvFailure =
+        if (CEP_Pre_StateDInv.nonEmpty)
+          dInvFailureFn(name = s"${GumboXRustPlugin.CEP_Pre_StateDInv_MethodName}_failure", site = "the pre-state",
+            params = sortParams(CEP_Pre_Params.elements),
+            kinds = ISZ(SymbolKind.StateVarPre), types = types,
+            crustTypeProvider = crustTypeProvider, store = store, options = options)
+        else None(),
+      CEP_Post_DInvFailure =
+        if (CEP_Post.nonEmpty)
+          dInvFailureFn(name = s"${GumboXRustUtil.getCompute_CEP_Post_MethodName}_DInv_failure", site = "CEP-Post",
+            params = sortParams(CEP_Post_Params.elements),
+            kinds = ISZ(SymbolKind.StateVar, SymbolKind.ApiVarOutData, SymbolKind.ApiVarOutEventData), types = types,
+            crustTypeProvider = crustTypeProvider, store = store, options = options)
+        else None())
   }
 
   @pure def buildGumboxTestMethods(thread: AadlThread,
@@ -1502,12 +1649,36 @@ object GumboXComputeContributions {
     var cb_api_Items: ISZ[RAST.Item] = ISZ()
     var tests_rs_Items: ISZ[ST] = ISZ()
 
+    // plan step 7: a component with data invariants names the value and clause that failed; a
+    // generated input or state that breaks its D-Inv is rejected with that reason (RejectedDInv)
+    val hasDInvFailure: B = initializeContributions.IEP_Post_DInvFailure.nonEmpty ||
+      computeContributions.CEP_Pre_DInvFailure.nonEmpty || computeContributions.CEP_Pre_State_DInvFailure.nonEmpty ||
+      computeContributions.CEP_Post_DInvFailure.nonEmpty
+    val rejectedDInv: ISZ[RAST.EnumValue] =
+      if (hasDInvFailure) ISZ(RAST.EnumValue(RAST.Visibility.Private, RAST.IdentString("RejectedDInv(String)"), None()))
+      else ISZ()
+    // the macros' arm for it: proptest counts rejections by reason
+    val rejectedDInvArm: Option[ST] =
+      if (hasDInvFailure)
+        Some(
+          st"""$$crate::test::util::cb_apis::HarnessResult::RejectedDInv(reason) => {
+              |  return Err(proptest::test_runner::TestCaseError::reject(reason))
+              |}""")
+      else None()
+    val initRejectedDInvArm: Option[ST] =
+      if (hasDInvFailure)
+        Some(
+          st"""$$crate::test::util::cb_apis::HarnessResult::RejectedDInv(_) => {
+              |  unreachable!("This branch is infeasible")
+              |}""")
+      else None()
+
     cb_api_Items = cb_api_Items :+ RAST.EnumDef(
       attributes = ISZ(),
       visibility = RAST.Visibility.Public,
       ident = RAST.IdentString("HarnessResult"),
       items = ISZ[RAST.EnumValue](
-        RAST.EnumValue(RAST.Visibility.Private, RAST.IdentString("RejectedPrecondition"), None()),
+        RAST.EnumValue(RAST.Visibility.Private, RAST.IdentString("RejectedPrecondition"), None())) ++ rejectedDInv ++ ISZ[RAST.EnumValue](
         RAST.EnumValue(RAST.Visibility.Private, RAST.IdentString("FailedPostcondition(TestCaseError)"), None()),
         RAST.EnumValue(RAST.Visibility.Private, RAST.IdentString("Passed"), None())))
 
@@ -1534,7 +1705,7 @@ object GumboXComputeContributions {
             st"""// [CheckPost]: invoke the oracle function
                 |if !GUMBOX::${iep_post.sig.ident.string} (${(for (p <- sorted_iep_post_param) yield p.name, ", ")}) {
                 |  return HarnessResult::FailedPostcondition(
-                |    TestCaseError::Fail("Postcondition failed: incorrect output behavior".into())
+                |    ${postFailure(initializeContributions.IEP_Post_DInvFailure, "Postcondition failed: incorrect output behavior")}
                 |  );
                 |}
                 |""")
@@ -1583,6 +1754,7 @@ object GumboXComputeContributions {
             |      $$crate::test::util::cb_apis::HarnessResult::RejectedPrecondition => {
             |        unreachable!("This branch is infeasible")
             |      }
+            |      $initRejectedDInvArm
             |      $$crate::test::util::cb_apis::HarnessResult::FailedPostcondition(e) => {
             |        return Err(e)
             |      }
@@ -1702,6 +1874,7 @@ object GumboXComputeContributions {
         Some(
           st"""// [CheckPre]: check/filter based on pre-condition.
               |if !GUMBOX::${computeContributions.CEP_Pre.get.sig.ident.prettyST} (${(for (p <- sorted_Pre_State_Params) yield p.name, ", ")}) {
+              |  ${preDInvReject(computeContributions.CEP_Pre_DInvFailure)}
               |  return HarnessResult::RejectedPrecondition;
               |}
               |""")
@@ -1729,7 +1902,7 @@ object GumboXComputeContributions {
         Some(
           st"""// [CheckPost]: invoke the oracle function
               |if !GUMBOX::${computeContributions.CEP_Post.get.sig.ident.prettyST}(${(for (p <- sorted_Post_State_Params) yield p.name, ", ")}) {
-              |  return HarnessResult::FailedPostcondition(TestCaseError::Fail("Postcondition failed: incorrect output behavior".into()));
+              |  return HarnessResult::FailedPostcondition(${postFailure(computeContributions.CEP_Post_DInvFailure, "Postcondition failed: incorrect output behavior")});
               |}
               |""")
       else None()
@@ -1757,7 +1930,7 @@ object GumboXComputeContributions {
           Some(
             st"""// [CheckStateDInv]: the state variables initialize produced must satisfy their data invariants
                 |if !GUMBOX::${fn.sig.ident.prettyST}(${(for (i <- fn.sig.fnDecl.inputs) yield i.ident.prettyST, ", ")}) {
-                |  return HarnessResult::FailedPostcondition(TestCaseError::Fail("A state variable does not satisfy its data invariant after initialize".into()));
+                |  return HarnessResult::FailedPostcondition(${stateAfterInitFailure(computeContributions.CEP_Pre_State_DInvFailure)});
                 |}
                 |""")
         case _ => None()
@@ -1858,6 +2031,7 @@ object GumboXComputeContributions {
             |          "Precondition failed: invalid input combination",
             |        ))
             |      }
+            |      $rejectedDInvArm
             |      $$crate::test::util::cb_apis::HarnessResult::FailedPostcondition(e) => {
             |        return Err(e)
             |      }
@@ -1911,6 +2085,7 @@ object GumboXComputeContributions {
           Some(
             st"""// [CheckStateDInv]: filter generated state-variable values on their data invariants
                 |if !GUMBOX::${fn.sig.ident.prettyST}(${(for (i <- fn.sig.fnDecl.inputs) yield i.ident.prettyST, ", ")}) {
+                |  ${preDInvReject(computeContributions.CEP_Pre_State_DInvFailure)}
                 |  return HarnessResult::RejectedPrecondition;
                 |}
                 |""")
@@ -2008,6 +2183,7 @@ object GumboXComputeContributions {
             |          "Precondition failed: invalid input combination",
             |        ))
             |      }
+            |      $rejectedDInvArm
             |      $$crate::test::util::cb_apis::HarnessResult::FailedPostcondition(e) => {
             |        return Err(e)
             |      }
