@@ -167,13 +167,19 @@ object JsonLexer {
         while (!closed && e < n && cs(e) != '\n' && cs(e) != '\r') {
           val d = cs(e)
           if (d == '"') {
-            // (a quote followed by a letter or digit is taken as an unescaped quote inside the string: codegen
-            // builds some JSON from templates without escaping, `"say "hi" now"`; any other quote ends it, so that
-            // damage after a string, such as a missing ',' in `"x""b":2` or a stray `!`, stays outside it)
+            // (a quote followed by a word is taken as an unescaped quote inside the string: codegen builds some
+            // JSON from templates without escaping, `"say "hi" now"`; any other quote ends it, so that damage after a
+            // string stays outside it: a missing ',' before a string, number, or literal, `"x""b":2`, `"x"42`,
+            // `"x"true`, or a stray `!`)
             val f: C = if (e + 1 < n) cs(e + 1) else ' '
-            val inner = ('a' <= f && f <= 'z') || ('A' <= f && f <= 'Z') || ('0' <= f && f <= '9') || f == '_' ||
-              f > '\u007F'
-            if (e + 1 >= n || !inner) {
+            var w = e + 1
+            while (w < n && (('a' <= cs(w) && cs(w) <= 'z') || ('A' <= cs(w) && cs(w) <= 'Z') || cs(w) == '_' ||
+              cs(w) > '\u007F')) {
+              w = w + 1
+            }
+            val word = conversions.String.fromCis(ops.ISZOps(cs).slice(e + 1, w))
+            val inner = w > e + 1 && word != "true" && word != "false" && word != "null"
+            if (e + 1 >= n || !inner || isDigit(f)) {
               closed = T
             } else if (!reported) {
               error(e, 1, "An unescaped quote in a string")

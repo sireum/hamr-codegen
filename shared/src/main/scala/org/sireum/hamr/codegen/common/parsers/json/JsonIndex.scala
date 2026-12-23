@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.json
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span}
+import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span, StrIndex}
 
 @enum object JsonValueKind {
   "Object"
@@ -85,13 +85,14 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
     return for (c <- children(id)) yield (key(c), values(c))
   }
 
-  /** the values of object `id` under key `k` */
+  /** the members by their object and decoded key (`<object id>:<key>`; built once, for repeated lookups) */
+  @memoize def byMember: StrIndex = {
+    return StrIndex.build(for (v <- values) yield if (v.keySpanOpt.nonEmpty) Some(st"${v.parent}:${key(v.id)}".render) else None[String]())
+  }
+
+  /** the values of object `id` under key `k`, in order (duplicates included) */
   @pure def member(id: Z, k: String): ISZ[JsonValue] = {
-    val r = Buffer.create[JsonValue]()
-    for (c <- children(id) if key(c) == k) {
-      r.append(values(c))
-    }
-    return r.toIS
+    return for (c <- byMember.lookup(st"$id:$k".render)) yield values(c)
   }
 
   /** The values a JSON Pointer (RFC 6901) selects: `""` the top-level value; `/a/0/b` steps through object members by

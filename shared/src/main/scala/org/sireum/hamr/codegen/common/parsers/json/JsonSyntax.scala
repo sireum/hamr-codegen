@@ -20,7 +20,7 @@ import org.sireum.hamr.codegen.common.parsers.{CommentMeta, EditPolicyHeader, Li
   * matches (searched at most `limits.maxSearch` deep), each container it skips reported and uncertain; one that matches
   * none, and any other token where it cannot stand, is reported and skipped (a recovered region). A value missing
   * where one is required is a `Missing` value. Containers open at the end of the input close there, reported and
-  * uncertain. A second top-level value is reported and kept. Lexical damage (an unterminated string ends at its line's
+  * uncertain; the values of a container recovery closed are uncertain too (they may be its parent's). A second top-level value is reported and kept. Lexical damage (an unterminated string ends at its line's
   * end; an unterminated block comment runs to the end) is the lexer's. Never halts; linear in the tokens (times
   * `maxSearch` for a mismatched closer). */
 object JsonSyntax {
@@ -35,7 +35,8 @@ object JsonSyntax {
     val toks = JsonLexer.lex(source, mode, reporter)
     val p = JsonParser(source = source, ts = toks.tokens, mode = mode, limits = limits,
       errs = Buffer.create[(Span, String)](), vals = Buffer.create[JsonValue](), regions = Buffer.create[Region](),
-      open = Buffer.create[Z](), state = Buffer.create[Z](), pos = 0, pendingKey = Span(-1, 0), roots = 0)
+      open = Buffer.create[Z](), state = Buffer.create[Z](), lastKid = Buffer.create[Z](), prevKid = Buffer.create[Z](),
+      pos = 0, pendingKey = Span(-1, 0), roots = 0)
     p.document()
     var reported: Z = 0
     for (e <- p.errs.toIS if reported < limits.maxReported) {
@@ -121,6 +122,8 @@ object JsonSyntax {
                          val regions: Buffer[Region],
                          val open: Buffer[Z],
                          val state: Buffer[Z],
+                         val lastKid: Buffer[Z],
+                         val prevKid: Buffer[Z],
                          var pos: Z,
                          var pendingKey: Span,
                          var roots: Z) {
@@ -159,7 +162,13 @@ object JsonSyntax {
   def add(kind: JsonValueKind.Type, span: Span): Z = {
     val id = vals.size
     val key: Option[Span] = if (pendingKey.offset >= 0) Some(pendingKey) else None()
-    vals.append(JsonValue(id = id, kind = kind, parent = top, span = span, keySpanOpt = key, uncertain = F))
+    val p = top
+    prevKid.append(if (p >= 0) lastKid.data(p) else -1)
+    lastKid.append(-1)
+    if (p >= 0) {
+      lastKid.data(p) = id
+    }
+    vals.append(JsonValue(id = id, kind = kind, parent = p, span = span, keySpanOpt = key, uncertain = F))
     pendingKey = Span(-1, 0)
     if (open.size == 0) {
       if (roots > 0) {
@@ -205,6 +214,12 @@ object JsonSyntax {
     val v = vals.data(id)
     vals.data(id) = v(span = Span(v.span.offset, at - v.span.offset), uncertain = uncertain || v.uncertain)
     if (uncertain) {
+      // (where its closer was, hence which values are its own and which its parent's, is not known)
+      var k = lastKid.data(id)
+      while (k >= 0) {
+        vals.data(k) = vals.data(k)(uncertain = T)
+        k = prevKid.data(k)
+      }
       regions.append(Region(RegionKind.Uncertain, Span(v.span.offset, at - v.span.offset), "container not closed"))
     }
     // (the parent's state moved past this value when it opened)

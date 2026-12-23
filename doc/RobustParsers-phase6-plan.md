@@ -89,6 +89,13 @@ for the other consumers: a missing or ambiguous artifact is a warning and no lin
   (for example the XSD a `package.xml` names in its `<?xml-model?>` PI), it is incorporated as a separate layer over the
   index (checks and diagnostics, never a parse failure); the index is designed so such a layer can be added. Schema
   support waits (owner, 2026-12-23): not in this phase.
+- **Device trees and schema support, later (owner, 2026-12-23, on Codex p6b #6).** "We will eventually want to parse
+  dtd models, e.g. in order to determine the memory layout for a board. So we eventually want dtd and schema support."
+  The owner then made clear that "dtd models" means device trees (`.dts`, which describe a board's memory layout),
+  a format of its own and not XML. So the later work is a device-tree parser alongside XML schema support. Neither
+  is in this phase, and the XML parser still reads no DTD: an entity reference other than the five predefined ones is kept as written
+  (an error without a DOCTYPE), and a DTD's attribute defaults and types are not applied. The MSD projection warns
+  where an attribute it uses holds such a reference (where SAX, the old reader, would expand it).
 - DF1 (b): the MSD projection gives real spans, from the `<` of the start tag through the `>` of its end tag (or of an
   empty-element tag), with offset and length. Report links may move where the old begin differed; the changed expected
   outputs go to the owner for review before they are accepted.
@@ -507,3 +514,82 @@ after the other.
 - No expected output and no tracked file was changed by the runs. Type check clean.
 
 Not reviewed: steps 6–8.
+
+## Codex review of the p6a fixes and steps 6–8 (p6b)
+
+Codex reviewed the p6a fixes and steps 6–8 on 2026-12-23: 4 P1 and 13 P2 (`codex-p6b-review.md` in the archive). It
+found the p6a fixes sound apart from the findings below, no defect in `StrTable`, and DF1 (b) and the DF3 selector as
+decided. All 17 are fixed (2026-12-23, uncommitted); the owner's direction on finding 6 is recorded under *Decided*.
+
+- **P1:**
+  1. **The MSD projection recursed** on nested protection domains. They are now listed in preorder by an explicit
+     stack and built bottom-up; 100,000 nested domains project (a new recovery-test case).
+  2. **JSON's quote heuristic still ate recoverable values:** `["x"true,42]` lost both later values. A quote now
+     continues a string only before a word that is not `true`, `false`, or `null`; before a digit, `-`, a quote, or
+     anything else it ends the string. Codegen's `"x"y"` stays one string.
+  3. **A TOML quoted key ending in `\`** took the newline and swallowed the next entry. The key scanner now stops
+     before an escaped line end, as the value scanner does.
+  4. **Recovery changed ownership without saying so.** When an element (XML) or container (JSON) is closed by
+     recovery, its direct children are now marked uncertain too, since which of them are its own is not known. Each
+     parser tracks every node's last child and previous sibling, so this stays linear. The recovery test now compares
+     every XML and JSON item's parent as well. An item whose parent changes must be flagged uncertain by the parser,
+     with its new parent's or its own container's extent holding the edit. Two envelope rules are the exceptions,
+     where the item's positions must still match:
+     - an XML start tag destroyed: its contents are read in the parent;
+     - a JSON opener or closer lost or added: the next closer closes a parent early, as in the Phase 5 AADL grids.
+- **P2, parsers and the adapter:**
+  - TOML's path key is now injective: each segment is length-prefixed, so a quoted key holding U+001F is not a
+    dotted key.
+  - The MSD projection reads a channel's two children whatever their names, as the old reader does, warning when one
+    is not `end`.
+  - The reporter requires the monitor `<thread>_MON` and its child protection domain to be unique
+    (`ReportLookup.unique`); several give a warning and no link.
+  - The quadratic work is gone:
+    - the projection's collections are buffers;
+    - `CommentMeta`'s pending positional markers are a `StrTable` with an ordered buffer (shared with Rust, C, and
+      AADL);
+    - repeated `elements(name)`, `elementsNs`, TOML `value(path)` and `table(path)`, and JSON `member` use indexes
+      built once. The new shared `StrIndex` is an immutable, stable hash-bucket index built by counting sort, and is
+      memoized.
+- **P2, tests and oracles:**
+  - `MsdReporterParityTest` checks each robust position against an independent scan of the source's start tags,
+    which does not use the XML parser:
+    - each position must be its own element's span, used once, with matching offset, length, lines, and columns;
+    - the old begin must be exactly what its rule gives: the last `<` before the last `>` on the line where the
+      start tag ends;
+    - only then is a difference given a category.
+  - The TOML grid excuses a multi-line container's later lines only when the edit destroys its boundary: before it
+    on its line, or its opener.
+  - `toml6.py` requires an inline member's path to start with its table's. It treats a `[n]` segment as an index
+    only where a header makes it an array-of-tables element, so a quoted key `"[0]"` is a key. Its self-test mutates
+    inline paths too.
+  - `Oracle6` compares written qualified names (elements and attributes) and each element's namespace declarations.
+    StAX does not report a declaration of the predefined `xml` prefix, so that one binding is left out. The self-test
+    adds mutations of the robust index itself, before its events are made: a written name, a dropped `xmlns`, an
+    attribute's name.
+  - Both corpus enumerators read a `.system` file starting with a BOM as XML.
+- **New fixtures:**
+  - JSON: a missing comma before a literal or number, five forms, with `"x"y"` kept; a recovery-closed array's
+    values uncertain.
+  - TOML: a quoted key ending in `\`; U+001F in a quoted key.
+  - XML: `<open>` before a sibling.
+  - MSD: channel children of other names; a DTD-defined entity, the one documented content difference (SAX expands
+    it, the robust reader keeps it and warns).
+  - Recovery test, scaling: repeated lookups timed apart from the parse, for XML `elements`, TOML `value`, and JSON
+    `member`; 2·N positional markers paired in reverse; the MSD projection of many memory regions and many maps.
+
+**Results.** Type check clean.
+- Phase 6 classes: `XmlParserUnitTest` 7, `JsonParserUnitTest` 5, `TomlParserUnitTest` 6, `RosInterfaceUnitTest` 5,
+  `DataParserRecoveryTest` 6, `DataParserCorpusTest` 1, and `MsdReporterParityTest` 4, all passing.
+  - The grids show no failures under the stricter comparison.
+  - All 24 scaling cases are between 4.5 and 13.2, where linear is 8. The load average was 26–57, from another
+    session's JVMs; one loaded run showed 22.8 for TOML keys, and 8.5 when rerun.
+- Classes rerun for the shared `CommentMeta` change, all passing: `RustParserUnitTest` 94, `RustReporterParityTest`
+  3, `RustParserRecoveryTest` 3, `CParserUnitTest` 49, `CReporterParityTest` 4, `CParserRecoveryTest` 6,
+  `AadlParserUnitTest` 9, `AadlReporterParityTest` 6, `AadlParserRecoveryTest` 8.
+- **The oracles,** rerun (`recorded-run-2026-12-23`, replaced): no difference on any corpus file or fixture, and the
+  self-tests caught 456, 100, and 503 mutations.
+- **MicrokitTests:** 39 of 39 (4 ignored) with each reader. Each run's reports are byte-identical to the step 8
+  run's, so the uniqueness guards changed no link.
+
+Not reviewed: these fixes.

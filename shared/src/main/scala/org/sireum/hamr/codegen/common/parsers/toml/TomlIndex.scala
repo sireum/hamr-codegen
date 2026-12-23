@@ -2,8 +2,8 @@
 package org.sireum.hamr.codegen.common.parsers.toml
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span, StrTable,
-  Trivia}
+import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span, StrIndex,
+  StrTable, Trivia}
 
 @enum object TomlTokenKind {
   "LBracket"
@@ -125,26 +125,26 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
     * tables' element `[0]`) */
   @pure def value(path: String): ISZ[TomlKey] = {
     TomlIndex.parsePath(path) match {
-      case Some(p) =>
-        val r = Buffer.create[TomlKey]()
-        for (k <- keys if k.path == p) {
-          r.append(k)
-        }
-        return r.toIS
+      case Some(p) => return for (id <- byPath.lookup(TomlSyntax.pathKey(p))) yield keys(id)
       case _ => return ISZ()
     }
+  }
+
+  /** the keys by full path (built once, for repeated lookups) */
+  @memoize def byPath: StrIndex = {
+    return StrIndex.build(for (k <- keys) yield Some(TomlSyntax.pathKey(k.path)))
+  }
+
+  /** the keys by the path of the table they are in */
+  @memoize def byTable: StrIndex = {
+    return StrIndex.build(for (k <- keys) yield Some(TomlSyntax.pathKey(ops.ISZOps(k.path).dropRight(1))))
   }
 
   /** the keys directly in table `path` (its own key/value pairs; `""`: the root table) */
   @pure def table(path: String): ISZ[TomlKey] = {
     val pOpt: Option[ISZ[String]] = if (path == "") Some(ISZ()) else TomlIndex.parsePath(path)
     pOpt match {
-      case Some(p) =>
-        val r = Buffer.create[TomlKey]()
-        for (k <- keys if k.path.size == p.size + 1 && ops.ISZOps(k.path).take(p.size) == p) {
-          r.append(k)
-        }
-        return r.toIS
+      case Some(p) => return for (id <- byTable.lookup(TomlSyntax.pathKey(p))) yield keys(id)
       case _ => return ISZ()
     }
   }

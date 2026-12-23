@@ -21,7 +21,8 @@ import org.sireum.hamr.codegen.common.parsers.{CommentMeta, LineComment, ParserL
   * Recovery envelope (§4). An end tag that does not match the open element closes up to the nearest open element of
   * its name (searched at most `limits.maxSearch` deep), each element it skips reported as not closed and uncertain; one
   * that matches none is reported and kept as an `Error` node with a recovered region. Elements open at the end of the
-  * input close there, reported and uncertain. A start tag missing its `>` ends at its last attribute (reported, the
+  * input close there, reported and uncertain; the children of every element closed as not closed are uncertain too
+  * (they may be its parent's). A start tag missing its `>` ends at its last attribute (reported, the
   * element uncertain); an attribute without `=` or a value, a duplicate attribute, a second root element, text or
   * CDATA outside the root, and a misplaced declaration or DOCTYPE are reported and kept. Lexical damage (an
   * unterminated comment, CDATA section, PI, DOCTYPE, or quoted value) runs to the end of the input, as the lexer
@@ -43,7 +44,8 @@ object XmlSyntax {
     val p = XmlParser(source = source, ts = toks.tokens, limits = limits, errs = Buffer.create[(Span, String)](),
       nodes = Buffer.create[XmlNode](), attrs = Buffer.create[XmlAttribute](), regions = Buffer.create[Region](),
       comments = Buffer.create[LineComment](), scope = Buffer.create[(String, String)](), open = Buffer.create[Z](),
-      openScope = Buffer.create[Z](), pos = 0, rootElement = -1, sawDoctype = F)
+      openScope = Buffer.create[Z](), lastKid = Buffer.create[Z](), prevKid = Buffer.create[Z](), pos = 0, rootElement = -1,
+      sawDoctype = F)
     p.document()
     var reported: Z = 0
     for (e <- p.errs.toIS if reported < limits.maxReported) {
@@ -289,6 +291,8 @@ object XmlSyntax {
                         val scope: Buffer[(String, String)],
                         val open: Buffer[Z],
                         val openScope: Buffer[Z],
+                        val lastKid: Buffer[Z],
+                        val prevKid: Buffer[Z],
                         var pos: Z,
                         var rootElement: Z,
                         var sawDoctype: B) {
@@ -319,6 +323,7 @@ object XmlSyntax {
   def leaf(kind: XmlNodeKind.Type, name: String, nameSpan: Span, span: Span, contentOpt: Option[Span],
            value: String): Z = {
     val id = nodes.size
+    link(id, parent)
     nodes.append(XmlNode(id = id, kind = kind, parent = parent, name = name, prefix = "", local = name, namespace = "",
       nameSpan = nameSpan, span = span, startTagSpan = span, endTagSpanOpt = None(), contentSpanOpt = contentOpt,
       value = value, attributes = ISZ(), uncertain = F))
@@ -382,9 +387,25 @@ object XmlSyntax {
     }
   }
 
-  /** closes the innermost open element at `at` (where what closes it begins), as not closed */
+  /** records node `id` as the last child of `p` (-1: top level), for `closeUnclosed` */
+  def link(id: Z, p: Z): Unit = {
+    prevKid.append(if (p >= 0) lastKid.data(p) else -1)
+    lastKid.append(-1)
+    if (p >= 0) {
+      lastKid.data(p) = id
+    }
+  }
+
+  /** Closes the innermost open element at `at` (where what closes it begins), as not closed. Its children are marked
+    * uncertain too: where its missing end tag was, hence which of them are its own and which its parent's, is not
+    * known (each child once, so linear). */
   def closeUnclosed(at: Z, where: String): Unit = {
     val id = open.data(open.size - 1)
+    var k = lastKid.data(id)
+    while (k >= 0) {
+      nodes.data(k) = nodes.data(k)(uncertain = T)
+      k = prevKid.data(k)
+    }
     val nd = nodes.data(id)
     err(nd.startTagSpan, s"'${nd.name}' is not closed ($where)")
     val sp = Span(nd.span.offset, at - nd.span.offset)
@@ -525,6 +546,7 @@ object XmlSyntax {
       }
     }
     val tag = Span(lt, tagEnd - lt)
+    link(id, parent)
     nodes.append(XmlNode(id = id, kind = XmlNodeKind.Element, parent = parent, name = qName, prefix = prefix,
       local = local, namespace = ns, nameSpan = nameTok.span, span = tag, startTagSpan = tag, endTagSpanOpt = None(),
       contentSpanOpt = None(), value = "", attributes = ids.toIS, uncertain = !closedOk))

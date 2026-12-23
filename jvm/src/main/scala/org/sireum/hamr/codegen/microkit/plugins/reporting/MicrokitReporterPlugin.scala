@@ -172,16 +172,16 @@ object MicrokitReporterPlugin {
 
       val threadid = MicrokitUtil.getComponentIdPath(t)
 
-      // (guarded, ReportLookup: a missing monitor or child protection domain gives a warning, and no memory-map links)
-      val protectionDomainOpt: Option[MSDContainers.protection_domain] = msd.getProtectionDomain(threadid) match {
-        case Some(mon) if mon.protection_domains.nonEmpty => Some(mon.protection_domains(0))
-        case Some(_) =>
-          reporter.warn(None(), ReportLookup.kind, s"The protection domain ${threadid}_MON in microkit.system has no child protection domain; its memory maps are not linked")
-          None()
-        case _ =>
-          reporter.warn(None(), ReportLookup.kind, s"Could not find the protection domain ${threadid}_MON in microkit.system; its memory maps are not linked")
-          None()
-      }
+      // (guarded, ReportLookup: the monitor `<thread>_MON` and its child protection domain must each be unique; none or
+      // several give a warning, and the thread's memory maps are not linked)
+      val protectionDomainOpt: Option[MSDContainers.protection_domain] =
+        ReportLookup.unique(cands = msd.protectionDomains.filter(pd => pd.name == s"${threadid}_MON"),
+          what = s"the protection domain ${threadid}_MON", path = "microkit.system", reporter = reporter) match {
+          case Some(mon) =>
+            ReportLookup.unique(cands = mon.protection_domains, what = s"the child protection domain of ${threadid}_MON",
+              path = "microkit.system", reporter = reporter)
+          case _ => None()
+        }
 
       val inPorts = t.getPorts().filter(p => p.direction == Direction.In && !StoreUtil.isSynthetic(p.path, localStore))
       val outPorts = t.getPorts().filter(p => p.direction == Direction.Out && !StoreUtil.isSynthetic(p.path, localStore))

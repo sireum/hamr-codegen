@@ -237,8 +237,9 @@ object TomlSyntax {
     return if (isFloat && k == e) TomlValueKind.Float else TomlValueKind.Invalid
   }
 
+  /** a key path as one string, injectively: each segment's length, `:`, and the segment */
   @pure def pathKey(p: ISZ[String]): String = {
-    return st"${(p, "\u001F")}".render
+    return st"${(for (s <- p) yield st"${s.size}:$s", "")}".render
   }
 }
 
@@ -442,7 +443,8 @@ object TomlSyntax {
       val q = cs(i)
       var e = i + 1
       while (e < n && cs(e) != q && !isNewlineAt(e)) {
-        e = e + (if (q == '"' && cs(e) == '\\' && e + 1 < n) 2 else 1)
+        // (a backslash before a line end does not take the line end: a quoted key ends on its line)
+        e = e + (if (q == '"' && cs(e) == '\\' && e + 1 < n && !isNewlineAt(e + 1)) 2 else 1)
       }
       checkString(b + 1, e, q == '"', F)
       if (e < n && cs(e) == q) {

@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.common.parsers.xml
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span}
+import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span, StrIndex}
 
 @enum object XmlNodeKind {
   "Element"
@@ -115,20 +115,26 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
     return r.toIS
   }
 
-  /** the elements named `name` as written, anywhere */
-  @pure def elements(name: String): ISZ[XmlNode] = {
-    val r = Buffer.create[XmlNode]()
-    for (nd <- nodes if nd.isElement && nd.name == name) {
-      r.append(nd)
-    }
-    return r.toIS
+  /** the elements by name as written (built once, for repeated lookups) */
+  @memoize def byName: StrIndex = {
+    return StrIndex.build(for (nd <- nodes) yield if (nd.isElement) Some(nd.name) else None[String]())
   }
 
-  /** the elements in namespace `namespace` (empty: none) with local name `local`, anywhere */
+  /** the elements by expanded name: namespace, a newline (which no namespace name holds), and local name */
+  @memoize def byExpandedName: StrIndex = {
+    return StrIndex.build(for (nd <- nodes) yield if (nd.isElement) Some(st"${nd.namespace}\n${nd.local}".render) else None[String]())
+  }
+
+  /** the elements named `name` as written, anywhere, in document order */
+  @pure def elements(name: String): ISZ[XmlNode] = {
+    return for (id <- byName.lookup(name)) yield nodes(id)
+  }
+
+  /** the elements in namespace `namespace` (empty: none) with local name `local`, anywhere, in document order */
   @pure def elementsNs(namespace: String, local: String): ISZ[XmlNode] = {
     val r = Buffer.create[XmlNode]()
-    for (nd <- nodes if nd.isElement && nd.namespace == namespace && nd.local == local) {
-      r.append(nd)
+    for (id <- byExpandedName.lookup(st"$namespace\n$local".render)) {
+      r.append(nodes(id))
     }
     return r.toIS
   }

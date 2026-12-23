@@ -138,8 +138,11 @@ object CommentMeta {
     val placeholders = Buffer.create[Placeholder]()
     val headers = Buffer.create[EditPolicyHeader]()
     val open = Buffer.create[(String, Span)]()
-    // (the positional lines waiting for their closing line, by body, in the order they opened)
-    var positionalOpen = HashSMap.empty[String, Span]
+    // (the positional lines waiting for their closing line: each opened line in order, whether it is still open, and
+    // the open one for each body; a mutable table, so N distinct bodies take linear time)
+    val positional = Buffer.create[(String, Span)]()
+    val positionalOpen = Buffer.create[B]()
+    val pendingOf = StrTable.create[Z](-1)
     for (c <- comments) {
       val metaOpt: Option[String] =
         if (mayBeMetaAt(source, c, openerLength) && source.onlyIndentBefore(c.span.offset) &&
@@ -171,11 +174,18 @@ object CommentMeta {
           } else if (w == "PLACEHOLDER" && rest != "") {
             placeholders.append(Placeholder(rest, c.span))
           } else if (ops.StringOps(body).contains(positionalPhrase)) {
-            positionalOpen.get(body) match {
-              case Some(sp) =>
-                markers.append(Marker(id = body, form = MarkerForm.Positional, beginSpan = sp, endSpanOpt = Some(c.span)))
-                positionalOpen = positionalOpen -- ISZ(body)
-              case _ => positionalOpen = positionalOpen + body ~> c.span
+            val k: Z = pendingOf.get(body) match {
+              case Some(x) => x
+              case _ => -1
+            }
+            if (k >= 0) {
+              markers.append(Marker(id = body, form = MarkerForm.Positional, beginSpan = positional.data(k)._2, endSpanOpt = Some(c.span)))
+              positionalOpen.data(k) = F
+              pendingOf.put(body, -1)
+            } else {
+              pendingOf.put(body, positional.size)
+              positional.append((body, c.span))
+              positionalOpen.append(T)
             }
           } else {
             policyOf(body) match {
@@ -190,7 +200,8 @@ object CommentMeta {
       reporter.warn(Some(source.pos(o._2)), kind, s"Marker '${o._1}' is not closed")
       markers.append(Marker(id = o._1, form = MarkerForm.Keyword, beginSpan = o._2, endSpanOpt = None()))
     }
-    for (o <- positionalOpen.entries) {
+    for (k <- 0 until positional.size if positionalOpen.data(k)) {
+      val o = positional.data(k)
       reporter.warn(Some(source.pos(o._2)), kind, "Positional marker has no closing line")
       markers.append(Marker(id = o._1, form = MarkerForm.Positional, beginSpan = o._2, endSpanOpt = None()))
     }
