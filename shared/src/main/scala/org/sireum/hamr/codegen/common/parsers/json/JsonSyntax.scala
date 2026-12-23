@@ -1,0 +1,351 @@
+// #Sireum
+package org.sireum.hamr.codegen.common.parsers.json
+
+import org.sireum._
+import org.sireum.message.Reporter
+import org.sireum.hamr.codegen.common.parsers.{CommentMeta, EditPolicyHeader, LineComment, ParserLimits, Region,
+  RegionKind, SourceText, Span, TriviaKind}
+
+/** The JSON parser (§7.5) over `JsonLexer`'s tokens, by mode: an explicit stack of open objects and arrays (no
+  * recursion, so nesting is bounded by memory only), every value indexed with its span, members with their keys' spans.
+  * The comments of `HashComment` and `Jsonc` go to `CommentMeta` (markers, placeholders, edit-policy headers); a
+  * top-level `"_comment"` member is the file's edit-policy header (§4).
+  *
+  * Recovery envelope (§4). A missing `,` between members or elements, or a missing `:` after a key, is reported and
+  * assumed. A trailing comma is reported (allowed in `Jsonc`). A key that is not a string (a word, a number) is
+  * reported and taken as the key. A closer that does not match the innermost container closes up to the nearest one it
+  * matches (searched at most `limits.maxSearch` deep), each container it skips reported and uncertain; one that matches
+  * none, and any other token where it cannot stand, is reported and skipped (a recovered region). A value missing
+  * where one is required is a `Missing` value. Containers open at the end of the input close there, reported and
+  * uncertain. A second top-level value is reported and kept. Lexical damage (an unterminated string ends at its line's
+  * end; an unterminated block comment runs to the end) is the lexer's. Never halts; linear in the tokens (times
+  * `maxSearch` for a mismatched closer). */
+object JsonSyntax {
+
+  val kind: String = "JsonParser"
+
+  def parse(source: SourceText, mode: JsonMode.Type, reporter: Reporter): JsonIndex = {
+    return parseWith(source = source, mode = mode, limits = ParserLimits.default, reporter = reporter)
+  }
+
+  def parseWith(source: SourceText, mode: JsonMode.Type, limits: ParserLimits, reporter: Reporter): JsonIndex = {
+    val toks = JsonLexer.lex(source, mode, reporter)
+    val p = JsonParser(source = source, ts = toks.tokens, mode = mode, limits = limits,
+      errs = Buffer.create[(Span, String)](), vals = Buffer.create[JsonValue](), regions = Buffer.create[Region](),
+      open = Buffer.create[Z](), state = Buffer.create[Z](), pos = 0, pendingKey = Span(-1, 0), roots = 0)
+    p.document()
+    var reported: Z = 0
+    for (e <- p.errs.toIS if reported < limits.maxReported) {
+      reporter.error(Some(source.pos(e._1)), kind, e._2)
+      reported = reported + 1
+    }
+    val vs = p.vals.toIS
+    val n = vs.size
+    val first = MSZ.create(n, -1)
+    val next = MSZ.create(n, -1)
+    val last = MSZ.create(n, -1)
+    var roots = ISZ[Z]()
+    for (v <- vs) {
+      val q = v.parent
+      if (q < 0) {
+        roots = roots :+ v.id
+      } else {
+        if (first(q) < 0) {
+          first(q) = v.id
+        } else {
+          next(last(q)) = v.id
+        }
+        last(q) = v.id
+      }
+    }
+    // comment-borne metadata (`#` and `//` comments: openers of 1 and 2), and the `"_comment"` member's policy
+    var hash = ISZ[LineComment]()
+    var slash = ISZ[LineComment]()
+    for (t <- toks.trivia if t.kind == TriviaKind.LineComment) {
+      val opener: Z = if (source.cis(t.span.offset) == '#') 1 else 2
+      val body = source.text(Span(t.span.offset + opener, t.span.length - opener))
+      if (opener == 1) {
+        hash = hash :+ LineComment(t.span, body)
+      } else {
+        slash = slash :+ LineComment(t.span, body)
+      }
+    }
+    val m1 = CommentMeta.scanWith(source = source, comments = hash, openerLength = 1, limits = limits, reporter = reporter)
+    val m2 = CommentMeta.scan(source, slash, limits, reporter)
+    var headers: ISZ[EditPolicyHeader] = m1.headers ++ m2.headers
+    var commentMember: Option[Z] = None()
+    if (roots.size >= 1 && vs(roots(0)).kind == JsonValueKind.Object) {
+      var c = first(roots(0))
+      while (c >= 0 && commentMember.isEmpty) {
+        vs(c).keySpanOpt match {
+          case Some(k) if JsonIndex.decode(source, k) == "_comment" && vs(c).kind == JsonValueKind.Str =>
+            commentMember = Some(c)
+            CommentMeta.policyOf(JsonIndex.decode(source, vs(c).span)) match {
+              case Some(pol) => headers = headers :+ EditPolicyHeader(pol, Span(k.offset, vs(c).span.end - k.offset))
+              case _ =>
+            }
+          case _ =>
+        }
+        c = next(c)
+      }
+    }
+    return JsonIndex(source = source, tokens = toks, values = vs, firstChild = first.toIS, nextSibling = next.toIS,
+      roots = roots, regions = p.regions.toIS, markers = m1.markers ++ m2.markers,
+      placeholders = m1.placeholders ++ m2.placeholders, headers = headers, commentMemberOpt = commentMember,
+      lexErrors = toks.errorCount, parseErrors = p.errs.size)
+  }
+
+  // the parser's states for an open container
+  val objFirst: Z = 0 // after `{`: a key or `}`
+  val objKey: Z = 1 // after `,`: a key (`}` in Jsonc)
+  val objColon: Z = 2 // after a key: `:`
+  val objValue: Z = 3 // after `:`: a value
+  val objNext: Z = 4 // after a member: `,` or `}`
+  val arrFirst: Z = 5 // after `[`: a value or `]`
+  val arrValue: Z = 6 // after `,`: a value (`]` in Jsonc)
+  val arrNext: Z = 7 // after an element: `,` or `]`
+}
+
+/** The parser's state (`JsonSyntax.parseWith`): the tokens, the errors (reported after the parse), the values so far,
+  * the open containers with their states, the key awaiting its value, and the number of top-level values. */
+@record class JsonParser(val source: SourceText,
+                         val ts: ISZ[JsonToken],
+                         val mode: JsonMode.Type,
+                         val limits: ParserLimits,
+                         val errs: Buffer[(Span, String)],
+                         val vals: Buffer[JsonValue],
+                         val regions: Buffer[Region],
+                         val open: Buffer[Z],
+                         val state: Buffer[Z],
+                         var pos: Z,
+                         var pendingKey: Span,
+                         var roots: Z) {
+
+  def err(span: Span, msg: String): Unit = {
+    errs.append((span, msg))
+  }
+
+  def cur: JsonToken = {
+    return ts(pos)
+  }
+
+  def advance(): Unit = {
+    if (pos < ts.size - 1) {
+      pos = pos + 1
+    }
+  }
+
+  @strictpure def isValueStart(k: JsonTokenKind.Type): B = k == JsonTokenKind.LBrace || k == JsonTokenKind.LBracket ||
+    k == JsonTokenKind.Str || k == JsonTokenKind.Num || k == JsonTokenKind.True || k == JsonTokenKind.False ||
+    k == JsonTokenKind.Null
+
+  def top: Z = {
+    return if (open.size == 0) -1 else open.data(open.size - 1)
+  }
+
+  def topState: Z = {
+    return state.data(state.size - 1)
+  }
+
+  def setState(s: Z): Unit = {
+    state.data(state.size - 1) = s
+  }
+
+  /** adds a value of `kind` at `span` in the innermost container (with the pending key, if any) */
+  def add(kind: JsonValueKind.Type, span: Span): Z = {
+    val id = vals.size
+    val key: Option[Span] = if (pendingKey.offset >= 0) Some(pendingKey) else None()
+    vals.append(JsonValue(id = id, kind = kind, parent = top, span = span, keySpanOpt = key, uncertain = F))
+    pendingKey = Span(-1, 0)
+    if (open.size == 0) {
+      if (roots > 0) {
+        err(span, "A second top-level value")
+      }
+      roots = roots + 1
+    }
+    return id
+  }
+
+  /** the value at the cursor: a scalar is added; `{` or `[` opens a container */
+  def value(): Unit = {
+    val t = cur
+    val k = t.kind
+    if (k == JsonTokenKind.LBrace) {
+      val id = add(JsonValueKind.Object, t.span)
+      open.append(id)
+      state.append(JsonSyntax.objFirst)
+    } else if (k == JsonTokenKind.LBracket) {
+      val id = add(JsonValueKind.Array, t.span)
+      open.append(id)
+      state.append(JsonSyntax.arrFirst)
+    } else {
+      val vk: JsonValueKind.Type =
+        if (k == JsonTokenKind.Str) JsonValueKind.Str else if (k == JsonTokenKind.Num) JsonValueKind.Num
+        else if (k == JsonTokenKind.True) JsonValueKind.True else if (k == JsonTokenKind.False) JsonValueKind.False
+        else JsonValueKind.Null
+      add(vk, t.span)
+    }
+    advance()
+  }
+
+  /** a value is missing at the cursor (before the token there) */
+  def missing(): Unit = {
+    val at = cur.span.offset
+    err(cur.span, "Expected a value")
+    add(JsonValueKind.Missing, Span(at, 0))
+  }
+
+  /** closes the innermost container with the closer at the cursor (`uncertain` if recovery closes it) */
+  def close(at: Z, uncertain: B): Unit = {
+    val id = top
+    val v = vals.data(id)
+    vals.data(id) = v(span = Span(v.span.offset, at - v.span.offset), uncertain = uncertain)
+    if (uncertain) {
+      regions.append(Region(RegionKind.Uncertain, Span(v.span.offset, at - v.span.offset), "container not closed"))
+    }
+    // (the parent's state moved past this value when it opened)
+    open.len = open.size - 1
+    state.len = state.size - 1
+  }
+
+  /** a closer at the cursor: closes the container it matches (those inside it as not closed), or is skipped */
+  def closer(): Unit = {
+    val isObj = cur.kind == JsonTokenKind.RBrace
+    val want: JsonValueKind.Type = if (isObj) JsonValueKind.Object else JsonValueKind.Array
+    val floor: Z = if (open.size > limits.maxSearch) open.size - limits.maxSearch else 0
+    var k = open.size - 1
+    while (k >= floor && vals.data(open.data(k)).kind != want) {
+      k = k - 1
+    }
+    if (k >= floor) {
+      while (open.size - 1 > k) {
+        err(vals.data(top).span, s"Not closed before '${source.text(cur.span)}'")
+        close(cur.span.offset, T)
+      }
+      close(cur.span.end, F)
+    } else {
+      skip(s"'${source.text(cur.span)}' closes nothing open")
+    }
+    advance()
+  }
+
+  /** the token at the cursor cannot stand here: reported and skipped (not advanced) */
+  def skip(msg: String): Unit = {
+    err(cur.span, msg)
+    regions.append(Region(RegionKind.Recovered, cur.span, msg))
+  }
+
+  def document(): Unit = {
+    while (cur.kind != JsonTokenKind.Eof) {
+      val k = cur.kind
+      if (open.size == 0) {
+        if (isValueStart(k)) {
+          value()
+        } else if (k == JsonTokenKind.RBrace || k == JsonTokenKind.RBracket) {
+          skip(s"'${source.text(cur.span)}' closes nothing open")
+          advance()
+        } else {
+          if (k != JsonTokenKind.Bad) {
+            skip(s"Unexpected '${source.text(cur.span)}'")
+          } else {
+            regions.append(Region(RegionKind.Recovered, cur.span, "unexpected"))
+          }
+          advance()
+        }
+      } else {
+        step(k)
+      }
+    }
+    while (open.size > 0) {
+      err(vals.data(top).span, "Not closed at the end of the input")
+      close(cur.span.offset, T)
+    }
+    if (roots == 0) {
+      err(Span(0, 0), "No value")
+    }
+  }
+
+  /** one token inside the innermost open container */
+  def step(k: JsonTokenKind.Type): Unit = {
+    val s = topState
+    val inObj = s <= JsonSyntax.objNext
+    if (k == JsonTokenKind.RBrace || k == JsonTokenKind.RBracket) {
+      if (s == JsonSyntax.objColon || s == JsonSyntax.objValue) {
+        // (a member's value is missing)
+        missing()
+        setState(JsonSyntax.objNext)
+      } else if ((s == JsonSyntax.objKey || s == JsonSyntax.arrValue) && mode != JsonMode.Jsonc &&
+        (k == JsonTokenKind.RBrace) == inObj) {
+        err(cur.span, "A trailing comma (not allowed in this JSON mode)")
+      }
+      closer()
+    } else if (s == JsonSyntax.objFirst || s == JsonSyntax.objKey) {
+      if (k == JsonTokenKind.Str) {
+        pendingKey = cur.span
+        advance()
+        setState(JsonSyntax.objColon)
+      } else if (k == JsonTokenKind.Num || k == JsonTokenKind.Bad || k == JsonTokenKind.True ||
+        k == JsonTokenKind.False || k == JsonTokenKind.Null) {
+        err(cur.span, "Expected a string key")
+        pendingKey = cur.span
+        advance()
+        setState(JsonSyntax.objColon)
+      } else if (k == JsonTokenKind.Comma) {
+        skip("Expected a key")
+        advance()
+      } else {
+        // (`{`, `[`, `:` where a key belongs)
+        skip("Expected a key")
+        advance()
+      }
+    } else if (s == JsonSyntax.objColon) {
+      if (k == JsonTokenKind.Colon) {
+        advance()
+        setState(JsonSyntax.objValue)
+      } else if (isValueStart(k)) {
+        err(cur.span, "Expected ':'")
+        setState(JsonSyntax.objValue)
+      } else if (k == JsonTokenKind.Comma) {
+        missing()
+        setState(JsonSyntax.objNext)
+      } else {
+        skip("Expected ':'")
+        advance()
+      }
+    } else if (s == JsonSyntax.objValue || s == JsonSyntax.arrFirst || s == JsonSyntax.arrValue) {
+      if (isValueStart(k)) {
+        setState(if (s == JsonSyntax.objValue) JsonSyntax.objNext else JsonSyntax.arrNext)
+        value()
+      } else if (k == JsonTokenKind.Comma) {
+        missing()
+        setState(if (s == JsonSyntax.objValue) JsonSyntax.objNext else JsonSyntax.arrNext)
+      } else {
+        if (k != JsonTokenKind.Bad) {
+          skip(s"Unexpected '${source.text(cur.span)}'")
+        } else {
+          regions.append(Region(RegionKind.Recovered, cur.span, "unexpected"))
+        }
+        advance()
+      }
+    } else {
+      // objNext or arrNext: `,` or the closer
+      if (k == JsonTokenKind.Comma) {
+        advance()
+        setState(if (inObj) JsonSyntax.objKey else JsonSyntax.arrValue)
+      } else if (inObj && k == JsonTokenKind.Str) {
+        err(cur.span, "Expected ',' between members")
+        setState(JsonSyntax.objKey)
+      } else if (!inObj && isValueStart(k)) {
+        err(cur.span, "Expected ',' between elements")
+        setState(JsonSyntax.arrValue)
+      } else {
+        if (k != JsonTokenKind.Bad) {
+          skip(s"Unexpected '${source.text(cur.span)}'")
+        } else {
+          regions.append(Region(RegionKind.Recovered, cur.span, "unexpected"))
+        }
+        advance()
+      }
+    }
+  }
+}

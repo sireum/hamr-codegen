@@ -93,15 +93,21 @@ object CommentMeta {
     return None()
   }
 
-  /** Whether the comment `c` (`//` and its body) can be a marker, placeholder, or edit-policy header, from what
-    * `scan` looks for: the first character of its body after at most one space can start `BEGIN`, `END`,
-    * `PLACEHOLDER`, or a policy, or it is long enough for `positionalPhrase`. Most comments are neither, and no
-    * string is made of them. */
+  /** Whether the comment `c` (a two-character opener, `//`, `--`, or `#` and a space, and its body) can be a marker,
+    * placeholder, or edit-policy header: `mayBeMetaAt` with an opener of length 2. */
   @pure def mayBeMeta(source: SourceText, c: LineComment): B = {
-    if (c.span.length >= positionalPhrase.size + 2) {
+    return mayBeMetaAt(source, c, 2)
+  }
+
+  /** Whether the comment `c`, whose body starts `openerLength` code points into its span (2 for `//`, 4 for `<!--`),
+    * can be a marker, placeholder, or edit-policy header, from what `scan` looks for: the first character of its body
+    * after at most one space can start `BEGIN`, `END`, `PLACEHOLDER`, or a policy, or it is long enough for
+    * `positionalPhrase`. Most comments are neither, and no string is made of them. */
+  @pure def mayBeMetaAt(source: SourceText, c: LineComment, openerLength: Z): B = {
+    if (c.span.length >= positionalPhrase.size + openerLength) {
       return T
     }
-    var k = c.span.offset + 2
+    var k = c.span.offset + openerLength
     if (k < c.span.end && source.cis(k).isWhitespace) {
       k = k + 1
     }
@@ -113,20 +119,34 @@ object CommentMeta {
   }
 
   /** Markers, placeholders, and edit-policy headers among `comments` (in source order). Only a
-    * comment that is the whole line (after indentation) and is not an indented description line
-    * (`metaBody`) can be one (§4). Keyword markers pair by id with a stack searched at most
-    * `limits.maxSearch` deep; positional markers pair a line with the next identical line.
-    * Unmatched or unclosed markers are warnings. Linear. */
+    * comment that is the whole line (only indentation before it, a byte-order mark at the start of the input
+    * included, and only spaces and tabs after it) and is not an indented description line (`metaBody`) can be one
+    * (§4); a marker or placeholder must also be on a single line (a block comment, such as XML's, may span lines).
+    * Keyword markers pair by id with a stack searched at most `limits.maxSearch` deep; a positional marker pairs a
+    * line with the next line identical to it (each distinct line pending on its own, so different positional markers
+    * nest). Unmatched or unclosed markers are warnings. Linear. Comments with a two-character opener: `scanWith`
+    * with 2. */
   def scan(source: SourceText, comments: ISZ[LineComment], limits: ParserLimits, reporter: Reporter): CommentMetadata = {
+    return scanWith(source = source, comments = comments, openerLength = 2, limits = limits, reporter = reporter)
+  }
+
+  /** `scan` for comments whose body starts `openerLength` code points into their span (4 for XML's `<!--`, whose
+    * body is what lies between `<!--` and `-->`). */
+  def scanWith(source: SourceText, comments: ISZ[LineComment], openerLength: Z, limits: ParserLimits,
+               reporter: Reporter): CommentMetadata = {
     val markers = Buffer.create[Marker]()
     val placeholders = Buffer.create[Placeholder]()
     val headers = Buffer.create[EditPolicyHeader]()
     val open = Buffer.create[(String, Span)]()
-    var positionalOpen: Option[(String, Span)] = None()
+    // (the positional lines waiting for their closing line, by body, in the order they opened)
+    var positionalOpen = HashSMap.empty[String, Span]
     for (c <- comments) {
-      val metaOpt: Option[String] = if (mayBeMeta(source, c) && source.onlyIndentBefore(c.span.offset)) metaBody(c.body) else None()
+      val metaOpt: Option[String] =
+        if (mayBeMetaAt(source, c, openerLength) && source.onlyIndentBefore(c.span.offset) &&
+          source.onlyIndentAfter(c.span.end)) metaBody(c.body)
+        else None()
       metaOpt match {
-        case Some(body) =>
+        case Some(body) if !ops.StringOps(c.body).contains("\n") || policyOf(body).nonEmpty =>
           val (w, rest) = firstWordAndRest(body)
           if (w == "BEGIN" && rest != "") {
             open.append((rest, c.span))
@@ -151,16 +171,11 @@ object CommentMeta {
           } else if (w == "PLACEHOLDER" && rest != "") {
             placeholders.append(Placeholder(rest, c.span))
           } else if (ops.StringOps(body).contains(positionalPhrase)) {
-            positionalOpen match {
-              case Some((id, sp)) if id == body =>
-                markers.append(Marker(id = id, form = MarkerForm.Positional, beginSpan = sp, endSpanOpt = Some(c.span)))
-                positionalOpen = None()
-              case Some((id, sp)) =>
-                // a different positional line: the open one has no closing line
-                reporter.warn(Some(source.pos(sp)), kind, "Positional marker has no closing line")
-                markers.append(Marker(id = id, form = MarkerForm.Positional, beginSpan = sp, endSpanOpt = None()))
-                positionalOpen = Some((body, c.span))
-              case _ => positionalOpen = Some((body, c.span))
+            positionalOpen.get(body) match {
+              case Some(sp) =>
+                markers.append(Marker(id = body, form = MarkerForm.Positional, beginSpan = sp, endSpanOpt = Some(c.span)))
+                positionalOpen = positionalOpen -- ISZ(body)
+              case _ => positionalOpen = positionalOpen + body ~> c.span
             }
           } else {
             policyOf(body) match {
@@ -175,11 +190,9 @@ object CommentMeta {
       reporter.warn(Some(source.pos(o._2)), kind, s"Marker '${o._1}' is not closed")
       markers.append(Marker(id = o._1, form = MarkerForm.Keyword, beginSpan = o._2, endSpanOpt = None()))
     }
-    positionalOpen match {
-      case Some((id, sp)) =>
-        reporter.warn(Some(source.pos(sp)), kind, "Positional marker has no closing line")
-        markers.append(Marker(id = id, form = MarkerForm.Positional, beginSpan = sp, endSpanOpt = None()))
-      case _ =>
+    for (o <- positionalOpen.entries) {
+      reporter.warn(Some(source.pos(o._2)), kind, "Positional marker has no closing line")
+      markers.append(Marker(id = o._1, form = MarkerForm.Positional, beginSpan = o._2, endSpanOpt = None()))
     }
     return CommentMetadata(markers = markers.toIS, placeholders = placeholders.toIS, headers = headers.toIS)
   }

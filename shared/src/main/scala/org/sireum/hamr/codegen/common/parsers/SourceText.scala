@@ -58,14 +58,27 @@ import org.sireum.message.{FlatPos, Position}
     return lineStarts(lineOf(offset) - 1)
   }
 
-  /** whether only spaces and tabs precede `offset` on its line */
+  /** whether only spaces and tabs precede `offset` on its line (a byte-order mark at the start of the input is not
+    * part of the first line) */
   @pure def onlyIndentBefore(offset: Z): B = {
     var k = offset - 1
     while (k >= 0 && cis(k) != '\n') {
-      if (!(cis(k) == ' ' || cis(k) == '\t')) {
+      if (!(cis(k) == ' ' || cis(k) == '\t' || (k == 0 && cis(k) == '\ufeff'))) {
         return F
       }
       k = k - 1
+    }
+    return T
+  }
+
+  /** whether only spaces and tabs (and a carriage return) follow `offset` on its line */
+  @pure def onlyIndentAfter(offset: Z): B = {
+    var k = offset
+    while (k < cis.size && cis(k) != '\n') {
+      if (!(cis(k) == ' ' || cis(k) == '\t' || cis(k) == '\r')) {
+        return F
+      }
+      k = k + 1
     }
     return T
   }
