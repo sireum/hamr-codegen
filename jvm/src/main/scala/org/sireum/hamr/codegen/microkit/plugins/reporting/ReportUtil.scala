@@ -233,6 +233,12 @@ object ReportUtil {
     return None()
   }
 
+  /** A classifier's path (its segments between `::`) as (its package, `P::Q` for a package named so; the component,
+    * `T` or `T.i`); the package is empty for a path of one segment, both for none. */
+  @strictpure def splitClassifier(classifier: ISZ[String]): (String, String) =
+    (st"${(ops.ISZOps(classifier).dropRight(1), "::")}".render,
+      if (classifier.isEmpty) "" else classifier(classifier.size - 1))
+
   /** a Markdown link to the AADL classifier `name` at `crOpt`'s position, or the bare name when it was not found */
   @strictpure def classifierLink(name: String, crOpt: Option[ModelComponentReport]): ST = crOpt match {
     case Some(cr) => st"[$name](${createLink(cr.pos)})"

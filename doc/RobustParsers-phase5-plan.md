@@ -322,7 +322,7 @@ Exit criterion (§11): criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9
       prints), a block comment in an annex, an unterminated `//*`, `rep`, truncation, all diagnostics.
     - **A seeded fuzz of 600 mutations:** no exception escapes. All 178 mutated files the front end accepts normalize
       completely, with no error from the adapter's lexer.
-  - **Front-end bug found, not fixed (hamr/sysml, owner's call):** `SysMLAstBuilder.visitInfoFlowClause` matches the
+  - **Front-end bug found, not fixed (hamr/sysml, owner's call; fixed after the p5b review, below):** `SysMLAstBuilder.visitInfoFlowClause` matches the
     clause's tokens from its `:` on, with no case for `:`, `from`, `(`, `,` or `)`. Every SysML `infoflow` is therefore
     a `MatchError`, which is why the SysML corpus has none. The unit test records it as rejected and fails once it is
     fixed.
@@ -361,3 +361,87 @@ Brief, snapshot, and review: `review-p5a-*` in the review archive. 19 findings (
 
 Corpus after the fixes: the 334 files parse with no error; the same clause counts, and the 3 schemas' 1 label and 15
 references. Type check clean; `AadlParserUnitTest` 7/7 under proyek.
+
+## Codex review of steps 5–8 (p5b)
+
+Brief, snapshot, and review: `codex-p5b-*` in the review archive. 11 findings (2 P1, 9 P2); the owner had all of them
+fixed, and the `infoflow` crash in hamr/sysml's builder as well (2026-12-23):
+
+1. **P1, the README crashed on a qualified package name:** `genReadme` asserted a classifier path of two segments.
+   `ReportUtil.splitClassifier` takes the package as every segment but the last (`P::Q::T.i` is `P::Q` and `T.i`); a
+   path without a package is a warning and no link. `AadlReporterParityTest` projects a `package P::Q` and finds its
+   classifiers and subclause through `ReportLookup`.
+2. **P1, a feature lost after a damaged property list:** recovery stopped at the next feature's line, then the
+   property tail scanner read on through it. The tail now ends at a section keyword, a unit start, or an item's line
+   (`AadlSyntax.propertyAssociation`); a unit test pins the two errors, the damaged feature uncertain, and the next one
+   exact.
+3. **The SysML GUMBO dialect disagreed with the front end's lexer:** a `//` note before a line feed takes the next
+   line (the grammar's `RULE_SL_NOTE`), an unrestricted name may span lines, and SysML names follow `RULE_ID` (`_`
+   anywhere, ASCII letters only).
+4. **A `:` inside an unrestricted name split a qualified name:** `SysmlIndex.lastSegment` splits at the last `::`
+   outside `'…'`, skipping `\` escapes.
+5. **GUMBO in an import's or alias's annotations was not indexed:** it is now, owned by the declaration holding the
+   import or alias; enumeration values' bodies are walked too.
+6. **`normalize` could certify a wrong span for a `mergePos` position** (its end coordinates are its second part's):
+   the span is decided by the end coordinates alone. They are a terminal's last character, the single-token form, or
+   a context's last-token start, else the position is an anomaly ("ends inside a token", "neither its last
+   character nor the start of its last token").
+7. **The parity test's allowed categories trusted the projection:** each `~` category, and the DA1 one, now holds only
+   when the source confirms it:
+   - a classifier position's first line holds its header and its last line is the first `end <name>;` from there;
+   - a GUMBO subclause's first lines hold `annex gumbo {**` (the header may span lines) and its last is the first `**}`
+     from there, within the classifier;
+   - an ambiguity has several declarations in the source.
+
+   Negative mutations on each category's own fixture must each turn into a difference: a GUMBO end moved to its begin
+   line, a subclause moved or put in another file, a classifier one line off, and false ambiguity of a package, a
+   classifier, and a subclause.
+8. **The GUMBO recovery grid excused every sibling in the edited section:** an owner that merely holds the edit keeps
+   its other clauses; only its span and uncertainty are excused. The narrower grid then showed two parts of the
+   envelope the blanket rule had hidden, now explicit rules:
+   - an alias group keyword (`components`, `ports`, `state`) re-reads the aliases after it;
+   - a schema's structure (braces, `;`, `,`, `split`, `sequence`) regroups its elements and the composition's later
+     clauses.
+
+   A negative test drops an unaffected sibling (`cg` after an edit inside `ca`) and requires the grid to fail.
+9. **The OSATE oracle did not compare GUMBO ownership:** each annex's owners and library flag, and each clause's
+   section (where it lies) and named owners (handler, case, composition, property), are compared. The self-test adds
+   clause re-owned, annex re-owned (package, classifier), and library flipped; it catches all 24 kinds of wrong record.
+10. **The SysML criterion-4 cross-check left out predicates, payloads, and hosts** (`SysmlGumboCrossCheck`, shared by
+    the unit and corpus tests). It now compares:
+    - each annex's host and kind, and each clause's span, descriptor, predicates, and infoflow endpoints;
+    - the `modifies` expressions per owner, and the schema elements per composition.
+
+    The front end positions expressions imprecisely. The re-scan's span must first be an expression by the source alone
+    (token boundaries, balanced brackets, followed by `;` or `,`). Then the AST's span must normalize and lie within
+    it, and the text outside it must be one of these constructs; any other difference fails:
+    - the parentheses at its ends left out (`(a) & (b)` is at `a) & (b`);
+    - a leading unary minus left out;
+    - a feature chain's head left out (`ra#(0).g == x` at `g == x`);
+    - an `if` positioned at an operand, or with no position;
+    - an R2U2 temporal expression positioned at its operator's keyword (`Globally[0,3] e`, `a Release[0,5] b`; the
+      pinned grammar's ten operators, followed by `[`).
+
+    On the codegen corpus 511 predicates are equal. 140 lie within the re-scan's: 115 by parentheses, 12 temporal,
+    6 minus, 3 chain heads, 3 `if` operands, and 1 `if` without a position. `modifies` is 50 equal and 2 by parentheses.
+    Unit tests check each construct, the refusals (an operand dropped, a span past the re-scan's, a re-scan span the
+    source contradicts), and a tampered index (annex host, kind, a predicate cut or dropped).
+11. **The oracle assumed `T.i` had no trivia around the `.`:** the implementation's name offset is the source token after
+    the `.`, and only when the type's name is the identifier at the index's offset. Five `implname` fixtures
+    (`T . i`, `T. i`, `T .i`, comments) are added; the previous oracle fails each of them.
+
+- **The `infoflow` crash (hamr/sysml):** `SysMLAstBuilder.visitInfoFlowClause` has a default case for the tokens
+  around the endpoints. The adapter's fixture has its infoflow back, and an infoflow is accepted.
+
+Checks after the fixes:
+- **SysML adapter:** `SysmlAdapterUnitTest` 10/10; `SysmlAdapterCorpusTest` 3/3 (111 of 112 accepted, 923 clauses
+  compared, 101 annex hosts equal, speed unchanged: median 69 ms against the front end's 368 ms).
+- **AADL:** `AadlParserUnitTest` 9/9, `AadlParserRecoveryTest` 8/8 (580 AADL and 408 GUMBO grid cases),
+  `AadlParserCorpusTest` 5/5, `AadlReporterParityTest` 6/6.
+- **End to end:** MicrokitTests 39/39 (4 ignored) with each reader; the 18 READMEs differ only in the same 130
+  classifier links one line later (DA1) as at step 7. hamr/sysml's `TestParser` 432/432 and
+  `TestFrontEnd_SysMLv2_models` 6/6 with the builder fix. No tracked file was changed by the runs.
+- **OSATE oracle** (`phase5-tools/oracle/recorded-run-2026-12-23`): 0 failures on the test resources (334 files, 1,343
+  owner checks), the external corpus (558 compared, 5 rejected by both, 330 owner checks), and 237 agreement fixtures
+  (41 compared, 196 rejected by both, every expectation met).
+

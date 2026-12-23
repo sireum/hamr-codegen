@@ -1128,7 +1128,9 @@ object AadlSyntax {
 
   /** `P => v [applies to …] [in binding (…)] [in modes (…)];` with `P` or `S::P`, `=>` or `+=>`, optional `constant`.
     * The value runs to a `;` outside any `[ … ]` (records hold `;`), a `}`, `applies to`, or `in modes`/`in binding`,
-    * or to a boundary or item `name :` first on its line (an unclosed bracket, reported). */
+    * or to a boundary or item `name :` first on its line (an unclosed bracket, reported); the tail (`applies to`, `in
+    * modes`, `in binding`) to a `;`, a `}`, a section or unit start, or an item `name :` first on its line, where a
+    * missing `;` is reported and the item is left to its section. */
   def propertyAssociation(owner: Z, sec: String): Unit = {
     val start = pos
     val nb = pos
@@ -1187,7 +1189,8 @@ object AadlSyntax {
         advance()
       } else if (isP("(") || isP("[")) {
         ok = skipBalanced() && ok
-      } else if (atSectionStart() || atUnitStart()) {
+      } else if (atSectionStart() || atUnitStart() || atItemLine()) {
+        // (an item `name :` first on its line ends the tail too: the association lost its `;` and its list its `}`)
         tailDone = T
       } else {
         advance()

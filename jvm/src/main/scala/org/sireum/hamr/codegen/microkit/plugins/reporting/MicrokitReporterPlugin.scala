@@ -736,11 +736,15 @@ object MicrokitReporterPlugin {
     var behaviorCodeReports: ISZ[ST] = ISZ()
 
     for (t <- symbolTable.getThreads() if !StoreUtil.isSynthetic(t.path, store)) {
+      // (the classifier's path: its package's segments, `P::Q` being two, then the component)
       val classifier = t.classifier
-      assert (classifier.size == 2)
+      if (classifier.size < 2) {
+        reporter.warn(None(), ReportLookup.kind,
+          s"The classifier of ${st"${(t.path, "::")}".render} has no package (${st"${(classifier, "::")}".render}); it is not linked")
+      }
 
-      val packageName = classifier(0)
-      val componentName = ops.StringOps(classifier(classifier.lastIndex))
+      val (packageName, componentText) = ReportUtil.splitClassifier(classifier)
+      val componentName = ops.StringOps(componentText)
       val qualified = s"$packageName::${componentName.s}"
 
       val packageReportOpt = ReportLookup.aadlPackage(aadlModel, packageName, reporter)

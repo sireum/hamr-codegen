@@ -37,8 +37,11 @@ import org.sireum.message.Reporter
 /** The GUMBO lexer over the annex body `body` of `source` (spans are the file's): identifiers, numbers, strings `"…"`
   * (they may span lines and are scanned before comments), the dialect's comments and names, and punctuation (`:=`,
   * `::`, `:>`, and single characters; expression operators stay single characters, since expressions are kept as
-  * opaque spans). Unknown characters, a plain `/* … */` in the SysML dialect, and unterminated strings or comments are
-  * reported (kind `GumboLexer`). Never halts; linear. */
+  * opaque spans). The SysML dialect follows the pinned SysML grammar's lexer (hamr-sysml-parser `6320233`): its
+  * identifiers (`RULE_ID`, ASCII, `_` anywhere), its unrestricted names (which may span lines), and its `//` note (the
+  * character after `//` is part of it, so `//` before a line feed takes the next line). Unknown characters, a plain
+  * `/* … */` in the SysML dialect, and unterminated strings or comments are reported (kind `GumboLexer`). Never halts;
+  * linear. */
 object GumboLexer {
 
   val kind: String = "GumboLexer"
@@ -46,6 +49,9 @@ object GumboLexer {
   @strictpure def isLetter(c: C): B = ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_' || c > '\u007F'
 
   @strictpure def isDigit(c: C): B = '0' <= c && c <= '9'
+
+  /** a letter or `_`, ASCII only, as SysML's `RULE_ID` starts */
+  @strictpure def isSysmlIdStart(c: C): B = ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_'
 
   @strictpure def isSpace(c: C): B = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\u000B'
 
@@ -110,7 +116,15 @@ object GumboLexer {
         }
         trivia.append(Trivia(TriviaKind.BlockComment, Span(b, i - b)))
       } else if (dialect == GumboDialect.Sysml && c == '/' && i + 1 < n && cs(i + 1) == '/') {
+        // `RULE_SL_NOTE: '//' ~'*' (~('\n' | '\r') ~('\n' | '\r')*)? ('\r'? '\n')?`: the character after `//` is taken
+        // whatever it is, so `//` right before a line feed takes the next line too (`//` before `\r\n` does not)
+        i = if (i + 2 < n) i + 3 else i + 2
         while (i < n && cs(i) != '\n' && cs(i) != '\r') {
+          i = i + 1
+        }
+        if (i + 1 < n && cs(i) == '\r' && cs(i + 1) == '\n') {
+          i = i + 2
+        } else if (i < n && cs(i) == '\n') {
           i = i + 1
         }
         trivia.append(Trivia(TriviaKind.LineComment, Span(b, i - b)))
@@ -148,7 +162,8 @@ object GumboLexer {
       } else if (dialect == GumboDialect.Sysml && c == '\'') {
         i = i + 1
         var closed = F
-        while (i < n && !closed && cs(i) != '\n') {
+        // (`RULE_UNRESTRICTED_NAME` may span lines)
+        while (i < n && !closed) {
           if (cs(i) == '\\' && i + 1 < n) {
             i = i + 2
           } else if (cs(i) == '\'') {
@@ -162,7 +177,13 @@ object GumboLexer {
           error(Span(b, 1), "Unterminated name '…'")
         }
         token(GumboTokenKind.Quoted, b, i)
-      } else if (isLetter(c) && c != '_' || (c == '_' && i + 1 < n && (isLetter(cs(i + 1)) || isDigit(cs(i + 1))) && cs(i + 1) != '_')) {
+      } else if (dialect == GumboDialect.Sysml && isSysmlIdStart(c)) {
+        // `RULE_ID: ('a'..'z' | 'A'..'Z' | '_') ('a'..'z' | 'A'..'Z' | '_' | '0'..'9')*` (`__s` is one name)
+        while (i < n && (isSysmlIdStart(cs(i)) || isDigit(cs(i)))) {
+          i = i + 1
+        }
+        token(GumboTokenKind.Ident, b, i)
+      } else if (dialect == GumboDialect.Aadl && (isLetter(c) && c != '_' || (c == '_' && i + 1 < n && (isLetter(cs(i + 1)) || isDigit(cs(i + 1))) && cs(i + 1) != '_'))) {
         while (i < n && (isLetter(cs(i)) || isDigit(cs(i)))) {
           i = i + 1
         }
