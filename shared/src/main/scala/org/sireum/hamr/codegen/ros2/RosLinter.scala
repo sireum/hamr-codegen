@@ -33,6 +33,9 @@ object RosLinter {
 
     checkQueueSize(symbolTable, reporter)
     checkHybridThreads(options, symbolTable, reporter)
+    if (options.ros2NodesLanguage == CodegenNodesCodeLanguage.Cpp) {
+      checkTestApiNames(symbolTable, reporter)
+    }
     checkDispatchTriggers(symbolTable = symbolTable,
       honoured = options.strictAadlMode && options.ros2NodesLanguage == CodegenNodesCodeLanguage.Cpp, reporter = reporter)
 
@@ -91,6 +94,18 @@ object RosLinter {
               |thread would never dispatch: an arrival on a port that is not a trigger only waits for a trigger's
               |dispatch.  Name at least one in event port, or remove the property.""".render)
       }
+    }
+  }
+
+  // The C++ test API (Generator.genCppTestApiFile) names its members after the ports with a prefix (put_, call_,
+  // dispatch_, frozen_, staged_, captured_, get_), so only one name can clash: an in port named concrete_inputs
+  // gives put_concrete_inputs, the helper that puts every input (the design names it so in every language).
+  // micro-ROS threads are not this check's.
+  def checkTestApiNames(symbolTable: SymbolTable, reporter: Reporter): Unit = {
+    for (thread <- symbolTable.getThreads() if !RosUtil.isPlatformProvidedComponent(thread) && !RosUtil.isMicroRos(thread);
+         p <- thread.getPorts() if p.direction == Direction.In && p.identifier == "concrete_inputs") {
+      reporter.error(p.posOpt, Ros2Codegen.toolName,
+        s"${thread.identifier}.${p.identifier}: an in port named concrete_inputs clashes with the test API's put_concrete_inputs; rename the port")
     }
   }
 

@@ -49,6 +49,7 @@ object Generator {
   // group is Reentrant).  It protects the pointer, not the message it points to.  A lax periodic
   // node's event hand-over (timeTriggeredCaller taking a dispatch's events) holds it too.
   val holder_mutex_name: String = "holder_mutex_"
+  val test_mutex_name: String = "test_mutex_"
 
   // Size of the shared MESSAGE_TO_STRING scratch buffer.  The bound has to appear in the extern
   // declaration too, not just the definition: the macro uses sizeof on it, and an unbounded
@@ -643,14 +644,8 @@ object Generator {
   // constructor and the user code; position-independent, so it can also go into a shared object, and
   // carrying the package's include directory), and its executable with only the runner's main.  The
   // preserved block comes before the targets, so it cannot name them directly: it sets
-  // <node>_EXTRA_SOURCES and <node>_EXTRA_LIBRARIES, which go into the library.  Tests link the library (a
-  // user's test, for example
-  //   if(BUILD_TESTING)
-  //     find_package(ament_cmake_ros REQUIRED)
-  //     ament_add_ros_isolated_gtest(<node>_test test/<node>_test.cpp)
-  //     target_link_libraries(<node>_test <node>_lib)
-  //   endif()
-  // in the preserved block: target_link_libraries may name a target defined later).
+  // <node>_EXTRA_SOURCES and <node>_EXTRA_LIBRARIES, which go into the library.  Tests link the library: the
+  // generated test block (genCppCMakeListsNodeTest) builds test/<node>_test.cpp as the target <node>_test.
   def genCppCMakeListsEntryPointDecl(modelName: String, componentName: String, hasEnumConverter: B,
                                      nativePackages: ISZ[String]): ST = {
     val node_executable_file_nameT = genExecutableFileName(componentName)
@@ -682,6 +677,19 @@ object Generator {
     return st"${(lines, "\n")}"
   }
 
+  // A node's test target, built when test/<node>_test.cpp is among HAMR_NODE_TESTS, the test directory's files,
+  // which genCppCMakeListsFile globs with CONFIGURE_DEPENDS so that adding or deleting a test reconfigures
+  // (packages: the interfaces package and the native message packages)
+  @strictpure def genCppCMakeListsNodeTest(componentName: String, packages: ISZ[String]): ST =
+    st"""if("$${CMAKE_CURRENT_SOURCE_DIR}/test/${componentName}_test.cpp" IN_LIST HAMR_NODE_TESTS)
+        |    ament_add_ros_isolated_gtest(${componentName}_test test/${componentName}_test.cpp)
+        |    target_link_libraries(${componentName}_test ${componentName}_lib)
+        |    ament_target_dependencies(${componentName}_test rclcpp ${(packages, " ")})
+        |    if(DEFINED ${componentName}_TEST_LIBRARIES)
+        |        target_link_libraries(${componentName}_test $${${componentName}_TEST_LIBRARIES})
+        |    endif()
+        |endif()"""
+
   //  Setup file for node source package
   //    Example: https://github.com/santoslab/ros-examples/blob/main/tempControlcpp_ws/src/tc_cpp_pkg/CMakeLists.txt
   def genCppCMakeListsFile(modelName: String, threadComponents: ISZ[AadlThread], hasEnumConverter: B,
@@ -692,7 +700,10 @@ object Generator {
     // build entry point declarations
     var entry_point_decls: ISZ[ST] = IS()
     var entry_point_executables: ISZ[String] = IS()
+    var node_tests: ISZ[ST] = IS()
     for (comp <- threadComponents) {
+      node_tests = node_tests :+ genCppCMakeListsNodeTest(genNodeName(comp),
+        ISZ[String](s"${top_level_package_nameT}_interfaces") ++ nativePackages)
       entry_point_decls =
         entry_point_decls :+ genCppCMakeListsEntryPointDecl(modelName, genNodeName(comp), hasEnumConverter, nativePackages)
       entry_point_executables =
@@ -762,6 +773,19 @@ object Generator {
           |    ${(entry_point_executables, "\n")}
           |    DESTINATION lib/$${PROJECT_NAME}
           |)
+          |
+          |if(BUILD_TESTING)
+          |    find_package(ament_cmake_gtest REQUIRED)
+          |    find_package(ament_cmake_ros REQUIRED)
+          |    # A node's test, test/<node>_test.cpp, is built when the file exists (adding or deleting one
+          |    # reconfigures): a gtest run in an isolated ROS domain (an inherited ROS_DOMAIN_ID turns the isolation
+          |    # off) that links the node's library and includes its test API,
+          |    # ${top_level_package_nameT}/test/<node>_test_api.hpp.  Define no <node>_test target yourself.
+          |    # <node>_TEST_LIBRARIES, set in the preserved block above, adds libraries (another node's, for a test of
+          |    # two node types).
+          |    file(GLOB HAMR_NODE_TESTS CONFIGURE_DEPENDS "$${CMAKE_CURRENT_SOURCE_DIR}/test/*_test.cpp")
+          |    ${(node_tests, "\n")}
+          |endif()
           |
           |ament_package()
         """
@@ -1899,9 +1923,9 @@ object Generator {
   // A strict in port's subscription callback: the arrival is staged (stage_<port>) under state_mutex_ -- the
   // write side of the race ThreadSanitizer caught: receiveInputs reads the same infrastructure queues from a
   // dispatch -- and, for a dispatch trigger of a sporadic thread (spawnsDispatch), the port's production
-  // dispatch (dispatch_<port>) runs on a detached thread of its own (HAMR_HOOK_SPAWN: hamr_ros2_support.hpp).
-  // Data ports, a sporadic thread's other event ports (their events wait for a trigger's dispatch) and every
-  // port of a periodic thread are only staged.
+  // dispatch (dispatch_<port>) runs on a detached thread of its own (HAMR_HOOK_SPAWN: hamr_ros2_support.hpp),
+  // except in test mode, where the test API dispatches.  Data ports, a sporadic thread's other event ports (their
+  // events wait for a trigger's dispatch) and every port of a periodic thread are only staged.
   def genCppMessageAcceptor(inPort: AadlPort, nodeName: String, spawnsDispatch: B, portType: String): ST = {
     val handlerName = inPort.identifier
     val stage: ST =
@@ -1914,6 +1938,9 @@ object Generator {
       if (!spawnsDispatch) stage
       else
         st"""${stage}
+            |if (testMode_) {
+            |    return;  // test mode: a dispatch request does nothing (the test API dispatches)
+            |}
             |// A detached thread per arrival, running the port's dispatch (a member, not a macro argument)
             |auto spawned = [this]() { dispatch_${handlerName}(); };
             |HAMR_HOOK_SPAWN(std::move(spawned));"""
@@ -2014,10 +2041,12 @@ object Generator {
     return publisherHeaders
   }
 
-  // Example:
+  // A lax out port's put_<port>: published at once to every connected topic, or, in test mode, captured once
+  // (whatever the fan-out) and not published.  Example:
   //  void TempControl::put_currentTemp(example_interfaces::msg::Int32 msg)
   //  {
-  //    temp_control_currentTemp_publisher->publish(msg);
+  //    if (testMode_) { ...captured_currentTemp.push_back(msg); return; }
+  //    HAMR_PUBLISH("currentTemp", 1, temp_control_currentTemp_publisher_, msg);
   //  }
   def genCppTopicPublishMethod(outPort: AadlPort, nodeName: String, portType: String, derivedTopicNames: ISZ[String]): ST = {
     val inputPortCount: Z = publisherTopicNames(outPort, derivedTopicNames).size
@@ -2037,6 +2066,14 @@ object Generator {
     }
 
     var publisherCode: ST = st""
+    val capture: ST =
+      st"""if (testMode_) {
+          |    // Test mode: captured once, whatever the fan-out, and not published
+          |    std::lock_guard<std::mutex> lock(${test_mutex_name});
+          |    captured_${handlerName}.push_back(msg);
+          |    HAMR_HOOK("CAPTURE", "${handlerName}", msg);
+          |    return;
+          |}"""
 
     if (isEventPort(portType)) {
       publisherCode =
@@ -2044,6 +2081,7 @@ object Generator {
             |{
             |    ${portType} msg = ${portType}();
             |
+            |    ${capture}
             |    ${(publishers, "\n")}
             |}
           """
@@ -2052,6 +2090,7 @@ object Generator {
       publisherCode =
         st"""void ${nodeName}::put_${handlerName}(${portType} msg)
             |{
+            |    ${capture}
             |    ${(publishers, "\n")}
             |}
           """
@@ -2081,6 +2120,13 @@ object Generator {
       st"""void ${nodeName}::sendOut_${handlerName}(MsgType msg)
           |{
           |    if (auto typedMsg = std::get_if<${portType}>(&msg)) {
+          |        if (testMode_) {
+          |            // Test mode: captured once, whatever the fan-out, and not published
+          |            std::lock_guard<std::mutex> lock(${test_mutex_name});
+          |            captured_${handlerName}.push_back(*typedMsg);
+          |            HAMR_HOOK("CAPTURE", "${handlerName}", *typedMsg);
+          |            return;
+          |        }
           |        ${(publishers, "\n")}
           |    } else {
           |        LOG_ERROR("Sending out wrong type of variable on port ${handlerName}.\nThis shouldn't be possible.  If you are seeing this message, please notify this tool's current maintainer.");
@@ -2506,7 +2552,7 @@ object Generator {
 
   // get_<port> reads the dispatch's frozen value (the application queue).  An event port holds one only when an
   // event arrived for this dispatch (has_<port>); reading an absent value logs an error and returns a
-  // default-constructed message.
+  // default-constructed message (in test mode it is also a component failure).
   def genCppGetApplicationInValue(inPort: AadlPort, nodeName: String, portType: String): ST = {
     val portName = inPort.identifier
 
@@ -2518,6 +2564,7 @@ object Generator {
           |    if (applicationIn_${portName}.empty()) {
           |        RCLCPP_ERROR_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
           |            "get_${portName}: port ${portName} holds no value for this dispatch (see has_${portName}); returning a default");
+          |        testFailure("get_${portName}: port ${portName} holds no value for this dispatch");
           |        return ${portType}();
           |    }
           |    MsgType msg = applicationIn_${portName}.front();
@@ -2747,7 +2794,10 @@ object Generator {
 
     val timer: ST =
       st"""periodTimer_ = this->create_wall_timer(std::chrono::nanoseconds(${periodNs}),
-          |    std::bind(&${nodeName}::timeTriggeredCaller, this), ${callback_group_name});"""
+          |    [this]() { timeTriggeredCaller(); }, ${callback_group_name});
+          |if (testMode_) {
+          |    periodTimer_->cancel();  // test mode: no timer fires (the test API calls the period's dispatch)
+          |}"""
     return timer
   }
 
@@ -2756,7 +2806,10 @@ object Generator {
 
     val timer: ST =
       st"""periodTimer_ = this->create_wall_timer(std::chrono::nanoseconds(${periodNs}),
-          |    std::bind(&${nodeName}::timeTriggeredCaller, this), ${callback_group_name});"""
+          |    std::bind(&${nodeName}::timeTriggeredCaller, this), ${callback_group_name});
+          |if (testMode_) {
+          |    periodTimer_->cancel();  // test mode: no timer fires (the test API calls the period's dispatch)
+          |}"""
     return timer
   }
 
@@ -2812,6 +2865,7 @@ object Generator {
   // logged, so it never replaces the events the running dispatch reads).  The hand-over: every held event is
   // taken (moved out of its holder) under holder_mutex_ at the start; get_<event port> reads the taken copy;
   // an event arriving during the dispatch stays held for the next one.  Data holders are read as they are.
+  // Returns whether it dispatched (false: the tick was skipped).
   def genCppTimeTriggeredCallerLax(nodeName: String, eventPorts: ISZ[String]): ST = {
     val takes: ISZ[ST] = for (p <- eventPorts) yield st"${p}_taken = std::move(${p}_msg_holder);"
     val drops: ISZ[ST] = for (p <- eventPorts) yield st"${p}_taken.reset();"
@@ -2830,20 +2884,23 @@ object Generator {
         st"""// The taken events are this dispatch's only
             |${(drops, "\n")}
             |"""
-    return st"""void ${nodeName}::timeTriggeredCaller() {
+    return st"""bool ${nodeName}::timeTriggeredCaller() {
                |    HAMR_HOOK("DISPATCH_ATTEMPT", "tick");
                |    std::unique_lock<std::mutex> dispatch(${dispatch_mutex_name}, std::try_to_lock);
                |    if (!dispatch.owns_lock()) {
                |        HAMR_HOOK("SKIP_TICK");
                |        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 10000,
                |            "timeTriggered is still running: this period's dispatch is skipped");
-               |        return;
+               |        return false;
                |    }
                |    HAMR_HOOK("DISPATCH_BEGIN", "tick");
                |    ${handOver}HAMR_HOOK("PRE", "tick");
+               |    testObserve(false, "timeTriggered");
                |    timeTriggered();
+               |    testObserve(true, "timeTriggered");
                |    HAMR_HOOK("POST", "tick");
                |    ${drop}HAMR_HOOK("DISPATCH_END", "tick");
+               |    return true;
                |}
                |"""
   }
@@ -2937,7 +2994,7 @@ object Generator {
     val sporadicOps: ST =
       if (isSporadic(component)) {
         val invokes: ISZ[ST] = for (p <- events) yield st"void invoke_${p.identifier}();"
-        val dispatches: ISZ[ST] = for (p <- dispatchTriggers(component)) yield st"void dispatch_${p.identifier}();"
+        val dispatches: ISZ[ST] = for (p <- dispatchTriggers(component)) yield st"bool dispatch_${p.identifier}();"
         st"""// The frozen dispatch triggers (receiveInputs moved their events to the application queues), in ART's
             |// dispatch order: ports with an Urgency first, higher urgency first; then the frozen events' arrival
             |// numbers.  The triggers are the model's Dispatch_Trigger ports, or every event in port when it names
@@ -2952,9 +3009,10 @@ object Generator {
             |// production dispatch (accept_<port> runs it on a thread of its own per arrival; the other event
             |// ports' waiting events are frozen with the trigger's and consumed by it), and ART's sporadic
             |// dispatch (every waiting event frozen at once, the triggers' entry points in pendingTriggers order,
-            |// one release of the outputs; its name cannot clash with a port's dispatch_<port>)
+            |// one release of the outputs; its name cannot clash with a port's dispatch_<port>).  Each returns
+            |// whether an entry point ran (false: the early exit, no event was waiting).
             |${(dispatches, "\n")}
-            |void dispatchArt();"""
+            |bool dispatchArt();"""
       } else {
         st"""// The entry point of the period (the composition is timeTriggeredCaller)
             |void invoke_timeTriggered();"""
@@ -3056,7 +3114,7 @@ object Generator {
             |// consumed; the outputs released."""
     return st"""${invoke}
         |${doc}
-        |void ${nodeName}::dispatch_${n}() {
+        |bool ${nodeName}::dispatch_${n}() {
         |    // One dispatch at a time.  This is what the old single mutex_ achieved by being
         |    // held for the whole dispatch; it is kept separate so that the state lock can be
         |    // released around the entry point.
@@ -3072,7 +3130,7 @@ object Generator {
         |        HAMR_HOOK("ACQUIRE_AFTER", "${n}", hamr_hook_queues());
         |        if (held.empty()) {
         |            HAMR_HOOK("EARLY_EXIT", "${n}");
-        |            return;
+        |            return false;
         |        }
         |    }
         |
@@ -3086,6 +3144,7 @@ object Generator {
         |
         |    sendOutputs();
         |    HAMR_HOOK("DISPATCH_END", "${n}");
+        |    return true;
         |}
         |"""
   }
@@ -3101,12 +3160,15 @@ object Generator {
         |        std::lock_guard<std::mutex> lock(${state_mutex_name});
         |        if (applicationIn_${p.identifier}.empty()) {
         |            LOG_ERROR("invoke_${p.identifier}: no event held on port ${p.identifier}");
+        |            testFailure("invoke_${p.identifier}: no event held on port ${p.identifier}");
         |            return;
         |        }
         |        held = applicationIn_${p.identifier}.front();
         |    }
         |    HAMR_HOOK("PRE", "${p.identifier}");
+        |    testObserve(false, "${p.identifier}");
         |    handle_${p.identifier}_base(held);
+        |    testObserve(true, "${p.identifier}");
         |    HAMR_HOOK("POST", "${p.identifier}");
         |}
         |"""
@@ -3234,7 +3296,9 @@ object Generator {
                  |    // Deliberately outside state_mutex_: timeTriggered is user code and calls
                  |    // put_<port>/get_<port>, which take that lock themselves.
                  |    HAMR_HOOK("PRE", "tick");
+                 |    testObserve(false, "timeTriggered");
                  |    timeTriggered();
+                 |    testObserve(true, "timeTriggered");
                  |    HAMR_HOOK("POST", "tick");
                  |}
                  |"""
@@ -3286,8 +3350,8 @@ object Generator {
                |// ART's sporadic dispatch (a test's; production runs a trigger's dispatch_<port> per arrival): every
                |// event port's waiting event and every data port's value frozen at once; the dispatch triggers' entry
                |// points in pendingTriggers order (a non-trigger's event is frozen and consumed without one); one
-               |// release.
-               |void ${nodeName}::dispatchArt() {
+               |// release.  Returns whether an entry point ran.
+               |bool ${nodeName}::dispatchArt() {
                |    HAMR_HOOK("DISPATCH_ATTEMPT", "art");
                |    std::lock_guard<std::mutex> dispatch(${dispatch_mutex_name});
                |    HAMR_HOOK("DISPATCH_BEGIN", "art");
@@ -3302,7 +3366,7 @@ object Generator {
                |        HAMR_HOOK("ACQUIRE_AFTER", "art", hamr_hook_queues());
                |        if (held.empty()) {
                |            HAMR_HOOK("EARLY_EXIT", "art");
-               |            return;
+               |            return false;
                |        }
                |    }
                |
@@ -3318,8 +3382,54 @@ object Generator {
                |
                |    sendOutputs();
                |    HAMR_HOOK("DISPATCH_END", "art");
+               |    return !triggers.empty();
                |}
                |"""
+  }
+
+  // The base class's test-mode members (test/<node>_test_api.hpp uses them): the mode, latched at construction from
+  // the hamr::ConstructionGuard; the captures of the outputs (the capturing sink: sendOut_<port> when strict,
+  // put_<port> when lax); the recorded component failures; the observation points
+  def genCppTestModeMembersHeader(testApiHeader: String, captureVars: ISZ[ST], strict: B): ST = {
+    val mode: ST =
+      if (strict)
+        st"""// Latched from the hamr::ConstructionGuard when the node is constructed.  In test mode the outputs are
+            |// captured instead of published, a dispatch request does nothing, and component failures are
+            |// recorded.  The test API drives the node: ${testApiHeader}"""
+      else
+        st"""// Latched from the hamr::ConstructionGuard when the node is constructed.  In test mode the outputs are
+            |// captured instead of published.  The test API drives the node: ${testApiHeader}"""
+    val failures: ST =
+      if (strict) st"absent get_, invoke_ with no event, and the test API's"
+      else st"the test API's: a lax node's own code records none"
+    return st"""//=================================================
+               |//  T e s t   m o d e
+               |//=================================================
+               |${mode}
+               |const bool testMode_;
+               |// Guards the captures and the failures; a leaf lock (nothing else is taken while it is held, apart from
+               |// the dispatch hooks' own lock in a hook build)
+               |std::mutex ${test_mutex_name};
+               |// The component failures recorded in test mode (${failures})
+               |std::vector<std::string> testFailures_;
+               |// The test API's observation points, called with false before an entry point and true after it, and
+               |// the entry point (an event port's name, or timeTriggered)
+               |std::function<void(bool, const char *)> testObserver_;
+               |${(captureVars, "\n")}
+               |
+               |void testFailure(const std::string& what) {
+               |    if (testMode_) {
+               |        std::lock_guard<std::mutex> lock(${test_mutex_name});
+               |        testFailures_.push_back(what);
+               |        HAMR_HOOK("FAIL", what.c_str());
+               |    }
+               |}
+               |
+               |void testObserve(bool post, const char *entry) {
+               |    if (testObserver_) {
+               |        testObserver_(post, entry);
+               |    }
+               |}"""
   }
 
   def genCppBaseNodeHeaderFile(packageName: String, component: AadlThread, connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
@@ -3346,11 +3456,16 @@ object Generator {
     // a lax periodic node's taken events (timeTriggeredCaller's hand-over)
     var laxTakenVars: ISZ[ST] = IS()
     val triggerNames: ISZ[String] = for (t <- dispatchTriggers(component)) yield t.identifier
+    // test mode: each out port's captured outputs
+    var captureVars: ISZ[ST] = IS()
 
     for (p <- generatedPorts(component)) {
       val portDatatype: String = genPortDatatype(p, packageName, datatypeMap, reporter)
       if (!ISZOps(msgTypes).contains(portDatatype)) {
         msgTypes = msgTypes :+ portDatatype
+      }
+      if (p.direction == Direction.Out) {
+        captureVars = captureVars :+ st"std::vector<${portDatatype}> captured_${p.identifier};"
       }
       if (strictAADLMode) {
         if (p.direction == Direction.In) {
@@ -3487,12 +3602,17 @@ object Generator {
             |#include <algorithm>
             |#include <cstdint>
             |#include <chrono>
-            |#include <thread>"""
-    } else if (hasMsgHolders || !isSporadic(component)) {
+            |#include <thread>
+            |#include <functional>
+            |#include <string>"""
+    } else {
       stdIncludes =
         st"""${stdIncludes}
             |#include <mutex>
-            |#include <utility>"""
+            |#include <utility>
+            |#include <functional>
+            |#include <string>
+            |#include <vector>"""
     }
 
     val enumConverterInclude: ST = if (hasEnumConverter) st"""#include "${packageName}/base_headers/enum_converter.hpp"""" else st""
@@ -3692,8 +3812,8 @@ object Generator {
         fileBody =
           st"""${fileBody}
               |    // The timer's callback: one dispatch at a time (a tick that finds one running is skipped), the
-              |    // held events handed over to it
-              |    ${genCppTimeTriggeredCallerHeader()}
+              |    // held events handed over to it; returns whether it dispatched
+              |    bool timeTriggeredCaller();
               |    ${holderLock}std::mutex ${dispatch_mutex_name};
           """
       }
@@ -3739,9 +3859,22 @@ object Generator {
             |#endif"""
     }
 
-    fileBody = st"""${fileBody}
-                   |};
-                 """
+    val testModeMembers: ST = genCppTestModeMembersHeader(
+      testApiHeader = s"${packageName}/test/${genNodeName(component)}_test_api.hpp", captureVars = captureVars,
+      strict = strictAADLMode)
+    // (a strict header's last section ends without a blank line, a lax one's with one)
+    fileBody =
+      if (strictAADLMode)
+        st"""${fileBody}
+            |
+            |    ${testModeMembers}
+            |};
+          """
+      else
+        st"""${fileBody}
+            |    ${testModeMembers}
+            |};
+          """
 
     val filePath: ISZ[String] = IS("src", packageName, "include", packageName, "base_headers", fileName)
 
@@ -3919,7 +4052,7 @@ object Generator {
           |
           |${CommentTemplate.doNotEditComment_slash}
           |
-          |${nodeName}::${nodeName}() : Node(${genCppNodeCtorArgs(component)})
+          |${nodeName}::${nodeName}() : Node(${genCppNodeCtorArgs(component)}), testMode_(hamr::ConstructionGuard::claim())
           |{
           |    ${genCppCallbackGroupVar(component)}"""
 
@@ -4390,6 +4523,459 @@ object Generator {
     return (filePath, fileBody, T, IS())
   }
 
+  // One in port of the test API: its put_ (an arrival, through the production callback: strict accept_<port>, which
+  // stages it; lax, the subscription callback, which latches it), and its parameter and use in put_concrete_inputs.
+  // None for an event of a lax sporadic node, which runs its handler at once: call_<port> delivers it.
+  def genCppTestApiPut(p: AadlPort, portType: String, strict: B, sporadic: B): Option[(ST, ST, ST)] = {
+    val n = p.identifier
+    val isData: B = p.isInstanceOf[AadlDataPort]
+    val pureEvent: B = isEventPort(portType)
+    if (!strict && sporadic && !isData) {
+      return None()
+    }
+    val arrival: ST =
+      if (strict) st"node_->accept_${n}(value);"
+      else st"node_->handle_${n}(std::make_shared<${portType}>(value));"
+    val put: ST =
+      if (pureEvent)
+        st"""void put_${n}() {
+            |    const ${portType} value{};
+            |    ${arrival}
+            |}"""
+      else
+        st"""void put_${n}(const ${portType} &value) {
+            |    ${arrival}
+            |}"""
+    val param: ST =
+      if (isData) st"const ${portType} &${n}"
+      else if (pureEvent) st"bool ${n}"
+      else st"const std::optional<${portType}> &${n}"
+    val use: ST =
+      if (isData) st"put_${n}(${n});"
+      else if (pureEvent)
+        st"""if (${n}) {
+            |    put_${n}();
+            |}"""
+      else
+        st"""if (${n}) {
+            |    put_${n}(*${n});
+            |}"""
+    return Some((put, param, use))
+  }
+
+  // An in port's read for an observer (frozen_<port>): the value the running entry point reads.  Strict: the frozen
+  // application input (an event between its freeze and its consumption, a data port's last frozen value).  Lax: the
+  // latched data, or the event a periodic dispatch took.  None for an event of a lax sporadic node: the handler's
+  // argument is the event.
+  def genCppTestApiFrozen(p: AadlPort, portType: String, strict: B, sporadic: B): Option[ST] = {
+    val n = p.identifier
+    val isData: B = p.isInstanceOf[AadlDataPort]
+    if (strict) {
+      return Some(
+        st"""// The frozen input of ${n} that the running entry point reads (none: nothing frozen)
+            |std::optional<${portType}> frozen_${n}() {
+            |    std::lock_guard<std::mutex> lock(node_->${state_mutex_name});
+            |    if (node_->applicationIn_${n}.empty()) {
+            |        return std::nullopt;
+            |    }
+            |    return std::get<${portType}>(node_->applicationIn_${n}.front());
+            |}""")
+    }
+    if (sporadic && !isData) {
+      return None()
+    }
+    val doc: String =
+      if (isData) s"The latched data of ${n} that the running entry point reads (none: nothing arrived)"
+      else s"The event of ${n} that this dispatch took, which the running entry point reads (none: no event)"
+    val source: String = if (isData) s"${n}_msg_holder" else s"${n}_taken"
+    return Some(
+      st"""// ${doc}
+          |std::optional<${portType}> frozen_${n}() {
+          |    if (!node_->${source}) {
+          |        return std::nullopt;
+          |    }
+          |    return *node_->${source};
+          |}""")
+  }
+
+  // The test API's entry-point calls of one in event port (none for a strict non-trigger: production never runs
+  // its handler)
+  def genCppTestApiCalls(p: AadlPort, portType: String, strict: B, isTrigger: B): Option[ST] = {
+    val n = p.identifier
+    val pureEvent: B = isEventPort(portType)
+    val param: ST = if (pureEvent) st"" else st"const ${portType} &value"
+    val arg: ST = if (pureEvent) st"" else st"value"
+    if (strict) {
+      if (!isTrigger) {
+        return None()
+      }
+      return Some(st"""// ${n}, a dispatch trigger: puts the event, then runs the port's production dispatch
+                 |hamr::TestResult call_${n}(${param}) {
+                 |    put_${n}(${arg});
+                 |    return dispatch_${n}();
+                 |}
+                 |
+                 |// The port's production dispatch on what is waiting (not dispatched: no event waits on ${n})
+                 |hamr::TestResult dispatch_${n}() {
+                 |    return run([this]() { return node_->dispatch_${n}(); });
+                 |}""")
+    }
+    val handler: ST =
+      if (pureEvent) st"node_->event_handle_${n}(std::make_shared<${portType}>());"
+      else st"node_->handle_${n}(std::make_shared<${portType}>(value));"
+    return Some(
+      st"""// ${n}: runs the port's handler on the event, as its subscription does
+          |hamr::TestResult call_${n}(${param}) {
+          |    return run([&]() {
+          |        node_->testObserve(false, "${n}");
+          |        ${handler}
+          |        node_->testObserve(true, "${n}");
+          |        return true;
+          |    });
+          |}""")
+  }
+
+  // The regenerated test API of a node, include/<package>/test/<node>_test_api.hpp (milestone 2 of the testing
+  // design): the class <node>_test_access, which the base and user headers name as a friend.  It constructs the
+  // node in test mode (hamr::ConstructionGuard), puts inputs through the production arrival callbacks, calls
+  // the entry points through the production compositions, and reads the captured outputs.
+  def genCppTestApiFile(packageName: String, component: AadlThread, datatypeMap: Map[AadlType, Ros2Datatype],
+                        strict: B, reporter: Reporter): (ISZ[String], ST, B, ISZ[Marker]) = {
+    val nodeName = genNodeName(component)
+    val api = s"${nodeName}_test_access"
+    val sporadic = isSporadic(component)
+    val triggerNames: ISZ[String] = for (t <- dispatchTriggers(component)) yield t.identifier
+
+    var puts: ISZ[ST] = IS()
+    var params: ISZ[ST] = IS()
+    var uses: ISZ[ST] = IS()
+    var calls: ISZ[ST] = IS()
+    var frozen: ISZ[ST] = IS()
+    var staged: ISZ[ST] = IS()
+    var outputs: ISZ[ST] = IS()
+    var clears: ISZ[ST] = IS()
+    var discards: ISZ[ST] = IS()
+    for (p <- generatedPorts(component)) {
+      val portType = genPortDatatype(p, packageName, datatypeMap, reporter)
+      val n = p.identifier
+      if (p.direction == Direction.In) {
+        genCppTestApiPut(p = p, portType = portType, strict = strict, sporadic = sporadic) match {
+          case Some((put, param, use)) =>
+            puts = puts :+ put
+            params = params :+ param
+            uses = uses :+ use
+          case _ =>
+        }
+        genCppTestApiFrozen(p = p, portType = portType, strict = strict, sporadic = sporadic) match {
+          case Some(v) => frozen = frozen :+ v
+          case _ =>
+        }
+        if (sporadic && !p.isInstanceOf[AadlDataPort]) {
+          genCppTestApiCalls(p = p, portType = portType, strict = strict, isTrigger = ISZOps(triggerNames).contains(n)) match {
+            case Some(v) => calls = calls :+ v
+            case _ =>
+          }
+        }
+      } else {
+        val per: String = if (strict) "one per release" else s"one per put_${n}"
+        outputs = outputs :+
+          st"""// Every output of ${n} since the last call (${per})
+              |std::vector<${portType}> captured_${n}() {
+              |    std::lock_guard<std::mutex> lock(node_->${test_mutex_name});
+              |    return node_->captured_${n};
+              |}
+              |
+              |// The last output of ${n} since the last call, if any
+              |std::optional<${portType}> get_${n}() {
+              |    std::lock_guard<std::mutex> lock(node_->${test_mutex_name});
+              |    if (node_->captured_${n}.empty()) {
+              |        return std::nullopt;
+              |    }
+              |    return node_->captured_${n}.back();
+              |}"""
+        clears = clears :+ st"node_->captured_${n}.clear();"
+        if (strict) {
+          staged = staged :+
+            st"""// The output of ${n} that the running entry point has staged and not yet released (none: nothing staged)
+                |std::optional<${portType}> staged_${n}() {
+                |    std::lock_guard<std::mutex> lock(node_->${state_mutex_name});
+                |    if (node_->applicationOut_${n}.empty()) {
+                |        return std::nullopt;
+                |    }
+                |    return std::get<${portType}>(node_->applicationOut_${n}.back());
+                |}"""
+        }
+        discards = discards :+
+          st"""node_->applicationOut_${n} = std::queue<MsgType>();
+              |node_->infrastructureOut_${n} = std::queue<MsgType>();"""
+      }
+    }
+
+    val concrete: ISZ[ST] =
+      if (params.isEmpty) ISZ()
+      else ISZ(
+        st"""// Puts every input, in port declaration order, which is the arrival order an ART dispatch sees (an absent
+            |// event is not put)
+            |void put_concrete_inputs(${(params, ", ")}) {
+            |    ${(uses, "\n")}
+            |}""")
+    val periodicCall: ISZ[ST] =
+      if (sporadic) ISZ()
+      else if (strict) ISZ(
+        st"""// The period's dispatch: timeTriggeredCaller, the production composition (every input frozen, the entry
+            |// point, the events consumed, the outputs released)
+            |hamr::TestResult call_timeTriggered() {
+            |    return run([this]() {
+            |        node_->timeTriggeredCaller();
+            |        return true;
+            |    });
+            |}""")
+      else ISZ(
+        st"""// The period's dispatch: timeTriggeredCaller, the timer's hand-over wrapper (not dispatched: the tick
+            |// was skipped because a dispatch was running)
+            |hamr::TestResult call_timeTriggered() {
+            |    return run([this]() { return node_->timeTriggeredCaller(); });
+            |}""")
+    val artCall: ISZ[ST] =
+      if (!sporadic || !strict) ISZ()
+      else ISZ(
+        st"""// ART's sporadic dispatch (dispatchArt): every waiting event frozen at once, the triggers' entry points in
+            |// urgency and arrival order, one release (not dispatched: no trigger's event was waiting)
+            |hamr::TestResult callArt() {
+            |    return run([this]() { return node_->dispatchArt(); });
+            |}""")
+    val nonTriggerNames: ISZ[String] =
+      if (!strict || !sporadic) ISZ()
+      else
+        for (p <- generatedPorts(component) if p.direction == Direction.In && !p.isInstanceOf[AadlDataPort] &&
+          !ISZOps(triggerNames).contains(p.identifier)) yield p.identifier
+    val nonTriggers: ISZ[ST] =
+      if (nonTriggerNames.isEmpty) ISZ()
+      else if (nonTriggerNames.size == 1)
+        ISZ(st"""// ${nonTriggerNames(0)}: not a dispatch trigger, so production never runs its handler and there is no
+                |// call_${nonTriggerNames(0)}: an event put with put_${nonTriggerNames(0)} is frozen and consumed by a trigger's dispatch.""")
+      else
+        ISZ(st"""// ${(nonTriggerNames, ", ")}: not dispatch triggers, so production never runs their handlers and there
+                |// is no call_ for them: an event put with their put_ is frozen and consumed by a trigger's dispatch.""")
+    val release: ST =
+      if (strict) st"node_->completeInitialization();\n"
+      else st""
+    val discard: ST =
+      if (strict && discards.nonEmpty)
+        st"""{
+            |    // the staged outputs are discarded
+            |    std::lock_guard<std::mutex> lock(node_->${state_mutex_name});
+            |    ${(discards, "\n")}
+            |}
+            |"""
+      else st""
+    val ctorDoc: ST =
+      if (strict)
+        st"""// initialize() runs, then afterInitialize (the initialization's observation point), then
+            |// completeInitialization() releases the initialization outputs into the captures."""
+      else
+        st"""// initialize() runs (its outputs are captured as it puts them), then afterInitialize (the
+            |// initialization's observation point)."""
+    val inputs: ISZ[ST] = puts ++ concrete
+    val entries: ISZ[ST] = calls ++ nonTriggers ++ artCall ++ periodicCall
+    val reads: ISZ[ST] = frozen ++ staged
+    val observationSection: ST =
+      if (reads.isEmpty) st""
+      else
+        st"""//=================================================
+            |//  O b s e r v a t i o n  (for pre and post: what the running entry point reads and has staged)
+            |//=================================================
+            |${(reads, "\n\n")}
+            |
+            |"""
+    val inputSection: ST =
+      if (inputs.isEmpty) st""
+      else
+        st"""//=================================================
+            |//  I n p u t s  (as an arrival on the port: a waiting event is replaced)
+            |//=================================================
+            |${(inputs, "\n\n")}
+            |
+            |"""
+    // one template argument, so that both sections are indented
+    val sections: ST = st"${observationSection}${inputSection}"
+    val clearCaptured: ST =
+      if (clears.isEmpty) st"void clearCaptured() {}"
+      else
+        st"""void clearCaptured() {
+            |    std::lock_guard<std::mutex> lock(node_->${test_mutex_name});
+            |    ${(clears, "\n")}
+            |}"""
+    val msgTypeAlias: ST =
+      if (strict) st"using MsgType = ${nodeName}_base::MsgType;\n" else st""
+    val nested: ST =
+      if (strict)
+        st"""if (running_ > 0) {
+            |    // the entry point's dispatch lock is held on this thread: a nested dispatch would deadlock
+            |    const std::string what = "an entry point was called from inside an entry point (an observer): refused";
+            |    node_->testFailure(what);
+            |    result.failures.push_back(what);
+            |    return result;
+            |}
+            |clearCaptured();"""
+      else
+        st"""if (running_ == 0) {
+            |    clearCaptured();  // a nested call (from an observer) keeps the running call's captures
+            |}"""
+
+    val body =
+      st"""#pragma once
+          |
+          |#include <cstddef>
+          |#include <exception>
+          |#include <functional>
+          |#include <memory>
+          |#include <mutex>
+          |#include <optional>
+          |#include <queue>
+          |#include <string>
+          |#include <variant>
+          |#include <vector>
+          |
+          |#include "${packageName}/user_headers/${nodeName}${cpp_src_node_header_name_suffix}"
+          |#include "${packageName}/base_headers/hamr_ros2_support.hpp"
+          |
+          |${CommentTemplate.doNotEditComment_slash}
+          |
+          |// The test API of node ${nodeName}.
+          |// It constructs the node in test mode, in which nothing is published (the outputs are captured), no
+          |// executor or timer runs the node and a dispatch request does nothing.  A test puts inputs as arrivals
+          |// would and calls entry points, which run the production dispatch code.  This class is the friend that the
+          |// node's headers name, so its name is global: define no other class of that name.  Construct it after
+          |// the test's hamr::TestContext, so the node ends first.  Constructions are serialized process-wide
+          |// (hamr::testConstructionMutex); the calls of one instance belong to one thread at a time.
+          |class ${api} {
+          |public:
+          |    // Constructs the node in test mode under the test's context, named name (a unique name when empty).
+          |    ${ctorDoc}
+          |    explicit ${api}(rclcpp::Context::SharedPtr context, const std::string &name = "",
+          |            const std::function<void(${nodeName} &)> &afterInitialize = nullptr) {
+          |        rclcpp::NodeOptions options;
+          |        options.context(context);
+          |        // no parameter services or parameter events (the node's own parameters still work)
+          |        options.start_parameter_services(false);
+          |        options.start_parameter_event_publisher(false);
+          |        {
+          |            std::lock_guard<std::recursive_mutex> serial(hamr::testConstructionMutex());
+          |            hamr::ConstructionGuard guard(name.empty() ? hamr::testNodeName("${nodeName}") : name, options, true);
+          |            node_ = std::make_shared<${nodeName}>();
+          |        }
+          |        if (afterInitialize) {
+          |            afterInitialize(*node_);
+          |        }
+          |        ${release}node_->testObserver_ = [this](bool isPost, const char *entry) {
+          |            // a copy: the observer may reassign pre or post
+          |            const std::function<void(${nodeName} &, const char *)> observe = isPost ? post : pre;
+          |            if (observe) {
+          |                try {
+          |                    observe(*node_, entry);
+          |                } catch (...) {
+          |                    if (!observerError_) {
+          |                        observerError_ = std::current_exception();
+          |                    }
+          |                }
+          |            }
+          |        };
+          |    }
+          |
+          |    ~${api}() {
+          |        if (node_) {
+          |            node_->testObserver_ = nullptr;
+          |        }
+          |    }
+          |
+          |    ${api}(const ${api} &) = delete;
+          |    ${api} &operator=(const ${api} &) = delete;
+          |
+          |    ${nodeName} &node() {
+          |        return *node_;
+          |    }
+          |
+          |    // The observation points of each entry point, given the node and the entry point (an event port's name, or
+          |    // timeTriggered): pre after its inputs are frozen and before it runs, post after it and before its
+          |    // events are consumed and its outputs released.  An observer may read (the Observation section) and
+          |    // put_; an entry point called from it is refused (strict) or runs nested (lax).  An exception from an
+          |    // observer does not stop the entry point: the call rethrows it at its end, and the node is not failed.
+          |    std::function<void(${nodeName} &, const char *)> pre;
+          |    std::function<void(${nodeName} &, const char *)> post;
+          |
+          |    ${sections}//=================================================
+          |    //  E n t r y   p o i n t s  (each clears the captures first; after one throws, the node refuses calls)
+          |    //=================================================
+          |    ${(entries, "\n\n")}
+          |
+          |    //=================================================
+          |    //  O u t p u t s
+          |    //=================================================
+          |    ${(outputs :+ clearCaptured, "\n\n")}
+          |
+          |    // Every component failure recorded so far (each call's own are in its hamr::TestResult)
+          |    std::vector<std::string> failures() {
+          |        std::lock_guard<std::mutex> lock(node_->${test_mutex_name});
+          |        return node_->testFailures_;
+          |    }
+          |
+          |    // Whether an entry point threw: the node's state is not trusted afterwards
+          |    bool failed() const {
+          |        return failed_;
+          |    }
+          |
+          |private:
+          |    ${msgTypeAlias}std::shared_ptr<${nodeName}> node_;
+          |    bool failed_ = false;
+          |    int running_ = 0;  // the entry-point calls running on the test's thread (nested: from an observer)
+          |    std::exception_ptr observerError_;  // the first exception an observer threw during the call
+          |
+          |    // One entry-point call: the captures cleared, the call, an exception made a component failure (the
+          |    // node then failed), the call's failures collected, an observer's exception rethrown
+          |    template <class Entry>
+          |    hamr::TestResult run(Entry entry) {
+          |        hamr::TestResult result;
+          |        if (failed_) {
+          |            result.failures.push_back("an entry point threw in an earlier call, so the node's state is not trusted");
+          |            return result;
+          |        }
+          |        ${nested}
+          |        std::size_t before = 0;
+          |        {
+          |            std::lock_guard<std::mutex> lock(node_->${test_mutex_name});
+          |            before = node_->testFailures_.size();
+          |        }
+          |        ++running_;
+          |        try {
+          |            result.dispatched = entry();
+          |        } catch (const std::exception &e) {
+          |            threw(std::string("entry point threw: ") + e.what());
+          |        } catch (...) {
+          |            threw("entry point threw a non-standard exception");
+          |        }
+          |        --running_;
+          |        {
+          |            std::lock_guard<std::mutex> lock(node_->${test_mutex_name});
+          |            result.failures.assign(node_->testFailures_.begin() + static_cast<std::ptrdiff_t>(before), node_->testFailures_.end());
+          |        }
+          |        if (observerError_) {
+          |            std::exception_ptr e = observerError_;
+          |            observerError_ = nullptr;
+          |            std::rethrow_exception(e);
+          |        }
+          |        return result;
+          |    }
+          |
+          |    void threw(const std::string &what) {
+          |        failed_ = true;
+          |        ${discard}node_->testFailure(what);
+          |    }
+          |};
+          |"""
+    return (IS("src", packageName, "include", packageName, "test", s"${nodeName}_test_api.hpp"), body, T, IS())
+  }
+
   def genCppNodeFiles(modelName: String, threadComponents: ISZ[AadlThread], connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
                       datatypeMap: Map[AadlType, Ros2Datatype], hasConverterFiles: B, strictAADLMode: B,
                       invertTopicBinding: B, reporter: Reporter): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
@@ -4413,6 +4999,9 @@ object Generator {
           reporter = reporter)
       cpp_files =
         cpp_files :+ genCppNodeRunnerFile(top_level_package_nameT, comp, strictAADLMode)
+      cpp_files =
+        cpp_files :+ genCppTestApiFile(packageName = top_level_package_nameT, component = comp, datatypeMap = datatypeMap,
+          strict = strictAADLMode, reporter = reporter)
     }
 
     return cpp_files
@@ -4547,8 +5136,8 @@ object Generator {
   }
 
   // HAMR's support for the package's C++ nodes, regenerated: the scoped construction guard (a test gives a
-  // node its name and rclcpp::NodeOptions) and the dispatch hooks (compiled out unless HAMR_DISPATCH_HOOKS is
-  // defined).  Its content is the same in every package, so one include guard serves them all.
+  // node its name, rclcpp::NodeOptions and test mode), the test API's result and context types, and the
+  // dispatch hooks (compiled out unless HAMR_DISPATCH_HOOKS is defined).  Its content is the same in every package, so one include guard serves them all.
   def genCppSupportHeaderFile(modelName: String): (ISZ[String], ST, B, ISZ[Marker]) = {
     val packageName = genCppPackageName(modelName)
     val body =
@@ -4556,29 +5145,48 @@ object Generator {
           |// share one include guard, so they must be identical, which the version checks.
           |#ifndef HAMR_ROS2_SUPPORT_HPP
           |#define HAMR_ROS2_SUPPORT_HPP
-          |#define HAMR_ROS2_SUPPORT_VERSION 1
+          |#define HAMR_ROS2_SUPPORT_VERSION 2
           |
           |${CommentTemplate.doNotEditComment_slash}
           |
+          |#include <atomic>
           |#include <cstdlib>
+          |#include <mutex>
+          |#include <stdexcept>
           |#include <string>
           |#include <thread>
           |#include <utility>
+          |#include <vector>
+          |#ifdef _WIN32
+          |#include <process.h>
+          |#else
+          |#include <unistd.h>
+          |#endif
           |#include "rclcpp/rclcpp.hpp"
           |
+          |// The version's own inline namespace: translation units built against different versions of this header
+          |// share no definitions (the include guard and the version check work per translation unit only)
           |namespace hamr {
+          |inline namespace v2 {
           |
-          |// A scoped choice of the name and rclcpp::NodeOptions of the nodes constructed on this thread while it
-          |// lives (a test giving each node a unique name and its own context).  Outside a guard a node gets the
-          |// model's name and default options, as in production.  Guards nest; the innermost one applies, and
-          |// guards must end in the reverse order of their start (a scoped local does).  A guard applies to every
-          |// generated node constructed in its scope, on its own thread only, and within one shared object: a node
-          |// constructed on another thread, or by code in another shared object with its own copy of the guard
-          |// storage, does not see it.
+          |// A scoped choice of the name, the rclcpp::NodeOptions and the mode of the node constructed on this thread
+          |// while it lives (a test giving its node a unique name, its own context and test mode).  Outside a guard a
+          |// node gets the model's name, default options and production mode.  A guard is for one node: the first
+          |// generated node constructed in its scope takes it, and constructing another one there throws
+          |// std::logic_error.  Guards nest; the innermost one applies, and guards must end in the reverse order of
+          |// their start (a scoped local does).  A guard is seen on its own thread only, and within one shared
+          |// object: code in another shared object with its own copy of the guard storage does not see it.  Test
+          |// mode is latched by the node when it is constructed, so ending the guard changes nothing for it.  Nodes
+          |// are constructed in test mode one at a time: a test-mode guard started while another one lives, on any
+          |// thread, throws std::logic_error (the test API serializes its constructions with testConstructionMutex).
           |class ConstructionGuard {
           |public:
-          |    ConstructionGuard(std::string name, rclcpp::NodeOptions options)
-          |        : name_(std::move(name)), options_(std::move(options)), previous_(current()) {
+          |    ConstructionGuard(std::string name, rclcpp::NodeOptions options, bool testMode = false)
+          |        : name_(std::move(name)), options_(std::move(options)), testMode_(testMode), previous_(current()) {
+          |        if (testMode_ && liveTestGuards().fetch_add(1) != 0) {
+          |            liveTestGuards().fetch_sub(1);
+          |            throw std::logic_error("hamr::ConstructionGuard: nodes are constructed in test mode one at a time");
+          |        }
           |        current() = this;
           |    }
           |
@@ -4587,21 +5195,35 @@ object Generator {
           |            std::abort();  // guards ended out of order: the active one would dangle
           |        }
           |        current() = previous_;
+          |        if (testMode_) {
+          |            liveTestGuards().fetch_sub(1);
+          |        }
           |    }
           |
           |    ConstructionGuard(const ConstructionGuard &) = delete;
           |    ConstructionGuard &operator=(const ConstructionGuard &) = delete;
           |
-          |    // the active guard's name if it gives one, else the model's
+          |    // the active guard's name if it gives one, else the model's (the base constructor's)
           |    static std::string nodeName(const char *modelName) {
-          |        ConstructionGuard *g = current();
+          |        ConstructionGuard *g = unclaimed();
           |        return g != nullptr && !g->name_.empty() ? g->name_ : std::string(modelName);
           |    }
           |
-          |    // the active guard's options, else the defaults
+          |    // the active guard's options, else the defaults (the base constructor's)
           |    static rclcpp::NodeOptions nodeOptions() {
-          |        ConstructionGuard *g = current();
+          |        ConstructionGuard *g = unclaimed();
           |        return g != nullptr ? g->options_ : rclcpp::NodeOptions();
+          |    }
+          |
+          |    // the base constructor's, after nodeName and nodeOptions: takes the active guard for the node under
+          |    // construction and returns its mode (production without a guard)
+          |    static bool claim() {
+          |        ConstructionGuard *g = unclaimed();
+          |        if (g == nullptr) {
+          |            return false;
+          |        }
+          |        g->claimed_ = true;
+          |        return g->testMode_;
           |    }
           |
           |private:
@@ -4610,11 +5232,86 @@ object Generator {
           |        return guard;
           |    }
           |
+          |    static std::atomic<int> &liveTestGuards() {
+          |        static std::atomic<int> count{0};
+          |        return count;
+          |    }
+          |
+          |    static ConstructionGuard *unclaimed() {
+          |        ConstructionGuard *g = current();
+          |        if (g != nullptr && g->claimed_) {
+          |            throw std::logic_error("hamr::ConstructionGuard: a guard is for one node, and a node was already constructed in its scope");
+          |        }
+          |        return g;
+          |    }
+          |
           |    std::string name_;
           |    rclcpp::NodeOptions options_;
+          |    bool testMode_;
+          |    bool claimed_ = false;
           |    ConstructionGuard *previous_;
           |};
           |
+          |// The outcome of a test API call of an entry point (test/<node>_test_api.hpp)
+          |struct TestResult {
+          |    bool dispatched = false;  // an entry point ran (false: no event was waiting, production's early exit)
+          |    std::vector<std::string> failures;  // the component failures of the call
+          |
+          |    bool ok() const {
+          |        return dispatched && failures.empty();
+          |    }
+          |
+          |    std::string describe() const {
+          |        std::string s = dispatched ? "dispatched" : "not dispatched";
+          |        for (const std::string &f : failures) {
+          |            s += "; " + f;
+          |        }
+          |        return s;
+          |    }
+          |};
+          |
+          |// A test's own initialized rclcpp context, shut down when it ends; the default context is not used
+          |class TestContext {
+          |public:
+          |    TestContext() : context_(std::make_shared<rclcpp::Context>()) {
+          |        context_->init(0, nullptr);
+          |    }
+          |
+          |    ~TestContext() {
+          |        context_->shutdown("test finished");
+          |    }
+          |
+          |    TestContext(const TestContext &) = delete;
+          |    TestContext &operator=(const TestContext &) = delete;
+          |
+          |    rclcpp::Context::SharedPtr get() const {
+          |        return context_;
+          |    }
+          |
+          |private:
+          |    rclcpp::Context::SharedPtr context_;
+          |};
+          |
+          |// A node name unique among the processes of a host, <model name>_test_<pid>_<counter> (nodes sharing a name
+          |// share its rosout publisher; test processes share a domain when the isolation is off)
+          |inline std::string testNodeName(const char *modelName) {
+          |    static std::atomic<unsigned long> counter{0};
+          |#ifdef _WIN32
+          |    const long pid = static_cast<long>(_getpid());
+          |#else
+          |    const long pid = static_cast<long>(getpid());
+          |#endif
+          |    return std::string(modelName) + "_test_" + std::to_string(pid) + "_" + std::to_string(++counter);
+          |}
+          |
+          |// Serializes the test API's constructions of test-mode nodes, so tests on several threads can each construct
+          |// their own (recursive: a construction nested on one thread reaches the guard, which refuses it)
+          |inline std::recursive_mutex &testConstructionMutex() {
+          |    static std::recursive_mutex mutex;
+          |    return mutex;
+          |}
+          |
+          |}  // inline namespace v2
           |}  // namespace hamr
           |
           |// The dispatch hooks: the dispatch code calls HAMR_HOOK at fixed points, publishes through HAMR_PUBLISH
@@ -4633,7 +5330,7 @@ object Generator {
           |#define HAMR_HOOK_SPAWN(...) std::thread(__VA_ARGS__).detach()
           |#endif
           |
-          |#elif HAMR_ROS2_SUPPORT_VERSION != 1
+          |#elif HAMR_ROS2_SUPPORT_VERSION != 2
           |#error "hamr_ros2_support.hpp: packages generated by different HAMR versions in one program"
           |#endif  // HAMR_ROS2_SUPPORT_HPP
           |"""
