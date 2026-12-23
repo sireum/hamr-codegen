@@ -667,8 +667,126 @@ object CodeGen {
       return ret
     }
 
+    // Plan step 8 (GumboVerusInvariants-design.md O9): move the developer functions out of a GUMBO
+    // library crate's lib.rs generated before that step, into the preserved files they now have,
+    // before anything is written (MarkerMigration.relocate).  All moves of one library happen or
+    // none does; when one can't be made safely, none of the library's affected files is written
+    // either (not its lib.rs, not the destinations, which would otherwise get their default stubs,
+    // whose `true` would silently replace the developer's realization).
+    var blocked: Set[String] = Set.empty
+    // the marker files codegen emits, by path, for the preflight below
+    var markerFiles: HashSMap[String, IResource] = HashSMap.empty
     for (r <- resources) {
       r match {
+        case i: IResource if i.markers.nonEmpty && !i.invertMarkers =>
+          markerFiles = markerFiles + Os.path(i.dstPath).canon.value ~> i
+        case _ =>
+      }
+    }
+    // why an existing file with `existingText` couldn't take the regions of `i`, as the resource
+    // loop below would find (checked before a relocation writes anything; Codex implementation
+    // review, P2)
+    def regionsBlocker(i: IResource, existingText: String): Option[String] = {
+      if (MarkerMigration.retiredBlocks(existingText, i.markers).nonEmpty) {
+        return Some("it has regions the model no longer generates")
+      }
+      val check = Reporter.create
+      val existingSections = StringUtil.collectSectionsR(
+        uriOpt = None(), content = conversions.String.toCis(existingText), errorKind = toolName, markers = i.markers, reporter = check)
+      val newText = render(i)
+      val newSections = StringUtil.collectSectionsR(
+        uriOpt = None(), content = conversions.String.toCis(newText), errorKind = toolName, markers = i.markers, reporter = check)
+      if (check.hasError || unmatchedSections(F, newSections, existingSections).nonEmpty) {
+        return Some("its marker regions don't match the generated ones")
+      }
+      val missing = missingSectionMarkers(i.markers, existingSections)
+      if (missing.nonEmpty) {
+        val mig = MarkerMigration.migrate(fileName = Os.path(i.dstPath).name, existing = existingText, generated = newText,
+          markers = i.markers, missing = missing)
+        if (mig.textOpt.isEmpty) {
+          return Some(st"it lacks regions codegen can't add: ${(mig.reasons, "; ")}".render)
+        }
+      }
+      return None()
+    }
+    for (r <- resources) {
+      r match {
+        case rr: RelocateResource =>
+          val src = Os.path(rr.srcPath).canon
+          if (src.exists && src.isFile && rr.moves.nonEmpty) {
+            val crates = src.up.up.up
+            val dstExists: ISZ[B] = for (m <- rr.moves) yield Os.path(m.dstPath).exists
+            val shown: ISZ[String] = for (m <- rr.moves) yield s"${crates.name}/${crates.relativize(Os.path(m.dstPath).canon).value}"
+            val rel0 = MarkerMigration.relocate(source = src.read, moves = rr.moves, libraries = rr.libraries,
+              dstExists = dstExists, dstShown = shown)
+            // the source after the moves, and the other files that rely on them, must take their new
+            // regions too, or the moves would leave a half-updated library behind
+            var preflight: ISZ[String] = ISZ()
+            if (rel0.errors.isEmpty) {
+              val srcText: String = rel0.sourceOpt match {
+                case Some(t) => t
+                case _ => src.read
+              }
+              markerFiles.get(src.value) match {
+                case Some(i) =>
+                  regionsBlocker(i, srcText) match {
+                    case Some(why) => preflight = preflight :+ s"${src.name}: $why"
+                    case _ =>
+                  }
+                case _ =>
+              }
+              for (b <- rr.alsoBlocked) {
+                val bp = Os.path(b).canon
+                markerFiles.get(bp.value) match {
+                  case Some(i) if bp.exists && bp.isFile =>
+                    regionsBlocker(i, bp.read) match {
+                      case Some(why) => preflight = preflight :+ s"${crates.relativize(bp).value}: $why"
+                      case _ =>
+                    }
+                  case _ =>
+                }
+              }
+            }
+            val rel: MarkerMigration.Relocation = if (preflight.isEmpty) rel0 else rel0(errors = preflight)
+            if (rel.errors.nonEmpty) {
+              blocked = blocked + src.value
+              for (m <- rr.moves) {
+                blocked = blocked + Os.path(m.dstPath).canon.value
+              }
+              for (b <- rr.alsoBlocked) {
+                blocked = blocked + Os.path(b).canon.value
+              }
+              reporter.error(None(), toolName,
+                st"""Not updating ${src.toUri}, nor the files its developer functions now live in: they must move
+                    |there first (plan step 8 of GumboVerusInvariants-design.md), and can't be moved safely:
+                    |  ${(rel.errors, "\n  ")}
+                    |Move them by hand (each into its file, inside `verus! { .. }`), or fix the above, and rerun codegen.""".render)
+            } else {
+              for (c <- rel.created) {
+                val dst = Os.path(c._1)
+                dst.up.mkdirAll()
+                dst.writeOver(c._2)
+                reporter.info(None(), toolName, s"Wrote: ${dst}")
+              }
+              rel.sourceOpt match {
+                case Some(text) =>
+                  src.writeOver(text)
+                  val names: ISZ[String] = for (c <- rel.created) yield Os.path(c._1).name
+                  reporter.warn(None(), toolName,
+                    st"Moved developer functions out of ${src.toUri} into ${(names, ", ")} (plan step 8). Review the change.".render)
+                case _ =>
+              }
+            }
+          }
+        case _ =>
+      }
+    }
+
+
+    for (r <- resources) {
+      r match {
+        case r: FileResource if blocked.contains(Os.path(r.dstPath).canon.value) =>
+          reporter.info(None(), toolName, s"Not writing ${Os.path(r.dstPath).canon}: the developer functions could not be moved (see the error above)")
         case r: FileResource =>
           val _p = Os.path(r.dstPath).canon
           val p = _p.canon

@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.microkit.plugins.gumbo
 import org.sireum._
 import org.sireum.hamr.codegen.microkit.plugins.testing.TestSchedulerPlugin
 import org.sireum.hamr.codegen.common.CommonUtil._
-import org.sireum.hamr.codegen.common.containers.{Marker, Resource}
+import org.sireum.hamr.codegen.common.containers.{Marker, RelocateMove, RelocateResource, Resource}
 import org.sireum.hamr.codegen.common.resolvers.GclResolver
 import org.sireum.hamr.codegen.common.symbols._
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes}
@@ -109,6 +109,47 @@ object GumboRustPlugin {
       visit(l, ISZ())
     }
     return found
+  }
+
+  /** The libraries `libs` in an order where each comes after the libraries it calls (`deps`);
+    * the libraries of a cycle (an error, see libraryDependencyCycle) come last, in `libs` order. */
+  @pure def libraryOrder(libs: ISZ[String], deps: Map[String, Set[String]]): ISZ[String] = {
+    var placed: ISZ[String] = ISZ()
+    var progress: B = T
+    while (progress) {
+      progress = F
+      for (l <- libs if !ops.ISZOps(placed).contains(l)) {
+        val ds: Set[String] = deps.get(l).getOrElse(Set.empty[String])
+        if (ops.ISZOps(ds.elements).forall((d: String) => !ops.ISZOps(libs).contains(d) || ops.ISZOps(placed).contains(d))) {
+          placed = placed :+ l
+          progress = T
+        }
+      }
+    }
+    return placed ++ (for (l <- libs if !ops.ISZOps(placed).contains(l)) yield l)
+  }
+
+  val developerVerusSuffix: String = "__developer_verus"
+  val developerGumboxSuffix: String = "__developer_gumbox"
+
+  /** The GUMBO spec method a developer function `<f><suffix>` realizes: `f` */
+  @pure def developerMethodName(item: RAST.Item, suffix: String): String = {
+    item match {
+      case f: RAST.FnImpl if ops.StringOps(f.ident.string).endsWith(suffix) =>
+        return ops.StringOps(f.ident.string).substring(0, f.ident.string.size - suffix.size)
+      case _ => halt(s"Infeasible: not a developer function ending in $suffix")
+    }
+  }
+
+  /** The preserved file of a library's `<method>__developer_gumbox`, in its crate's `src` */
+  @strictpure def developerGumboxFile(method: String): String = s"$method.developer_gumbox.rs"
+
+  /** Whether `item` is a developer function `<f><suffix>` */
+  @pure def isDeveloperFn(item: RAST.Item, suffix: String): B = {
+    item match {
+      case f: RAST.FnImpl => return ops.StringOps(f.ident.string).endsWith(suffix)
+      case _ => return F
+    }
   }
 
   /** Lets verified code call a GUMBO library function's executable version.
@@ -436,10 +477,38 @@ object GumboRustPlugin {
     // in the data_inv crate (GumboRustDataInv) and recorded apart from this map.
     var datatypeInvariants: Map[DataIdPath, ISZ[RAST.Fn]] = Map.empty
 
+    // The GUMBO libraries' spec functions and the developer's realizations of their spec methods
+    // live in data_inv (plan step 8, O10), rendered with data_inv's paths for calls of other
+    // libraries; the library crates re-export them for Verus
+    var libraryAnnexes: Map[String, GumboRustPlugin.LibraryAnnex] = Map.empty
+    var librarySpecs: ISZ[GumboRustDataInv.LibrarySpecs] = ISZ()
+    for (gclLib <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) {
+      assert(gclLib.name.size == 2 && gclLib.name(1) == "GUMBO__Library", gclLib.name.string)
+      val name = gclLib.name(0)
+
+      val (verusLibFuns, developerVerusUifs): (ISZ[RAST.Item], ISZ[RAST.Item]) = handleGclLibrary(
+        gclLib, options, symbolTable, types,
+        SlangExpUtil.withLibraryPaths(SlangExpUtil.dataInvLibraryPaths, localStore), reporter)
+
+      librarySpecs = librarySpecs :+ GumboRustDataInv.LibrarySpecs(
+        name = name,
+        posOpt = gclLib.annex.posOpt,
+        specFns = for (f <- verusLibFuns) yield f.prettyST,
+        developerFns = for (d <- developerVerusUifs) yield
+          (GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerVerusSuffix), d.prettyST))
+
+      libraryAnnexes = libraryAnnexes + name ~> GumboRustPlugin.LibraryAnnex(
+        rustItems = ISZ(),
+
+        verusItems = verusLibFuns,
+        verusDeveloperItems = developerVerusUifs,
+        crateDeps = ISZ())
+    }
+
     val (dataInvStore, dataInvResources, hasDataInv): (Store, ISZ[Resource], B) =
       GumboRustDataInv.generate(
         touchedTypes = MicrokitLinterPlugin.getTouchedTypes(localStore).orderedDependencies,
-        libraryCrates = for (l <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) yield (l.name(0), l.annex.posOpt),
+        libraries = librarySpecs,
         types = types,
         symbolTable = symbolTable,
         tp = CRustTypePlugin.getCRustTypeProvider(localStore).get,
@@ -474,23 +543,6 @@ object GumboRustPlugin {
         (if (hasDataInv) ISZ[ST](st"make -C $${CRATES_DIR}/${GumboRustDataInv.crateName} verus") else ISZ[ST]()) ++
         (if (hasDataInvExec) ISZ[ST](st"make -C $${CRATES_DIR}/${GumboRustDataInvExec.crateName} verus") else ISZ[ST]())
 
-    var libraryAnnexes: Map[String, GumboRustPlugin.LibraryAnnex] = Map.empty
-    for(gclLib <-  GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) {
-      // add dependencies to gumbo library annexes
-      assert(gclLib.name.size == 2 && gclLib.name(1) == "GUMBO__Library", gclLib.name.string)
-      val name = gclLib.name(0)
-
-      val (verusLibFuns, developerVerusUifs): (ISZ[RAST.Item], ISZ[RAST.Item]) = handleGclLibrary(gclLib, options, symbolTable, types, store, reporter)
-
-
-      libraryAnnexes = libraryAnnexes + name ~> GumboRustPlugin.LibraryAnnex(
-        rustItems = ISZ(),
-
-        verusItems = verusLibFuns,
-        verusDeveloperItems = developerVerusUifs,
-        crateDeps = ISZ())
-    }
-
     // A library whose functions call another library's needs that library's crate as a
     // dependency; listed in the order the libraries' crates are, so the output is stable.
     var libraryDeps: Map[String, Set[String]] = Map.empty
@@ -512,6 +564,12 @@ object GumboRustPlugin {
     }
 
     val crateDeps: ISZ[ST] = for (k <- libraryAnnexes.keys) yield st"""$k = { path = "../$k" }"""
+
+    // the library crates verify their Verus items (plan step 8), after data_inv and each after the
+    // libraries it calls
+    for (k <- GumboRustPlugin.libraryOrder(libraryAnnexes.keys, libraryDeps)) {
+      makefileVerusItems = makefileVerusItems :+ st"make -C $${CRATES_DIR}/$k verus"
+    }
 
     // the D-Inv contract scaffolding (manifest region, notify markers) only in models with data
     // invariants (G5; plan step 3)
@@ -1731,17 +1789,31 @@ object GumboRustPlugin {
 
           val rootDir = s"${options.sel4OutputDir.get}/crates/${e._1}"
 
+          // the developer's functions (plan step 8): `<f>__developer_verus` went to data_inv, and
+          // `<f>__developer_gumbox` (added by GUMBOX) gets a preserved file of its own in this crate
+          val verusDevs: ISZ[RAST.Item] =
+            for (d <- e._2.verusDeveloperItems if GumboRustPlugin.isDeveloperFn(d, GumboRustPlugin.developerVerusSuffix)) yield d
+          val gumboxDevs: ISZ[RAST.Item] =
+            for (d <- e._2.verusDeveloperItems if GumboRustPlugin.isDeveloperFn(d, GumboRustPlugin.developerGumboxSuffix)) yield d
+          val libPath = s"$rootDir/src/lib.rs"
+          val dataInvLibDir =
+            s"${options.sel4OutputDir.get}/crates/${GumboRustDataInv.crateName}/src/${GumboRustDataInv.librariesModule}/${e._1}"
+
           { // crates/<aadl-package-name>/src/lib.rs
             var markers: ISZ[Marker] = ISZ()
-
-            val path = s"$rootDir/src/lib.rs"
 
             val rustMarker = Marker.createSlashMarker(GumboRustUtil.GumboMarkers.gumboLibRust)
             markers = markers :+ rustMarker
 
+            val gumboxIncludes: ISZ[RAST.Item] =
+              if (gumboxDevs.isEmpty) ISZ()
+              else RAST.ItemST(
+                st"""// the developer's executable realizations of the GUMBO spec functions (preserved files)
+                    |${(for (d <- gumboxDevs) yield st"""include!("${GumboRustPlugin.developerGumboxFile(GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerGumboxSuffix))}");""", "\n")}""") +: ISZ[RAST.Item]()
+
             val rustSection = RAST.MarkerWrap(
               marker = rustMarker,
-              items = e._2.rustItems,
+              items = e._2.rustItems ++ gumboxIncludes,
               sep = "\n\n",
               optLastItemSep = None())
 
@@ -1753,12 +1825,29 @@ object GumboRustPlugin {
               withExecSpecs = withExecSpecs ++ GumboRustPlugin.libraryFnsWithExecSpecs(lib.annex).elements
             }
 
+            // the specs live in data_inv; a Verus build sees them here too (an ordinary build
+            // erases spec items, so the re-export is ghost-gated)
+            var specNames: ISZ[String] = ISZ()
+            for (i <- e._2.verusItems ++ verusDevs) {
+              i match {
+                case f: RAST.Fn => specNames = specNames :+ f.ident.string
+                case _ =>
+              }
+            }
+            val reexport: ISZ[RAST.Item] =
+              if (specNames.isEmpty) ISZ()
+              else ISZ(RAST.ItemST(
+                st"""// the library's spec functions, which live in ${GumboRustDataInv.libraryModulePath(e._1)}
+                    |#[cfg(verus_keep_ghost)]
+                    |pub use ${GumboRustDataInv.libraryModulePath(e._1)}::{
+                    |  ${(specNames, ",\n")}};"""))
+
             val verusSection: ISZ[RAST.Item] = ISZ[RAST.Item] (
               RAST.MarkerWrap(
                 marker = verusMarker,
-                items = e._2.verusItems ++ GumboRustPlugin.libraryExecSpecs(e._2.rustItems, e._2.verusItems, withExecSpecs),
+                items = reexport ++ GumboRustPlugin.libraryExecSpecs(e._2.rustItems, e._2.verusItems, withExecSpecs),
                 sep = "\n\n",
-                optLastItemSep = None())) ++ e._2.verusDeveloperItems
+                optLastItemSep = None()))
 
             val verusMacro = RAST.MacCall(
               macName = "verus",
@@ -1782,13 +1871,78 @@ object GumboRustPlugin {
                   |"""
 
             resources = resources :+ ResourceUtil.createResourceWithMarkers(
-              path = path, content = content, markers = markers, invertMarkers = F, overwrite = F)
+              path = libPath, content = content, markers = markers, invertMarkers = F, overwrite = F)
           }
 
+          // crates/<aadl-package-name>/src/<f>.developer_gumbox.rs: written once, never overwritten
+          for (d <- gumboxDevs) {
+            val m = GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerGumboxSuffix)
+            resources = resources :+ ResourceUtil.createResourceH(
+              path = s"$rootDir/src/${GumboRustPlugin.developerGumboxFile(GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerGumboxSuffix))}",
+              content =
+                st"""${CommentTemplate.safeToEditComment_slash}
+                    |
+                    |// The developer's executable realization of the GUMBO spec function ${e._1}::$m
+                    |// (part of this crate's root module, through lib.rs).  Written once, never overwritten.
+                    |
+                    |verus! {
+                    |
+                    |  ${d.prettyST}
+                    |
+                    |}
+                    |""",
+              overwrite = F, isDatatype = T)
+          }
+
+          // A project generated before plan step 8 has the developer functions in lib.rs: the
+          // writer moves them to their files first, or, if it can't, writes none of these
+          resources = resources :+ RelocateResource(
+            srcPath = libPath,
+            moves =
+              (for (d <- verusDevs) yield RelocateMove(
+                fnName = s"${GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerVerusSuffix)}${GumboRustPlugin.developerVerusSuffix}",
+                dstPath = s"$dataInvLibDir/${GumboRustDataInv.developerVerusFile(GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerVerusSuffix))}",
+                header =
+                  st"""${CommentTemplate.safeToEditComment_slash}
+                      |
+                      |// The developer's Verus realization of the GUMBO spec function ${e._1}::${GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerVerusSuffix)}
+                      |// (part of the module ${GumboRustDataInv.libraryModulePath(e._1)}), moved here from
+                      |// crates/${e._1}/src/lib.rs by HAMR codegen.  Never overwritten.""".render,
+                otherCrate = T)) ++
+              (for (d <- gumboxDevs) yield RelocateMove(
+                fnName = s"${GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerGumboxSuffix)}${GumboRustPlugin.developerGumboxSuffix}",
+                dstPath = s"$rootDir/src/${GumboRustPlugin.developerGumboxFile(GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerGumboxSuffix))}",
+                header =
+                  st"""${CommentTemplate.safeToEditComment_slash}
+                      |
+                      |// The developer's executable realization of the GUMBO spec function ${e._1}::${GumboRustPlugin.developerMethodName(d, GumboRustPlugin.developerGumboxSuffix)}
+                      |// (part of this crate's root module, through lib.rs), moved here from lib.rs by HAMR
+                      |// codegen.  Never overwritten.""".render,
+                otherCrate = F)),
+            libraries = c.getTheLibraryAnnexes.keys,
+            // every file whose new content relies on the moves: the library crate's (its manifest
+            // would make the old lib.rs depend on an incomplete data_inv), and data_inv's library
+            // module and the module declarations above it (they include the developer files)
+            alsoBlocked = ISZ(
+              s"$dataInvLibDir/${GumboRustDataInv.libraryHelpersFile}",
+              s"$rootDir/Cargo.toml",
+              s"$rootDir/Makefile",
+              s"${options.sel4OutputDir.get}/crates/${GumboRustDataInv.crateName}/src/${GumboRustDataInv.librariesModule}/${e._1}.rs",
+              s"${options.sel4OutputDir.get}/crates/${GumboRustDataInv.crateName}/src/${GumboRustDataInv.librariesModule}.rs",
+              s"${options.sel4OutputDir.get}/crates/${GumboRustDataInv.crateName}/src/lib.rs"))
+
           { // crates/<aadl-package-name>/Cargo.toml
-            // data, then the other library crates this library's functions call
-            val dependencies: ISZ[ST] = st"""data = { path="../data" }""" +:
-              (for (d <- e._2.crateDeps) yield st"""$d = { path = "../$d" }""")
+            // data, then (in the region, plan step 8) data_inv, which holds the library's specs,
+            // and the other library crates this library's functions call
+            val depsMarker = Marker.createHashMarker(CRustComponentPlugin.MarkerGumboCargoDeps)
+            val regionDeps: ISZ[RAST.Item] =
+              RAST.ItemST(st"""${GumboRustDataInv.crateName} = { path = "../${GumboRustDataInv.crateName}" }""") +:
+                (for (d <- e._2.crateDeps) yield RAST.ItemST(st"""$d = { path = "../$d" }""").asInstanceOf[RAST.Item])
+            val region = RAST.MarkerWrap(
+              marker = depsMarker,
+              items = regionDeps,
+              sep = "\n",
+              optLastItemSep = None())
             val content = st"""${CommentTemplate.safeToEditComment_hash}
                               |
                               |[package]
@@ -1797,14 +1951,21 @@ object GumboRustPlugin {
                               |edition = "2021"
                               |
                               |[dependencies]
-                              |${(dependencies, "\n")}
+                              |data = { path="../data" }
+                              |${region.prettyST}
                               |
                               |${RustUtil.verusCargoDependencies(store)}
                               |
                               |${RustUtil.commonCargoTomlEntries}
                               |"""
             val cargoTomlPath = s"${rootDir}/Cargo.toml"
-            resources = resources :+ ResourceUtil.createResourceH(path = cargoTomlPath, content = content, overwrite = F, isDatatype = T)
+            resources = resources :+ ResourceUtil.createResourceWithMarkersH(path = cargoTomlPath, content = content,
+              markers = ISZ(depsMarker), invertMarkers = F, overwrite = F, isDatatype = T)
+          }
+
+          { // crates/<aadl-package-name>/Makefile: the system `verus` target runs its `verus`
+            resources = resources :+ ResourceUtil.createResource(s"$rootDir/Makefile",
+              GumboRustDataInv.verusCrateMakefile(e._1, s"the Verus items of the GUMBO library ${e._1}"), T)
           }
 
           { // crates/<aadl-package-name>/rust-toolchain.toml

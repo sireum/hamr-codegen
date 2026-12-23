@@ -931,8 +931,9 @@ Part A design:
   system-proof targets; step 3 the component manifests: a `GUMBO CARGO DEPENDENCIES` marker
   region holds `data_inv`, and an existing manifest without it gets codegen's missing-marker
   error and a `Cargo.toml_fixme` (§7 step 3). Step 7: the writer now adds the missing region
-  itself where that is certain to be right (§7 step 7). Still open: library-crate manifests
-  (step 8).
+  itself where that is certain to be right (§7 step 7). Step 8a: the library-crate manifests
+  get the same region (`data_inv` and the callee libraries), and the developer's functions move
+  out of an existing library `lib.rs` into preserved files (§7 step 8).
 - **O10. Q5. DECIDED 2026-12-18 (§6.1):** option (b) with the layout below.
   - **Layout for (b), DECIDED 2026-12-18** (Claude's proposal reviewed by Codex 2026-12-18,
     `codex-o10-review.md`). Codex picks its option 3, a common contract crate, with `data_inv`
@@ -1427,6 +1428,63 @@ Part A design:
 
    The current SysML `structs_arrays` `GumboLib` quantifier is a known failing case to fix
    first.
+
+   Plan `8/plan-step8.md` splits the step into 8a (layout and migration, no change to what is
+   trusted), 8b (verified exec library fns) and 8c (checkers that call libraries), each with its
+   own commit and review. Codex's plan review (`codex-step8-review.md`: keep the split, 9 P2s and
+   1 P3) is folded in as the plan's §5 revisions R1-R13.
+
+   **8a implemented 2026-12-23** (plan §2 8a with R1-R7):
+   - **Specs in `data_inv`.** Every library's spec fns are in `data_inv::libraries::<Lib>`
+     (`src/libraries/<Lib>.rs`, overwritten). Each GUMBO `spec` method's
+     `<f>__developer_verus` is a preserved file of its own,
+     `src/libraries/<Lib>/<f>.developer_verus.rs`, next to a preserved `helpers.rs` for the
+     developer's own helpers and `use`s; the module `include!`s them. A spec method added later
+     now gets its file. `data_inv` is generated when the model has data invariants or libraries
+     (G5 narrowed), and data_inv no longer rejects invariants that call libraries;
+     `data_inv_exec`'s checkers still do (8c). A package named `libraries` with data invariants
+     is a positioned error.
+   - **Library call paths by context** (R1; `SlangExpUtil.libraryCallPrefix`, chosen through the
+     store): components, monitors and GUMBOX write `::<Lib>::f` / `::<Lib>::f_spec`, which also
+     fixes the shadowing of a library crate by `use data::*;` when a package holds both data
+     types and a library (rustc probe: E0425 before); inside `data_inv`,
+     `crate::libraries::<Lib>::f_spec`; system proofs `data_inv::libraries::<Lib>::f_spec`.
+   - **The library crate** keeps both regions of its `lib.rs`. The VERUS region holds
+     `#[cfg(verus_keep_ghost)] pub use data_inv::libraries::<Lib>::{<the f_spec>, <the
+     f__developer_verus>};` and the same `assume_specification`s as before (now through the
+     re-export); the RUST region the exec fns and `include!`s of the preserved
+     `src/<f>.developer_gumbox.rs` files (R5). Its `Cargo.toml` gets a `GUMBO CARGO DEPENDENCIES`
+     region with `data_inv` and the callee libraries (R6), and it gets a `Makefile`; the system
+     `verus` target runs `data_inv`, then the libraries in dependency order (R7).
+   - **System proofs** depend on `data` and `data_inv` only (R2).
+   - **Migration** (R3, R4, R6): a `RelocateResource` per library asks the writer, before it
+     writes anything, to move each developer function still in an existing `lib.rs` into its
+     file (`MarkerMigration.relocate`, pure). A function moves only if it is defined once outside
+     the regions, inside the file's `verus!`, with a signature that starts its line and a `}`
+     that ends the item; its docs and one-line attributes go along, and a comment naming its new
+     file replaces it. One moving to `data_inv` may use nothing the file defines or imports (and
+     the file may have no glob `use` but the generated ones). A function in both places is an
+     error. If any move of a library fails, none of its affected files is written (above all
+     no default `true` stub), and the error says what to move by hand. `codeMask` now reports an
+     unterminated comment or literal. In manifests, an entry exactly as the region declares it
+     (an older codegen's callee entry) moves into the region instead of being a hand-key error.
+   - **Tests**: `GumboLibraryTests` (layout, paths, Makefile order, Verus on `data_inv`, the three
+     libraries and a component, `make check`/`make build`; migrating the pre-step-8 `GumboLib`
+     `lib.rs` of structs_arrays with developer edits, the region adoption in `Local`'s manifest,
+     an idempotent rerun, and the failure cases with byte-for-byte preservation),
+     `MarkerMigrationTests` (relocate's rules, the adoption), and `DataInvariantTests` (the
+     library-calling invariant now fails only in `data_inv_exec`).
+   - **Codex's implementation review** (`codex-step8a-impl-review.md`: 1 P1, 5 P2, all fixed;
+     `8/review-fixes-8a.md`): a move is refused when an attribute or doc comment would stay
+     behind (across blank lines or comments, or spanning lines), so a trust attribute can't pass
+     to another item (P1); invariant clauses call `crate::libraries::<Lib>::f_spec`; the closure
+     check reads aliased imports and refuses absolute paths to crates `data_inv` doesn't depend
+     on and calls through a library crate's path; the writer preflights the regions of the moved
+     source and the library manifest before any write; a failed move blocks every file that
+     relies on it (the library's manifest and Makefile, `data_inv`'s library module and the
+     declarations above it); TOML adoption keeps blanks inside quotes significant. Tests after
+     the fixes: MarkerMigrationTests 30/30, GumboLibraryTests 15/15, DataInvariantTests 51/51,
+     MicrokitTests 39/0/0/4.
 9. Tests and models: `GumboTest/data-invariants` (floats: expect the lint error); Isolette
    (`Temp_i` etc.; run Verus on all components); firewall-simple
    (`StructuredEthernetMessage_i`, enum-only invariant); a SysML model with an indexed

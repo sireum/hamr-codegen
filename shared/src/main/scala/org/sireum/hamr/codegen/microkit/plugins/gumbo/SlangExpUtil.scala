@@ -2,7 +2,7 @@
 package org.sireum.hamr.codegen.microkit.plugins.gumbo
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.CommonUtil.{IdPath, Store, TypeIdPath}
+import org.sireum.hamr.codegen.common.CommonUtil.{IdPath, Store, StringValue, TypeIdPath}
 import org.sireum.hamr.codegen.common.StringUtil
 import org.sireum.hamr.codegen.common.resolvers.GclResolver
 import org.sireum.hamr.codegen.common.symbols.{AadlComponent, GclSymbolTable, SymTableKey}
@@ -43,6 +43,47 @@ object SlangExpUtil {
   }
 
   @strictpure def toKey(e: SAST.Exp): SymTableKey = SymTableKey(e, e.fullPosOpt)
+
+  // How a Rust or Verus call of another GUMBO library's function is written (plan step 8,
+  // GumboVerusInvariants-design.md O10).  A generator that renders inside `data_inv` or a system
+  // proof puts its style into the store it passes (withLibraryPaths); everyone else gets
+  // `externLibraryPaths`:
+  // - externLibraryPaths: `::<Lib>::f` (exec) / `::<Lib>::f_spec` (Verus), the library crate,
+  //   whose Verus build re-exports the specs from data_inv.  The leading `::` names the extern
+  //   crate even where `use data::*;` brings in a data module of the same name (a package that
+  //   holds both data types and a library).
+  // - dataInvLibraryPaths: `crate::libraries::<Lib>::f_spec`, inside the data_inv crate.
+  // - sysProofLibraryPaths: `data_inv::libraries::<Lib>::f_spec`, in the system-proof crates,
+  //   which depend on data_inv but not on the library crates.
+  // A call of a function of the library being rendered stays unqualified.
+  val KEY_LibraryPaths: String = "KEY_SlangExpUtil_LibraryPaths"
+  val externLibraryPaths: String = "extern"
+  val dataInvLibraryPaths: String = "dataInv"
+  val sysProofLibraryPaths: String = "sysProof"
+
+  @strictpure def withLibraryPaths(style: String, store: Store): Store = store + KEY_LibraryPaths ~> StringValue(style)
+
+  @pure def libraryPathStyle(store: Store): String = {
+    store.get(KEY_LibraryPaths) match {
+      case Some(StringValue(style)) => return style
+      case _ => return externLibraryPaths
+    }
+  }
+
+  // the path prefix of a call of a function of library `lib` from another library or crate
+  @pure def libraryCallPrefix(lib: String, target: TargetLanguage.Type, store: Store): String = {
+    if (target != TargetLanguage.rust && target != TargetLanguage.verus) {
+      return s"$lib::"
+    }
+    val style = libraryPathStyle(store)
+    if (style == dataInvLibraryPaths) {
+      return s"crate::libraries::$lib::"
+    } else if (style == sysProofLibraryPaths) {
+      return s"data_inv::libraries::$lib::"
+    } else {
+      return s"::$lib::"
+    }
+  }
 
   // `inRequires` and `inEnsures` say which half of a Verus contract the expression
   // is being rendered into, and are mutually exclusive (both F when it is neither --
@@ -414,7 +455,7 @@ object SlangExpUtil {
                           if (m.owner == owner) {
                             return st"$id(${(cargs, ", ")})"
                           } else {
-                            val crate = s"$aadlPackageName::"
+                            val crate = libraryCallPrefix(aadlPackageName, target, store)
                             return st"$crate$id(${(cargs, ", ")})"
                           }
                         case _ =>

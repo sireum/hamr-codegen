@@ -2360,13 +2360,14 @@ object VerusVCSerializer {
   }
 
   // Renders crates/sys_proof_<composition>/Cargo.toml. The proof crate depends on
-  // `data` (shared AADL types) and the GUMBO library annex crates (ordinary rlibs
-  // holding the Verus library spec fns the contracts/assertions call) -- but NOT
+  // `data` (shared AADL types) and `depCrateNames`: data_inv, when the model has data
+  // invariants (the premises' predicates) or GUMBO libraries (their spec fns, which the
+  // contracts/assertions call, live there since plan step 8) -- but NOT
   // on any component staticlib crate, which is what enforces the modular
   // abstraction boundary (the system proof sees contract copies, never
   // implementations).
-  @pure def genSysProofCargoToml(crateName: String, libraryCrateNames: ISZ[String], store: Store): ST = {
-    val libDeps: ISZ[ST] = for (k <- libraryCrateNames) yield st"""$k = { path = "../$k" }"""
+  @pure def genSysProofCargoToml(crateName: String, depCrateNames: ISZ[String], store: Store): ST = {
+    val libDeps: ISZ[ST] = for (k <- depCrateNames) yield st"""$k = { path = "../$k" }"""
     return (
       st"""${CommentTemplate.doNotEditComment_hash}
           |
@@ -2436,7 +2437,7 @@ object VerusVCSerializer {
   // A per-property target uses `cargo-verus focus`, which cargo-verus requires for
   // partial verification (`verify` rejects `--verify-module`). `focus` passes the
   // `--verify-module` flags to this crate only, compiling the dependency crates (vstd,
-  // data, the GUMBO library crates) without verifying them, so no dependency warm-up is
+  // data, data_inv) without verifying them, so no dependency warm-up is
   // needed. It builds under `target/verus-partial`, apart from `verify`'s builds.
   //
   // Each verifying target first removes only this crate's (`crateName`'s) dev-profile

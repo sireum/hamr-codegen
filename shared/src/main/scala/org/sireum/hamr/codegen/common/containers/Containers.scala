@@ -46,6 +46,28 @@ object Resource {
 @datatype class RemoveResource(val dstPath: String,
                                val generatedContentMarker: String) extends Resource
 
+// Asks the writer to move developer-owned functions out of an existing user-editable file (a GUMBO
+// library crate's src/lib.rs generated before plan step 8 of GumboVerusInvariants-design.md) into
+// preserved files of their own, before it writes anything else (CodeGen.writeOutResources,
+// MarkerMigration.relocate).  All moves of one resource happen or none does: when one can't be
+// made safely, or `srcPath` or a file of `alsoBlocked` couldn't take its new regions afterwards,
+// the writer reports why and writes none of `srcPath`, the moves' destinations and `alsoBlocked`
+// (every file whose new content relies on the moves).  `libraries`: the GUMBO libraries, whose
+// library-crate paths a function moving into data_inv may not use.  When `srcPath` doesn't exist
+// (a new project) there is nothing to move.
+@datatype class RelocateResource(val srcPath: String,
+                                 val moves: ISZ[RelocateMove],
+                                 val libraries: ISZ[String],
+                                 val alsoBlocked: ISZ[String]) extends Resource
+
+// One function to move: `fnName`, from the source into a new file `dstPath` holding `header`, then
+// the function inside `verus! { .. }`.  `otherCrate`: the destination belongs to another crate
+// (data_inv), so the function may use nothing else the source file defines or imports.
+@datatype class RelocateMove(val fnName: String,
+                             val dstPath: String,
+                             val header: String,
+                             val otherCrate: B)
+
 @sig trait FileResource extends Resource {
   def dstPath: String
 

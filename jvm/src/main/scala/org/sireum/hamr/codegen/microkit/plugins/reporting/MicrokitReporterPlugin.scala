@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.microkit.plugins.reporting
 import org.sireum._
 import org.sireum.hamr.codegen.common.CommonUtil.{IdPath, Store, toolName}
 import org.sireum.hamr.codegen.common.CommonUtil
-import org.sireum.hamr.codegen.common.containers.{EResource, InternalResource, RemoveResource}
+import org.sireum.hamr.codegen.common.containers.{EResource, InternalResource, RemoveResource, RelocateResource}
 import org.sireum.hamr.codegen.common.plugin.Plugin
 import org.sireum.hamr.codegen.common.reporting.{CodegenReporting, CodegenReports, JSON, ResourceReport, Status, ToolReport}
 import org.sireum.hamr.codegen.common.symbols.{AadlDataPort, AadlEventDataPort, AadlEventPort, AadlPort, AadlThread, SymbolTable}
@@ -102,6 +102,8 @@ object MicrokitReporterPlugin {
                   overwrittenIfExists = T)
               case _: RemoveResource =>
                 // Removed files are intentionally absent from the generated-resource report.
+              case _: RelocateResource =>
+                // A move of developer functions is not a generated resource (its files are).
               case e => halt(s"Not expecting $e")
             }
           }

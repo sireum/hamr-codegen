@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.microkit.util
 
 import org.sireum._
 import org.sireum.hamr.codegen.common.StringUtil
-import org.sireum.hamr.codegen.common.containers.{BlockMarker, Marker, PlaceholderMarker}
+import org.sireum.hamr.codegen.common.containers.{BlockMarker, Marker, PlaceholderMarker, RelocateMove}
 import org.sireum.hamr.codegen.microkit.plugins.gumbo.GumboRustUtil
 import org.sireum.hamr.codegen.microkit.plugins.rust.component.CRustComponentPlugin
 import org.sireum.message.Reporter
@@ -20,8 +20,10 @@ import org.sireum.message.Reporter
 //   table, provided the manifest has none of the TOML forms a line scan can misread (multiline
 //   strings, quoted table names, the table's subtables or dotted keys in any spacing, a repeated
 //   header, quoted keys with escapes or dots) and doesn't declare the region's keys by hand
-//   (bare or quoted; that is an error naming the line, not a fallback).  The table's keys must
-//   be unique afterwards;
+//   (bare or quoted; that is an error naming the line, not a fallback) -- except exactly as the
+//   region declares them, spacing aside (an entry an older codegen wrote outside the region,
+//   such as a library crate's callee libraries before plan step 8), which moves into the region.
+//   The table's keys must be unique afterwards;
 // - a Rust fn contract clause (compute, initialize and notify requires/ensures): inserted into
 //   the fn's contract in the file's own syntax, `verus! { fn f(..) requires .. ensures .. {`
 //   or `#[verus_spec(requires .. ensures ..)]`, reusing a `requires`/`ensures` keyword the file
@@ -34,6 +36,9 @@ import org.sireum.message.Reporter
 //   comment or a literal.
 // Every other byte of the file is kept.  The result must collect cleanly, with every expected
 // region exactly once, or nothing is migrated.
+//
+// Plan step 8 adds `relocate`: it moves the developer functions out of a GUMBO library crate's
+// lib.rs generated before that step, into the preserved files they now have (see its comment).
 object MarkerMigration {
 
   @enum object SlotKind {
@@ -250,7 +255,7 @@ object MarkerMigration {
   // ---- existing side: TOML ----
 
   @pure def tomlInsert(existing: String, slot: Slot): Step = {
-    val ls = splitLines(existing)
+    var ls = splitLines(existing)
     val table = slot.keyword
     var header: Z = -1
     var i: Z = 0
@@ -292,19 +297,30 @@ object MarkerMigration {
     while (tableEnd < ls.size && !ops.StringOps(trim(ls(tableEnd))).startsWith("[")) {
       tableEnd = tableEnd + 1
     }
-    // the region's keys must not be declared by hand already
+    // the region's keys must not be declared by hand already, except exactly as the region
+    // declares them (an entry an older codegen wrote outside the region, e.g. a library crate's
+    // callee libraries before plan step 8): such a line moves into the region
+    var adopted: ISZ[Z] = ISZ()
     for (bl <- slot.blockLines) {
       val key = tomlKey(bl)._1
       if (key != "") {
         var j = header + 1
         while (j < tableEnd) {
           if (tomlKey(ls(j))._1 == key) {
-            return Step(textOpt = None(), line = 0, fatal = T,
-              reason = s"line ${j + 1} declares `$key` by hand; delete it so that codegen declares it in the region")
+            if (noBlanksOutsideQuotes(trim(ls(j))) == noBlanksOutsideQuotes(trim(bl))) {
+              adopted = adopted :+ j
+            } else {
+              return Step(textOpt = None(), line = 0, fatal = T,
+                reason = s"line ${j + 1} declares `$key` by hand; delete it so that codegen declares it in the region")
+            }
           }
           j = j + 1
         }
       }
+    }
+    if (adopted.nonEmpty) {
+      ls = for (j <- ls.indices if !ops.ISZOps(adopted).contains(j)) yield ls(j)
+      tableEnd = tableEnd - adopted.size
     }
     var last = tableEnd - 1
     while (last > header && trim(ls(last)) == "") {
@@ -329,6 +345,36 @@ object MarkerMigration {
       j = j + 1
     }
     return Step(textOpt = Some(joinLines(newLines)), line = last + 2, reason = "", fatal = F)
+  }
+
+  // `s` without the blanks outside its TOML strings (a quoted path keeps its spaces; Codex
+  // implementation review, P2)
+  @pure def noBlanksOutsideQuotes(s: String): String = {
+    val cis = conversions.String.toCis(s)
+    var r: ISZ[C] = ISZ()
+    var quote: C = ' '
+    var i: Z = 0
+    while (i < cis.size) {
+      val c = cis(i)
+      if (quote == ' ') {
+        if (c == '"' || c == '\'') {
+          quote = c
+          r = r :+ c
+        } else if (!(c == ' ' || c == '\t')) {
+          r = r :+ c
+        }
+      } else {
+        r = r :+ c
+        if (c == '\\' && quote == '"' && i + 1 < cis.size) {
+          r = r :+ cis(i + 1)
+          i = i + 1
+        } else if (c == quote) {
+          quote = ' '
+        }
+      }
+      i = i + 1
+    }
+    return conversions.String.fromCis(r)
   }
 
   // the `[..]` or `[[..]]` part of a header line (without a trailing comment)
@@ -507,6 +553,287 @@ object MarkerMigration {
     return insertAt(before, s"${spaces(kwIndent)}${slot.keyword}" +: block(kwIndent), 1)
   }
 
+  // ---- relocating developer functions (plan step 8, O9) ----
+
+  // what relocate produced: the source's new text (when something moved) and each new file's
+  // path and content, or why nothing may move
+  @datatype class Relocation(val sourceOpt: Option[String],
+                             val created: ISZ[(String, String)],
+                             val errors: ISZ[String])
+
+  // where an item to move is: its first and past-its-last offset, and the line of its `fn`
+  @datatype class ItemSpan(val start: Z,
+                           val end: Z,
+                           val fnLine: Z,
+                           val error: String)
+
+  @pure def spanError(why: String): ItemSpan = {
+    return ItemSpan(start = 0, end = 0, fnLine = 0, error = why)
+  }
+
+  // the words before `fn` that a developer function's signature may have
+  @pure def fnModifiersOnly(prefix: String): B = {
+    val allowed: ISZ[String] = ISZ("pub", "pub(crate)", "pub(super)", "pub(self)", "const", "unsafe",
+      "open", "closed", "exec", "spec", "proof")
+    for (t <- ops.StringOps(prefix).split((c: C) => c == ' ' || c == '\t')) {
+      if (t != "" && !ops.ISZOps(allowed).contains(t)) {
+        return F
+      }
+    }
+    return T
+  }
+
+  // The developer functions of `moves` that are still in `source` (a library crate's lib.rs
+  // generated before plan step 8), moved into new files of their own, and what replaces each in
+  // `source`: a comment naming its new file (`dstShown`).  `dstExists`: whether a move's
+  // destination exists already.  A function is moved only if all of these hold, otherwise nothing
+  // moves and `errors` says why:
+  // - the file has no CRLF line endings and no unterminated comment or literal;
+  // - the function is defined once outside the marker regions (comments and literals masked), in
+  //   the file's `verus! { .. }`, with a signature that starts its line and a body whose `}`
+  //   ends the item and its line; its `///` docs and one-line `#[..]` attributes go with it;
+  // - its destination doesn't exist yet (a function defined in both is an error, so the two
+  //   can't drift apart);
+  // - for a move into another crate: the function names nothing that the file defines or imports
+  //   outside the regions (fns, consts, statics, types, traits, modules, macros, `use`d names;
+  //   the other functions moving there excepted), no `crate::`, `self::` or `super::` path, no
+  //   `::<crate>` path but to the crates data_inv depends on (`dataInvCrates`), no call of a
+  //   library function through its library crate's path (`<Lib>::f_spec`, for each of
+  //   `libraries`), and the file has no glob `use` but the generated `use data::*;` and
+  //   `use vstd::prelude::*;`.
+  // A function that isn't in `source` doesn't move; its destination gets its default stub.
+  @pure def relocate(source: String, moves: ISZ[RelocateMove], libraries: ISZ[String], dstExists: ISZ[B],
+                       dstShown: ISZ[String]): Relocation = {
+    if (ops.StringOps(source).contains("\r")) {
+      return Relocation(sourceOpt = None(), created = ISZ(), errors = ISZ("the file has CRLF line endings"))
+    }
+    val cis = conversions.String.toCis(source)
+    val masked = codeMaskChecked(cis, '\n')
+    if (!masked._2) {
+      return Relocation(sourceOpt = None(), created = ISZ(), errors = ISZ("the file has an unterminated comment or string literal"))
+    }
+    val ls = splitLines(source)
+    val starts = lineStarts(cis)
+    // the code outside the marker regions
+    val code = maskBlocks(code = masked._1, ls = ls, starts = starts)
+
+    var errors: ISZ[String] = ISZ()
+    // (span, index of its move)
+    var spans: ISZ[(ItemSpan, Z)] = ISZ()
+    var k: Z = 0
+    while (k < moves.size) {
+      val mv = moves(k)
+      val decls = fnDecls(code, mv.fnName)
+      if (decls.size > 1) {
+        errors = errors :+ st"${mv.fnName} is defined ${decls.size} times (lines ${(for (d <- decls) yield lineAt(starts, d) + 1, ", ")})".render
+      } else if (decls.size == 1 && dstExists(k)) {
+        errors = errors :+ s"${mv.fnName} is defined both here (line ${lineAt(starts, decls(0)) + 1}) and in ${dstShown(k)}; delete the one here"
+      } else if (decls.size == 1) {
+        val span = itemSpan(code = code, ls = ls, starts = starts, fnOff = decls(0))
+        if (span.error != "") {
+          errors = errors :+ s"${mv.fnName} (line ${lineAt(starts, decls(0)) + 1}): ${span.error}"
+        } else {
+          spans = spans :+ ((span, k))
+        }
+      }
+      k = k + 1
+    }
+    if (errors.nonEmpty) {
+      return Relocation(sourceOpt = None(), created = ISZ(), errors = errors)
+    }
+
+    // a function moving into another crate takes nothing of this file along
+    val crossMoves: ISZ[(ItemSpan, Z)] = for (s <- spans if moves(s._2).otherCrate) yield s
+    if (crossMoves.nonEmpty) {
+      val movingNames: ISZ[String] = for (s <- crossMoves) yield moves(s._2).fnName
+      val defs = definedNames(code = code, starts = starts)
+      errors = errors ++ defs._2
+      for (s <- crossMoves) {
+        val mv = moves(s._2)
+        val itemCode = noBlanks(ops.StringOps.substring(code, s._1.start, s._1.end))
+        for (p <- ISZ[String]("crate::", "self::", "super::") if ops.StringOps(itemCode).contains(p)) {
+          errors = errors :+ s"${mv.fnName} has a `$p` path, which means something else in ${dstShown(s._2)}"
+        }
+        for (a <- absolutePaths(code = code, from = s._1.start, until = s._1.end) if !ops.ISZOps(dataInvCrates).contains(a)) {
+          errors = errors :+ s"${mv.fnName} names the crate `::$a`, which ${dstShown(s._2)}'s crate doesn't depend on"
+        }
+        for (lib <- libraries) {
+          for (o <- wordsAt(code = code, w = lib, from = s._1.start, until = s._1.end)) {
+            val sep = skipWs(code, o + lib.size)
+            if (sep + 1 < code.size && code(sep) == ':' && code(sep + 1) == ':') {
+              val f = identAt(code, skipWs(code, sep + 2))
+              if (ops.StringOps(f).endsWith("_spec") || ops.StringOps(f).contains("__developer_")) {
+                errors = errors :+ s"${mv.fnName} calls `$lib::$f` through the library crate, which ${dstShown(s._2)} can't see; write `crate::libraries::$lib::$f` there"
+              }
+            }
+          }
+        }
+        for (n <- defs._1 if n != mv.fnName && !ops.ISZOps(movingNames).contains(n) &&
+          containsWord(code = code, w = n, from = s._1.start, until = s._1.end)) {
+          errors = errors :+ s"${mv.fnName} uses `$n`, which this file defines or imports; move `$n` to the library's helpers.rs in data_inv first"
+        }
+      }
+      if (errors.nonEmpty) {
+        return Relocation(sourceOpt = None(), created = ISZ(), errors = errors)
+      }
+    }
+
+    if (spans.isEmpty) {
+      return Relocation(sourceOpt = None(), created = ISZ(), errors = ISZ())
+    }
+    var created: ISZ[(String, String)] = ISZ()
+    var text = cis
+    for (s <- ops.ISZOps(spans).sortWith((a: (ItemSpan, Z), b: (ItemSpan, Z)) => a._1.start > b._1.start)) {
+      val mv = moves(s._2)
+      val item = ops.StringOps.substring(cis, s._1.start, s._1.end)
+      created = created :+ ((mv.dstPath,
+        st"""${mv.header}
+            |
+            |verus! {
+            |
+            |$item}
+            |""".render))
+      val note = conversions.String.toCis(
+        s"${spaces(indentOf(ls(s._1.fnLine)))}// ${mv.fnName} moved to ${dstShown(s._2)} by HAMR codegen\n")
+      text = ops.ISZOps(text).slice(0, s._1.start) ++ note ++ ops.ISZOps(text).slice(s._1.end, text.size)
+    }
+    return Relocation(sourceOpt = Some(conversions.String.fromCis(text)), created = created, errors = ISZ())
+  }
+
+  // the crates data_inv depends on, which an absolute path in a function moved there may name
+  val dataInvCrates: ISZ[String] = ISZ("data", "vstd", "verus_builtin", "verus_builtin_macros", "core", "alloc")
+
+  // the crates named by absolute paths (`::name`) in code[from, until)
+  @pure def absolutePaths(code: ISZ[C], from: Z, until: Z): ISZ[String] = {
+    var r: ISZ[String] = ISZ()
+    var i = from
+    while (i + 1 < until) {
+      if (code(i) == ':' && code(i + 1) == ':') {
+        var p = i - 1
+        while (p >= from && code(p).isWhitespace) {
+          p = p - 1
+        }
+        // a path that continues a name, a generic argument list (`>::`) or a `::<`
+        if (!(p >= from && (isIdentChar(code(p)) || code(p) == '>'))) {
+          val n = identAt(code, skipWs(code, i + 2))
+          if (n != "" && !ops.ISZOps(r).contains(n)) {
+            r = r :+ n
+          }
+        }
+        i = i + 2
+      } else {
+        i = i + 1
+      }
+    }
+    return r
+  }
+
+  // the item whose `fn` keyword is at `fnOff` in `code` (comments, literals and regions masked)
+  @pure def itemSpan(code: ISZ[C], ls: ISZ[String], starts: ISZ[Z], fnOff: Z): ItemSpan = {
+    val fnLine = lineAt(starts, fnOff)
+    if (!fnModifiersOnly(ops.StringOps.substring(code, starts(fnLine), fnOff))) {
+      return spanError("its signature doesn't start its line")
+    }
+    if (!insideVerusMacro(code, fnOff)) {
+      return spanError("it isn't inside the file's verus! block")
+    }
+    val sigEnd = signatureEnd(code, fnOff)
+    if (sigEnd < 0) {
+      return spanError("its signature is unusual (generics or parameters)")
+    }
+    val open = bodyBrace(code, sigEnd)
+    if (open < 0) {
+      return spanError("it has no body")
+    }
+    if (!endsItem(code, open)) {
+      return spanError(s"the `{` at line ${lineAt(starts, open) + 1} may be part of its contract, not its body")
+    }
+    val close = matching(code = code, open = open, o = '{', c = '}')
+    val closeLine = lineAt(starts, close)
+    val lineEnd: Z = if (closeLine + 1 < starts.size) starts(closeLine + 1) - 1 else code.size
+    if (trim(ops.StringOps.substring(code, close + 1, lineEnd)) != "") {
+      return spanError(s"something follows its `}` on line ${closeLine + 1}")
+    }
+    var l = fnLine
+    while (l > 0 && (ops.StringOps(trim(ls(l - 1))).startsWith("///") ||
+      (ops.StringOps(trim(ls(l - 1))).startsWith("#[") && ops.StringOps(trim(ls(l - 1))).endsWith("]")))) {
+      l = l - 1
+    }
+    // An attribute or doc comment belongs to the item that follows it even across blank lines and
+    // comments, and an attribute may span lines: what comes before the moved lines must end the
+    // previous item, or the item would lose an attribute (e.g. a trust attribute such as
+    // #[verifier::external_body] would pass to the next item; Codex implementation review, P1)
+    var above = l - 1
+    while (above >= 0 && (trim(ls(above)) == "" || (ops.StringOps(trim(ls(above))).startsWith("//") &&
+      !ops.StringOps(trim(ls(above))).startsWith("///") && !ops.StringOps(trim(ls(above))).startsWith("//!")))) {
+      above = above - 1
+    }
+    if (above >= 0 && (ops.StringOps(trim(ls(above))).startsWith("///") || ops.StringOps(trim(ls(above))).startsWith("#[") ||
+      ops.StringOps(trim(ls(above))).startsWith("/**"))) {
+      return spanError(s"an attribute or doc comment at line ${above + 1} is separated from it by blank lines or comments")
+    }
+    var prev = starts(l) - 1
+    while (prev >= 0 && code(prev).isWhitespace) {
+      prev = prev - 1
+    }
+    if (prev >= 0 && code(prev) != '}' && code(prev) != ';' && code(prev) != '{') {
+      return spanError(s"line ${lineAt(starts, prev) + 1} doesn't end the item before it (an attribute spanning lines?)")
+    }
+    var m = l
+    while (m <= closeLine) {
+      if (ops.StringOps(trim(ls(m))).startsWith("// BEGIN ") || ops.StringOps(trim(ls(m))).startsWith("// END ")) {
+        return spanError(s"a marker region is inside it (line ${m + 1})")
+      }
+      m = m + 1
+    }
+    val end: Z = if (closeLine + 1 < starts.size) starts(closeLine + 1) else code.size
+    return ItemSpan(start = starts(l), end = end, fnLine = fnLine, error = "")
+  }
+
+  // The names `code` (masked) defines or imports outside the regions, and why a move can't tell
+  // (a glob `use` other than the generated ones)
+  @pure def definedNames(code: ISZ[C], starts: ISZ[Z]): (ISZ[String], ISZ[String]) = {
+    var names: ISZ[String] = ISZ()
+    var errors: ISZ[String] = ISZ()
+    for (kw <- ISZ[String]("fn", "const", "static", "struct", "enum", "type", "trait", "mod", "union")) {
+      for (o <- wordsAt(code = code, w = kw, from = 0, until = code.size)) {
+        val n = identAt(code, skipWs(code, o + kw.size))
+        if (n != "" && !ops.ISZOps(names).contains(n)) {
+          names = names :+ n
+        }
+      }
+    }
+    for (o <- wordsAt(code = code, w = "macro_rules", from = 0, until = code.size)) {
+      val bang = skipWs(code, o + 11)
+      if (bang < code.size && code(bang) == '!') {
+        val n = identAt(code, skipWs(code, bang + 1))
+        if (n != "" && !ops.ISZOps(names).contains(n)) {
+          names = names :+ n
+        }
+      }
+    }
+    for (o <- wordsAt(code = code, w = "use", from = 0, until = code.size)) {
+      var e = o + 3
+      while (e < code.size && code(e) != ';') {
+        e = e + 1
+      }
+      val tree = noBlanks(ops.StringOps.substring(code, o + 3, e))
+      if (tree != "data::*" && tree != "vstd::prelude::*") {
+        if (ops.StringOps(tree).contains("*")) {
+          errors = errors :+ s"line ${lineAt(starts, o) + 1} has `use $tree;`, so relocation can't tell what a developer function takes from it"
+        } else {
+          // tokens of the tree as written (an alias `T as A` imports `A`)
+          val raw = ops.StringOps.substring(code, o + 3, e)
+          for (n <- ops.StringOps(raw).split((c: C) => !isIdentChar(c)) if n != "" && n != "crate" && n != "self" &&
+            n != "super" && n != "as" && !ops.ISZOps(names).contains(n)) {
+            names = names :+ n
+          }
+        }
+      }
+    }
+    return (names, errors)
+  }
+
   // ---- scanning ----
 
   // `text` with every character that isn't Rust code (comments, string, char and raw string
@@ -527,8 +854,15 @@ object MarkerMigration {
 
   // codeMask, writing `nl` for the newlines inside block comments and literals
   @pure def codeMaskWith(text: ISZ[C], nl: C): ISZ[C] = {
+    return codeMaskChecked(text, nl)._1
+  }
+
+  // codeMaskWith, and whether every comment and literal ends (F: `text` isn't lexically valid
+  // Rust, and the mask is no guide to it)
+  @pure def codeMaskChecked(text: ISZ[C], nl: C): (ISZ[C], B) = {
     val n = text.size
     val r = MSZ.create(n, ' ')
+    var ok: B = T
     var i: Z = 0
     while (i < n) {
       val c = text(i)
@@ -556,6 +890,9 @@ object MarkerMigration {
             i = i + 1
           }
         }
+        if (depth > 0) {
+          ok = F
+        }
       } else if (c == 'r' && i + 1 < n && (text(i + 1) == '"' || text(i + 1) == '#') &&
         !(i > 0 && isIdentChar(text(i - 1)) && text(i - 1) != 'b')) {
         var j = i + 1
@@ -578,6 +915,9 @@ object MarkerMigration {
             } else {
               j = j + 1
             }
+          }
+          if (!done) {
+            ok = F
           }
           i = j
         } else {
@@ -604,6 +944,9 @@ object MarkerMigration {
             i = i + 1
           }
         }
+        if (!done) {
+          ok = F
+        }
       } else if (c == '\'') {
         if (i + 1 < n && text(i + 1) == '\\') {
           var j = i + 3
@@ -623,7 +966,7 @@ object MarkerMigration {
         i = i + 1
       }
     }
-    return r.toIS
+    return (r.toIS, ok)
   }
 
   @pure def hashesFollow(text: ISZ[C], from: Z, hashes: Z): B = {

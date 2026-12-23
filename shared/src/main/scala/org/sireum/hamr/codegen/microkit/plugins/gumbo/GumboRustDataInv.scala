@@ -14,7 +14,6 @@ import org.sireum.hamr.codegen.microkit.plugins.rust.types.CRustTypeProvider
 import org.sireum.hamr.codegen.microkit.util.MicrokitUtil.TAB
 import org.sireum.hamr.codegen.microkit.util.RustUtil
 import org.sireum.hamr.ir.GclInvariant
-import org.sireum.lang.{ast => SAST}
 import org.sireum.message.{Position, Reporter}
 
 // The data-invariant predicates of GUMBO data types, as Verus spec functions in a generated
@@ -25,10 +24,17 @@ import org.sireum.message.{Position, Reporter}
 // (or array element) whose type has one.  A type gets D_Inv iff it, or a type it contains, has a
 // clause.  `D_Inv_Guard_<T>_spec(value: Option<T>)` lifts it to event data ports.
 //
-// `data_inv` depends on `data` only and holds spec functions only.  Invariants that call GUMBO
-// library functions are rejected until the library specs move into `data_inv` (plan step 8), so
-// `data_inv` never depends on a library crate.  Exec checkers come with GUMBOX (plan step 5), in a
-// separate `data_inv_exec` crate.  Nothing consumes the predicates until the contracts (step 3).
+// `data_inv` depends on `data` only and holds spec functions only.  Exec checkers come with GUMBOX
+// (plan step 5), in a separate `data_inv_exec` crate.
+//
+// Plan step 8 (O10): `data_inv` also holds the spec functions of every GUMBO library, in
+// `data_inv::libraries::<Lib>` (`src/libraries/<Lib>.rs`, overwritten), so invariants may call
+// them and no library crate sits below `data_inv`.  The developer's realization of each GUMBO
+// `spec` method, `<f>__developer_verus`, is a preserved file of its own
+// (`src/libraries/<Lib>/<f>.developer_verus.rs`), next to a preserved `helpers.rs` for the
+// developer's own spec helpers and `use`s; the library module `include!`s them.  The library
+// crates re-export the specs for their Verus builds.  `data_inv` is generated when the model has
+// data invariants or GUMBO libraries (G5, narrowed by O10).
 //
 // Plan step 2: for every type with a D-Inv, `lemma_<T>_witness_inv` proves that `data`'s witness
 // default `<T>_WITNESS` (GumboRustWitness) satisfies it.  The lemma first calls the lemmas of the
@@ -142,27 +148,28 @@ object GumboRustDataInv {
     return r
   }
 
-  // The GUMBO library functions a clause calls, from its resolved AST (not its rendering, where an
-  // enum path such as `SharedLib::Kind::Good` would look like one; Codex step 1 review): each
-  // call's qualified name and position
-  @record class LibraryCallScan() extends org.sireum.hamr.ir.MTransformer {
-    var calls: ISZ[(String, Option[Position])] = ISZ()
+  // A GUMBO library's part of data_inv (plan step 8): its spec functions, rendered for data_inv
+  // (SlangExpUtil.dataInvLibraryPaths), and for each GUMBO `spec` method its name and the default
+  // `<f>__developer_verus`, the content of its preserved file when that doesn't exist yet
+  @datatype class LibrarySpecs(val name: String,
+                               val posOpt: Option[Position],
+                               val specFns: ISZ[ST],
+                               val developerFns: ISZ[(String, ST)])
 
-    override def pre_langastExpInvoke(o: SAST.Exp.Invoke): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      o.attr.resOpt match {
-        case Some(m: SAST.ResolvedInfo.Method) if m.owner.size == 2 && m.owner(1) == "GUMBO__Library" =>
-          calls = calls :+ ((s"${m.owner(0)}::${m.id}", o.posOpt))
-        case _ =>
-      }
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone[SAST.Exp]())
-    }
-  }
+  // the module of library `lib` in data_inv, and the files the developer owns there
+  val librariesModule: String = "libraries"
 
-  // Generates the data_inv crate for the touched types (in dependency order), if any of them
-  // has a D-Inv.  Returns the updated store, the crate's resources, and whether it was generated.
-  // libraryCrates: the GUMBO library crates' names and positions, to keep `data_inv` free
+  @strictpure def libraryModulePath(lib: String): String = s"$crateName::$librariesModule::$lib"
+
+  @strictpure def developerVerusFile(method: String): String = s"$method.developer_verus.rs"
+
+  val libraryHelpersFile: String = "helpers.rs"
+
+  // Generates the data_inv crate for the touched types (in dependency order) and the GUMBO
+  // libraries, if a type has a D-Inv or the model has a library.  Returns the updated store, the
+  // crate's resources, and whether it was generated.
   @pure def generate(touchedTypes: ISZ[String],
-                     libraryCrates: ISZ[(String, Option[Position])],
+                     libraries: ISZ[LibrarySpecs],
                      types: AadlTypes,
                      symbolTable: SymbolTable,
                      tp: CRustTypeProvider,
@@ -386,14 +393,9 @@ object GumboRustDataInv {
           target = TargetLanguage.verus,
           tp = tp,
           aadlTypes = types,
-          store = store,
+          // a library call is to data_inv's own module for the library (plan step 8a)
+          store = SlangExpUtil.withLibraryPaths(SlangExpUtil.dataInvLibraryPaths, store),
           reporter = reporter)
-        val scan = LibraryCallScan()
-        scan.transform_langastExp(inv.exp)
-        for (c <- scan.calls) {
-          reporter.error(if (c._2.nonEmpty) c._2 else inv.exp.fullPosOpt, MicrokitCodegen.toolName,
-            s"Data invariant ${inv.id} of ${t.name} calls GUMBO library function ${c._1}: not supported yet for Verus (GumboVerusInvariants-design.md, plan step 8)")
-        }
         ret = ret :+ ((name,
           st"""// invariant ${inv.id}
               |${GumboRustUtil.processDescriptor(inv.descriptor, "//   ")}
@@ -427,14 +429,19 @@ object GumboRustDataInv {
 
     val localStore = store + KEY_DataInv ~> DataInvStore(infos)
 
-    if (moduleItems.isEmpty) {
+    if (moduleItems.isEmpty && libraries.isEmpty) {
       return (localStore, ISZ(), F)
     }
 
     // the generated crate's name is reserved: a GUMBO library crate of that name would collide
-    for (l <- libraryCrates if l._1 == crateName || l._1 == GumboRustDataInvExec.crateName) {
-      reporter.error(l._2, MicrokitCodegen.toolName,
-        s"A GUMBO library named ${l._1} collides with a generated crate of data invariants (${crateName} or ${GumboRustDataInvExec.crateName}); rename the library's package")
+    for (l <- libraries if l.name == crateName || l.name == GumboRustDataInvExec.crateName) {
+      reporter.error(l.posOpt, MicrokitCodegen.toolName,
+        s"A GUMBO library named ${l.name} collides with a generated crate of data invariants (${crateName} or ${GumboRustDataInvExec.crateName}); rename the library's package")
+    }
+    // data_inv::libraries holds the libraries' specs, next to the packages' modules
+    if (libraries.nonEmpty && moduleItems.contains(librariesModule)) {
+      reporter.error(libraries(0).posOpt, MicrokitCodegen.toolName,
+        s"The AADL package $librariesModule has data invariants, and data_inv declares a module $librariesModule of its own for the GUMBO libraries' specs; rename the package")
     }
 
     val rootDir = s"${options.sel4OutputDir.get}/crates/$crateName"
@@ -469,7 +476,83 @@ object GumboRustDataInv {
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/${m._1}.rs", content, T)
     }
 
+    for (l <- libraries) {
+      val libDir = s"$rootDir/src/$librariesModule/${l.name}"
+      // the developer's files: written once, never overwritten (a project generated before plan
+      // step 8 has its developer functions in the library crate's lib.rs; the writer moves them
+      // here first, see RelocateResource)
+      resources = resources :+ ResourceUtil.createResourceH(
+        path = s"$libDir/$libraryHelpersFile",
+        content =
+          st"""${CommentTemplate.safeToEditComment_slash}
+              |
+              |// Spec helpers and `use`s of your own for the developer functions of the GUMBO library
+              |// ${l.name} (its `*.developer_verus.rs` files, which are part of the module
+              |// ${libraryModulePath(l.name)}, as is this file).  Written once, never overwritten.
+              |
+              |verus! {
+              |
+              |}
+              |""",
+        overwrite = F, isDatatype = T)
+      for (d <- l.developerFns) {
+        resources = resources :+ ResourceUtil.createResourceH(
+          path = s"$libDir/${developerVerusFile(d._1)}",
+          content =
+            st"""${CommentTemplate.safeToEditComment_slash}
+                |
+                |// The developer's Verus realization of the GUMBO spec function ${l.name}::${d._1}
+                |// (part of the module ${libraryModulePath(l.name)}).  Written once, never overwritten.
+                |
+                |verus! {
+                |
+                |  ${d._2}
+                |
+                |}
+                |""",
+          overwrite = F, isDatatype = T)
+      }
+      val includes: ISZ[ST] =
+        st"""include!("${l.name}/$libraryHelpersFile");""" +:
+          (for (d <- l.developerFns) yield st"""include!("${l.name}/${developerVerusFile(d._1)}");""")
+      val content =
+        st"""${CommentTemplate.doNotEditComment_slash}
+            |
+            |// The spec functions of the GUMBO library ${l.name}.  The library crate ${l.name}
+            |// re-exports them for its Verus build, so components call them as ::${l.name}::<f>_spec.
+            |
+            |use vstd::prelude::*;
+            |use data::*;
+            |
+            |verus! {
+            |
+            |  ${(l.specFns, "\n\n")}
+            |
+            |}
+            |
+            |// the developer's own spec helpers, and the realizations of the GUMBO spec functions
+            |${(includes, "\n")}
+            |"""
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/$librariesModule/${l.name}.rs", content, T)
+    }
+    if (libraries.nonEmpty) {
+      val content =
+        st"""${CommentTemplate.doNotEditComment_slash}
+            |
+            |// The spec functions of the GUMBO libraries, one module per library
+            |
+            |${(for (l <- libraries) yield st"pub mod ${l.name};", "\n")}
+            |"""
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/$librariesModule.rs", content, T)
+    }
+
     { // src/lib.rs
+      val libMods: ISZ[ST] = (for (m <- moduleItems.keys) yield st"pub mod $m;") ++
+        (if (libraries.nonEmpty) ISZ(st"pub mod $librariesModule;") else ISZ[ST]())
+      val libsComment: String =
+        if (libraries.nonEmpty) st""", and the GUMBO libraries'
+                                     |// spec functions (module $librariesModule)""".render
+        else ""
       val content =
         st"""#![cfg_attr(not(test), no_std)]
             |
@@ -478,15 +561,23 @@ object GumboRustDataInv {
             |${CommentTemplate.doNotEditComment_slash}
             |
             |// The data-invariant predicates of the GUMBO data types (spec functions only), one module
-            |// per AADL package, mirroring the `data` crate
+            |// per AADL package, mirroring the `data` crate$libsComment
             |
-            |${(for (m <- moduleItems.keys) yield st"pub mod $m;", "\n")}
+            |${(libMods, "\n")}
             |"""
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/lib.rs", content, T)
     }
 
     { // README.md: how a data-invariant failure shows up (plan step 7, O7); overwritten, so it reaches
       // existing projects, whose Makefiles codegen doesn't rewrite
+      val libsReadme: Option[ST] =
+        if (libraries.isEmpty) None()
+        else Some(
+          st"""
+              |The spec functions of the GUMBO libraries are here too, in `libraries::<Lib>`, so that
+              |invariants can call them; the library crates re-export them for Verus. Your realizations
+              |of the GUMBO `spec` functions are the preserved files
+              |`src/libraries/<Lib>/<f>.developer_verus.rs`, with `helpers.rs` for helpers of your own.""")
       val content =
         st"""${CommentTemplate.doNotEditComment_xml}
             |
@@ -497,6 +588,7 @@ object GumboRustDataInv {
             |(`D_Inv_<T>_spec`), and its guard for event data ports (`D_Inv_Guard_<T>_spec`, no value or a
             |valid one). The component contracts use them, as do the system proofs; `data_inv_exec` has
             |their executable checkers, verified equal to them, for GUMBOX and the runtime monitors.
+            |$libsReadme
             |
             |## When Verus reports a data-invariant failure
             |
@@ -553,7 +645,9 @@ object GumboRustDataInv {
 
     { // Makefile: the system `verus` target runs `make -C crates/data_inv verus`
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/Makefile",
-        verusCrateMakefile(crateName, "the data-invariant predicates and the witness lemmas"), T)
+        verusCrateMakefile(crateName,
+          if (libraries.isEmpty) "the data-invariant predicates and the witness lemmas"
+          else "the data-invariant predicates, the witness lemmas and the GUMBO libraries' specs"), T)
     }
 
     return (localStore, resources, T)

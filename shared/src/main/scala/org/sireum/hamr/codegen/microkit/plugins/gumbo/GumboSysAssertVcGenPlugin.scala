@@ -69,10 +69,13 @@ import org.sireum.message.Reporter
 
     val resolvedAliasMap = GclResolver.getResolvedComponentAliasMap(store)
 
-    // the GUMBO library annex crates hold the Verus library spec fns the copied
-    // contracts and system assertions call
+    // the GUMBO libraries' spec fns, which the copied contracts and system assertions call, live
+    // in data_inv (plan step 8, O10): the proof crates depend on data_inv, not on the library
+    // crates, and call the specs by their full data_inv::libraries::<Lib> paths (an import of
+    // the library's module would shadow `use data::*;`'s module of the same name)
     val libCrates: ISZ[String] =
       for (lib <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) yield lib.name(0)
+    val proofStore: Store = SlangExpUtil.withLibraryPaths(SlangExpUtil.sysProofLibraryPaths, store)
 
     var resources: ISZ[Resource] = ISZ()
 
@@ -90,8 +93,8 @@ import org.sireum.message.Reporter
       val nextRel = ScheduleNextRel.build(composition)
       val mhipPairs = MHIPComputer.computeMHIP(nextRel)
       val ssm = VerusVCSerializer.buildSystemStateMap(composition, resolvedAliasMap, symbolTable, types, reporter)
-      val contracts = VerusVCSerializer.buildComponentContracts(symbolTable, types, resolvedAliasMap, tp, options, store, reporter)
-      val sysFns = VerusVCSerializer.buildSysFns(symbolTable, types, options, tp, store, reporter)
+      val contracts = VerusVCSerializer.buildComponentContracts(symbolTable, types, resolvedAliasMap, tp, options, proofStore, reporter)
+      val sysFns = VerusVCSerializer.buildSysFns(symbolTable, types, options, tp, proofStore, reporter)
       val frames = VerusVCSerializer.buildWriteFrames(ssm, resolvedAliasMap, symbolTable)
       val actions = VerusVCSerializer.buildActions(ssm, frames, symbolTable, tp, reporter)
       val commutativityVCs = VCGenerator.generateCommutativityVCs(nextRel, mhipPairs, resolvedAliasMap, symbolTable)
@@ -111,7 +114,7 @@ import org.sireum.message.Reporter
 
       // the data invariants of the channels and state variables, as VC premises (plan step 6),
       // with the writers Verus does not verify; empty without D-Inv types (G5)
-      val dInv = VerusVCSerializer.buildSystemDInv(ssm, frames, symbolTable, tp, store)
+      val dInv = VerusVCSerializer.buildSystemDInv(ssm, frames, symbolTable, tp, proofStore)
       if (dInv.trusted.nonEmpty) {
         val names: ISZ[String] = for (dt <- dInv.trusted) yield dt.alias
         reporter.warn(None(), name,
@@ -148,7 +151,7 @@ import org.sireum.message.Reporter
         propertyVcModules = propertyVcModules :+ ((propModId, VerusVCSerializer.vcModulesWithVCs(vcs)))
 
         val assertionFns = VerusVCSerializer.buildPropertyAssertions(
-          propModId, decoration, ssm, symbolTable, types, tp, store, reporter)
+          propModId, decoration, ssm, symbolTable, types, tp, proofStore, reporter)
         val seqVCs = VerusVCSerializer.genSequentialVCs(
           propModId, vcs, nextRel, ssm, contracts, frames, assertionFns, resolvedAliasMap, dInv, reporter)
         val indVCs = VerusVCSerializer.genPropertyIndependenceVCs(
@@ -169,10 +172,10 @@ import org.sireum.message.Reporter
         return (handledStore, ISZ())
       }
 
-      // the D-Inv premises call data_inv's predicates
+      // the D-Inv premises call data_inv's predicates, and the contracts the libraries' specs
       val proofDeps: ISZ[String] =
-        if (dInv.fields.nonEmpty) GumboRustDataInv.crateName +: libCrates
-        else libCrates
+        if (dInv.fields.nonEmpty || libCrates.nonEmpty) ISZ(GumboRustDataInv.crateName)
+        else ISZ()
       add(rootDir, "Cargo.toml", VerusVCSerializer.genSysProofCargoToml(crateName, proofDeps, store))
       // the toolchain file has no do-not-edit header (it is a shared template), so it
       // is emitted overwrite = F like the other generated crates' toolchain files
