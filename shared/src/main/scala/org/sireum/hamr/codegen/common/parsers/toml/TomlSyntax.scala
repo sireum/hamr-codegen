@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.common.parsers.toml
 import org.sireum._
 import org.sireum.message.Reporter
 import org.sireum.hamr.codegen.common.parsers.{CommentMeta, LineComment, ParserLimits, Region, RegionKind, SourceText,
-  Span, Trivia, TriviaKind}
+  Span, StrTable, Trivia, TriviaKind}
 
 /** The TOML parser (§7.6, TOML 1.0.0): a scanner the parser drives (a TOML token depends on whether a key or a value
   * is expected), recording every token and trivia (spaces, tabs, and `#` comments) so the stream stays lossless.
@@ -20,8 +20,9 @@ import org.sireum.hamr.codegen.common.parsers.{CommentMeta, LineComment, ParserL
   * value, a control character in a string, a date or time out of range (February 30, hour 24).
   *
   * Recovery envelope (§4): a line. A line that cannot be read (a missing `=`, `]`, or key; text after a value) is
-  * reported and the rest of it skipped (a recovered region). A value that cannot be read is an `Invalid` value. An
-  * array missing its `]` ends where a line starts a new key/value pair or header; an inline table missing its `}`
+  * reported and the rest of it skipped (a recovered region). A value that cannot be read is an `Invalid` value; what
+  * cannot start a value inside an array is reported and skipped to the next `,` or `]`. An array missing its `]`
+  * (each one open, however deep) ends where a line starts a new key/value pair or header; an inline table missing its `}`
   * ends at its line's end; both uncertain. A single-line string missing its closing quote ends at its line's end; a
   * multi-line string missing its closing delimiter runs to the end of the input. Never halts: arrays and inline
   * tables nest on an explicit counter, no recursion beyond one level per nesting (bounded by `limits.maxNesting`,
@@ -38,7 +39,7 @@ object TomlSyntax {
     val p = TomlParser(source = source, cs = source.cis, limits = limits, toks = Buffer.create[TomlToken](),
       trivia = Buffer.create[Trivia](), errs = Buffer.create[(Span, String)](), keys = Buffer.create[TomlKey](),
       vals = Buffer.create[TomlValue](), headers = Buffer.create[TomlHeader](), regions = Buffer.create[Region](),
-      defs = HashSMap.empty[String, (Z, Span)], arrayCounts = HashSMap.empty[String, Z], i = 0, table = ISZ(),
+      defs = StrTable.create[(Z, Span)]((0, Span(0, 0))), arrayCounts = StrTable.create[Z](0), i = 0, table = ISZ(),
       header = -1, depth = 0)
     p.document()
     var reported: Z = 0
@@ -46,11 +47,11 @@ object TomlSyntax {
       reporter.error(Some(source.pos(e._1)), kind, e._2)
       reported = reported + 1
     }
-    var cs = ISZ[LineComment]()
+    val cs = Buffer.create[LineComment]()
     for (t <- p.trivia.toIS if t.kind == TriviaKind.LineComment) {
-      cs = cs :+ LineComment(t.span, source.text(Span(t.span.offset + 1, t.span.length - 1)))
+      cs.append(LineComment(t.span, source.text(Span(t.span.offset + 1, t.span.length - 1))))
     }
-    val meta = CommentMeta.scanWith(source = source, comments = cs, openerLength = 1, limits = limits, reporter = reporter)
+    val meta = CommentMeta.scanWith(source = source, comments = cs.toIS, openerLength = 1, limits = limits, reporter = reporter)
     return TomlIndex(source = source, tokens = p.toks.toIS, trivia = p.trivia.toIS, keys = p.keys.toIS,
       values = p.vals.toIS, headers = p.headers.toIS, regions = p.regions.toIS, markers = meta.markers,
       placeholders = meta.placeholders, policyHeaders = meta.headers, lexErrors = 0, parseErrors = p.errs.size)
@@ -254,8 +255,8 @@ object TomlSyntax {
                          val vals: Buffer[TomlValue],
                          val headers: Buffer[TomlHeader],
                          val regions: Buffer[Region],
-                         var defs: HashSMap[String, (Z, Span)],
-                         var arrayCounts: HashSMap[String, Z],
+                         val defs: StrTable[(Z, Span)],
+                         val arrayCounts: StrTable[Z],
                          var i: Z,
                          var table: ISZ[String],
                          var header: Z,
@@ -512,7 +513,7 @@ object TomlSyntax {
           err(segs(k), s"'${names(k)}' is a table defined by a header, which dotted keys cannot extend")
         case Some((_, _)) =>
         case _ =>
-          defs = defs + key ~> ((implicitKind, segs(k)))
+          defs.put(key, (implicitKind, segs(k)))
       }
     }
     return cur
@@ -542,20 +543,20 @@ object TomlSyntax {
           defs.get(key) match {
             case Some((TomlSyntax.defArrayOfTables, _)) =>
               val cnt = arrayCounts.get(key).getOrElse(1) + 1
-              arrayCounts = arrayCounts + key ~> cnt
+              arrayCounts.put(key, cnt)
               path = full :+ s"[${cnt - 1}]"
             case Some((_, _)) =>
               err(last, s"'${names(names.size - 1)}' is already defined, not as an array of tables")
               path = full :+ "[0]"
             case _ =>
-              defs = defs + key ~> ((TomlSyntax.defArrayOfTables, last))
-              arrayCounts = arrayCounts + key ~> 1
+              defs.put(key, (TomlSyntax.defArrayOfTables, last))
+              arrayCounts.put(key, 1)
               path = full :+ "[0]"
           }
         } else {
           defs.get(key) match {
             case Some((TomlSyntax.defImplicitTable, _)) =>
-              defs = defs + key ~> ((TomlSyntax.defHeaderTable, last))
+              defs.put(key, (TomlSyntax.defHeaderTable, last))
             case Some((TomlSyntax.defHeaderTable, _)) =>
               err(keySpan, s"The table [${st"${(names, ".")}".render}] is defined twice")
             case Some((TomlSyntax.defDottedTable, _)) =>
@@ -565,7 +566,7 @@ object TomlSyntax {
             case Some((_, _)) =>
               err(keySpan, s"'${names(names.size - 1)}' is a value, not a table")
             case _ =>
-              defs = defs + key ~> ((TomlSyntax.defHeaderTable, last))
+              defs.put(key, (TomlSyntax.defHeaderTable, last))
           }
         }
         table = path
@@ -606,7 +607,7 @@ object TomlSyntax {
         val v = value(full, -1, define)
         if (define) {
           val dk: Z = if (vals.data(v).kind == TomlValueKind.InlineTable) TomlSyntax.defInline else TomlSyntax.defValue
-          defs = defs + key ~> ((dk, keySpan))
+          defs.put(key, (dk, keySpan))
         }
         keys.append(TomlKey(id = keys.size, path = full, keySpan = keySpan, segmentSpans = spans, value = v,
           header = header, inline = inline))
@@ -800,13 +801,8 @@ object TomlSyntax {
     var k: Z = 0
     var expectValue = T
     var done = F
-    var sawNewline = F
     while (!done) {
-      val before = toks.size
       wsNewlines()
-      if (toks.size > before && toks.data(toks.size - 1).kind == TomlTokenKind.Newline) {
-        sawNewline = T
-      }
       if (i >= n) {
         err(Span(b, 1), "Unclosed array (at the end of the input)")
         vals.data(id) = vals.data(id)(span = Span(b, i - b), uncertain = T)
@@ -822,7 +818,8 @@ object TomlSyntax {
         }
         tok(TomlTokenKind.Comma, i + 1)
         expectValue = T
-      } else if (sawNewline && toks.data(toks.size - 1).kind == TomlTokenKind.Newline && startsEntry) {
+      } else if (toks.data(toks.size - 1).kind == TomlTokenKind.Newline && startsEntry) {
+        // (at a line's start: each array open, however deep, ends here)
         err(Span(b, 1), "Unclosed array")
         val last = toks.data(toks.size - 1).span.offset
         vals.data(id) = vals.data(id)(span = Span(b, last - b), uncertain = T)
@@ -837,11 +834,22 @@ object TomlSyntax {
           value(path :+ s"[$k]", id, define)
           k = k + 1
           expectValue = F
-        } else {
+        } else if (c == '}' || c == '=') {
+          // (an inline table's `}`, or a key's `=`: the array ends without its `]`)
           err(Span(i, 1), "Unclosed array")
           vals.data(id) = vals.data(id)(span = Span(b, i - b), uncertain = T)
           regions.append(Region(RegionKind.Uncertain, Span(b, i - b), "array not closed"))
           done = T
+        } else {
+          // (what cannot start a value: reported and skipped up to the next `,`, `]`, `}`, comment, or line end)
+          var e = i + 1
+          while (e < n && cs(e) != ',' && cs(e) != ']' && cs(e) != '}' && cs(e) != '#' && !isNewlineAt(e)) {
+            e = e + 1
+          }
+          err(Span(i, e - i), "Expected a value in the array")
+          regions.append(Region(RegionKind.Recovered, Span(i, e - i), "not a value"))
+          tok(TomlTokenKind.Bad, e)
+          expectValue = F
         }
       }
     }
@@ -920,7 +928,7 @@ object TomlSyntax {
         val v = value(full, id, define)
         if (define) {
           val dk: Z = if (vals.data(v).kind == TomlValueKind.InlineTable) TomlSyntax.defInline else TomlSyntax.defValue
-          defs = defs + key ~> ((dk, keySpan))
+          defs.put(key, (dk, keySpan))
         }
         keys.append(TomlKey(id = keys.size, path = full, keySpan = keySpan, segmentSpans = spans, value = v,
           header = header, inline = id))

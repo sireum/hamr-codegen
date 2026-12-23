@@ -167,12 +167,13 @@ object JsonLexer {
         while (!closed && e < n && cs(e) != '\n' && cs(e) != '\r') {
           val d = cs(e)
           if (d == '"') {
-            // (a quote followed by what cannot follow a string is taken as an unescaped quote inside it: codegen
-            // builds some JSON from templates without escaping; a quote followed by a quote ends the string, so
-            // that a missing ',' between members such as `"x""b":2` stays two strings)
+            // (a quote followed by a letter or digit is taken as an unescaped quote inside the string: codegen
+            // builds some JSON from templates without escaping, `"say "hi" now"`; any other quote ends it, so that
+            // damage after a string, such as a missing ',' in `"x""b":2` or a stray `!`, stays outside it)
             val f: C = if (e + 1 < n) cs(e + 1) else ' '
-            if (e + 1 >= n || isSpace(f) || f == ',' || f == ':' || f == ']' || f == '}' || f == '/' || f == '#' ||
-              f == '"') {
+            val inner = ('a' <= f && f <= 'z') || ('A' <= f && f <= 'Z') || ('0' <= f && f <= '9') || f == '_' ||
+              f > '\u007F'
+            if (e + 1 >= n || !inner) {
               closed = T
             } else if (!reported) {
               error(e, 1, "An unescaped quote in a string")

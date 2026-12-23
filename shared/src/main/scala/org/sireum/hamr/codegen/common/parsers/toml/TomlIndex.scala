@@ -2,7 +2,8 @@
 package org.sireum.hamr.codegen.common.parsers.toml
 
 import org.sireum._
-import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span, Trivia}
+import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeholder, Region, SourceText, Span, StrTable,
+  Trivia}
 
 @enum object TomlTokenKind {
   "LBracket"
@@ -125,11 +126,11 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
   @pure def value(path: String): ISZ[TomlKey] = {
     TomlIndex.parsePath(path) match {
       case Some(p) =>
-        var r = ISZ[TomlKey]()
+        val r = Buffer.create[TomlKey]()
         for (k <- keys if k.path == p) {
-          r = r :+ k
+          r.append(k)
         }
-        return r
+        return r.toIS
       case _ => return ISZ()
     }
   }
@@ -139,11 +140,11 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
     val pOpt: Option[ISZ[String]] = if (path == "") Some(ISZ()) else TomlIndex.parsePath(path)
     pOpt match {
       case Some(p) =>
-        var r = ISZ[TomlKey]()
+        val r = Buffer.create[TomlKey]()
         for (k <- keys if k.path.size == p.size + 1 && ops.ISZOps(k.path).take(p.size) == p) {
-          r = r :+ k
+          r.append(k)
         }
-        return r
+        return r.toIS
       case _ => return ISZ()
     }
   }
@@ -152,11 +153,11 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
   @pure def headersOf(path: String): ISZ[TomlHeader] = {
     TomlIndex.parsePath(path) match {
       case Some(p) =>
-        var r = ISZ[TomlHeader]()
+        val r = Buffer.create[TomlHeader]()
         for (h <- headers if h.path == p || (h.isArray && ops.ISZOps(h.path).dropRight(1) == p)) {
-          r = r :+ h
+          r.append(h)
         }
-        return r
+        return r.toIS
       case _ => return ISZ()
     }
   }
@@ -166,13 +167,13 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
     * written as `name = "version"`, `name = { … }`, a sub-table `[dependencies.name]`, or dotted keys
     * (`name.version = …`), in the order their first key appears. The name's span is the name as written: the key's
     * last segment, the sub-table header's segment, or the dotted key's segment. One pass over the keys and one over
-    * the headers, each dependency's parts kept by its path: linear in the entries. */
+    * the headers, each dependency's parts kept by its path in a `StrTable`: linear in the entries. */
   @pure def cargoDependencies: ISZ[CargoDependency] = {
     val order = Buffer.create[ISZ[String]]()
-    var tlOf = HashSMap.empty[String, Z]
-    var firstOf = HashSMap.empty[String, Z]
-    var nameKeyOf = HashSMap.empty[String, Z]
-    var fieldOf = HashSMap.empty[String, Span]
+    val tlOf = StrTable.create[Z](0)
+    val firstOf = StrTable.create[Z](0)
+    val nameKeyOf = StrTable.create[Z](0)
+    val fieldOf = StrTable.create[Span](Span(0, 0))
     for (k <- keys) {
       val p = k.path
       val tl: Z = TomlIndex.dependencyTable(p)
@@ -181,26 +182,26 @@ import org.sireum.hamr.codegen.common.parsers.{EditPolicyHeader, Marker, Placeho
         val dk = TomlSyntax.pathKey(depPath)
         if (!firstOf.contains(dk)) {
           order.append(depPath)
-          tlOf = tlOf + dk ~> tl
-          firstOf = firstOf + dk ~> k.id
+          tlOf.put(dk, tl)
+          firstOf.put(dk, k.id)
         }
         if (p.size == tl + 1 && !nameKeyOf.contains(dk)) {
-          nameKeyOf = nameKeyOf + dk ~> k.id
+          nameKeyOf.put(dk, k.id)
         }
         if (p.size == tl + 2) {
           val fk = p(tl + 1)
           if (fk == "version" || fk == "path" || fk == "git" || fk == "features") {
             // (the last one written wins)
-            fieldOf = fieldOf + TomlSyntax.pathKey(p) ~> values(k.value).span
+            fieldOf.put(TomlSyntax.pathKey(p), values(k.value).span)
           }
         }
       }
     }
-    var headerOf = HashSMap.empty[String, Z]
+    val headerOf = StrTable.create[Z](0)
     for (h <- headers) {
       val hk = TomlSyntax.pathKey(h.path)
       if (firstOf.contains(hk) && !headerOf.contains(hk)) {
-        headerOf = headerOf + hk ~> h.id
+        headerOf.put(hk, h.id)
       }
     }
     val r = Buffer.create[CargoDependency]()

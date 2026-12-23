@@ -303,3 +303,94 @@ Results, on the `p6-core` core compiled for the `hamr-codegen` slice:
   `AadlParserUnitTest` 9, `AadlReporterParityTest` 6, `AadlParserRecoveryTest` 8.
 
 Not reviewed: these fixes.
+
+## Step 6: recovery and limits (2026-12-23, uncommitted)
+
+The new test class `DataParserRecoveryTest` has 6 tests, all passing. It treats the four formats alike, through a
+small adapter per format. Each adapter gives the format's items, tokens, lossless check, index-link check, and
+envelope rules.
+
+**Items.**
+- **XML:** each element's start tag (name, attributes with values and spans) and extent (span, end tag,
+  uncertainty); each comment, PI, CDATA section, declaration, and DOCTYPE. Text runs are not items, because a damaged
+  tag's text joins them.
+- **JSON:** each value: its kind, key and key span, and span, with a container's opener and extent as separate items.
+- **TOML:** each key/value pair, array element, container extent, and header.
+- **ROS 2:** each entry.
+
+An item is kept when it appears again with the same description, its positions shifted by the edit, and not newly
+uncertain. Its attribution must also be unchanged, unless the envelope excuses it: a TOML key's table, an entry's
+section.
+
+**The tests:**
+- **Criterion 1, fuzz.** A seeded fuzz runs 1,008 mutations for each of XML, strict JSON, JSONC, TOML, and ROS 2.
+  - The seeds are the fixture and 20 small corpus files of that format.
+  - The mutations are truncations, deletions of 1–8 code points, and insertions of delimiters, keywords, NUL, a BOM,
+    CR, and non-BMP characters.
+  - Result: no crash, every result lossless, and every index link and span in range.
+- **Criterion 3, grids.** Each token of a fixture with every construct is deleted, or replaced by `!`: 202 XML edits,
+  104 JSON, 36 JSONC, 224 TOML, and 64 ROS 2.
+  - Every item that does not hold the edited token is kept.
+  - Excused by the envelopes:
+    - a container's members, when its opener is lost (JSON, TOML);
+    - in TOML, what starts on the damaged line, with the containers it opens there; and what starts on the next
+      line when a newline is lost;
+    - in ROS 2, the entries on both sides of a lost newline;
+    - the table or section of what follows a damaged header or separator, or one joined to the line next to it.
+- **Criterion 3, inside the envelope.** Damage is inserted inside one item, and every other item is kept.
+  - **XML:** an end tag that matches nothing, a bare `<` and `&`, an unclosed element, 300-deep nesting with one
+    closer missing, a duplicate attribute, a forbidden character reference, and damage in a start tag.
+  - **JSON:**
+    - stray characters;
+    - an extra `]`, an extra `,`, a missing key, and a missing `:` or `,`;
+    - 100 unclosed `[` before a member, and 300-deep valid nesting;
+    - a member where a value belongs.
+  - **TOML:** stray characters, an unclosed inline table or array, 300-deep `[` (reported as too deep), a bad date, an
+    invalid escape, and a non-value inside an array.
+  - **ROS 2:** a bad name, type, or bound.
+  - **Equal-length edits** in each format.
+- **Criterion 3, outside the envelope.** An unterminated XML comment, CDATA section, attribute value, or PI; a JSON
+  block comment in either mode; a TOML multi-line string in either quote. Later closers are removed, so nothing can
+  close the damage.
+  - The parser ends, stays lossless, and reports the damage.
+  - The items wholly before it are intact, none after it survives, and the containers holding it are uncertain.
+  - ROS 2 has nothing that spans lines: an unterminated quote affects only its own line.
+- **Criterion 6, round trip.** 210 variants of the fixtures (a BOM, NUL, a non-BMP character, a combining sequence,
+  CRLF, a bare CR, tabs, at the start, at the end, mid-file, and inside strings) and all 1,629 corpus files under 2 MB.
+  The concatenated token and trivia slices reproduce the input, and their UTF-8 bytes too.
+- **Nesting limits and criterion 9.** Eighteen scaling cases, timed at 2,000 and at 16,000 elements:
+  - XML siblings, depth, unclosed, mismatched end tags, attributes, and `children`/`path`;
+  - JSON arrays, depth, unclosed, mismatched closers, and `children`/`pointer`;
+  - TOML keys, tables, arrays of tables, a long array, unclosed arrays, and `cargoDependencies`;
+  - ROS 2 fields with `fields` and `constants`.
+
+  All ratios are between 5.1 and 12.3, where linear is 8. The test fails at 24, which is three times linear: quadratic
+  would show 64, and the margin allows for a loaded machine. During this run the load average was about 30, from
+  another session's JVMs.
+  - 200,000-deep XML and JSON parse whole, without recursion; TOML reports its nesting limit.
+  - The largest AIR file (14.1 M characters) parses in 813 ms.
+
+**What the tests found, fixed (uncommitted):**
+- **JSON:**
+  - The unescaped-quote heuristic continued a string after any character that cannot follow one, such as `"x"!`.
+    It now continues only before a letter, a digit, `_`, or a non-ASCII character, as in codegen's `"say "hi" now"`.
+  - A missing key (`:`, `{`, or `[` where a key belongs) now reads the member without one.
+  - A member (`"key":`) inside an array closes the arrays up to its object (the array was missing its `]`).
+  - A member where a value belongs, or at the top level, opens an object missing its `{`, reported and uncertain.
+  - Before these, a lost key, `]`, or `{` pushed every later member into the wrong container.
+- **TOML:**
+  - Inside an array, text that cannot start a value is now reported and skipped to the next `,`, `]`, `}`, comment,
+    or line end. It used to end the array.
+  - Every array open at a line start that begins a new entry now ends there, however deep. Before, only the innermost
+    one did, so 300 unclosed `[` swallowed the next key.
+- **Quadratic work.**
+  - The runtime's `HashSMap` and `HashSSet` copy their storage on every update. That made TOML's definitions and
+    array-of-tables counts, the p6a rewrite of `cargoDependencies` (p6a said linear; it was not), and XML's duplicate
+    attribute checks quadratic.
+  - The new shared `StrTable` (Slang: a mutable string-keyed hash table, open addressing over `MSZ`) replaces them.
+  - `ISZ :+` accumulations became buffers: XML start-tag attributes, TOML and JSON comment lists, JSON roots,
+    ROS 2 sections, and the TOML lookups.
+
+The unit tests still pass after these fixes: `XmlParserUnitTest` 7, `JsonParserUnitTest` 5, `TomlParserUnitTest` 6,
+`RosInterfaceUnitTest` 5, each corpus sweep with no errors. The type check is clean. Not reviewed: step 6 and these
+fixes.

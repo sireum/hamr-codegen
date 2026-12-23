@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.common.parsers.xml
 import org.sireum._
 import org.sireum.message.Reporter
 import org.sireum.hamr.codegen.common.parsers.{CommentMeta, LineComment, ParserLimits, Region, RegionKind, SourceText,
-  Span}
+  Span, StrTable}
 
 /** The XML parser (§7.4): the document as a tree of elements, attributes, text, CDATA sections, comments, processing
   * instructions, the XML declaration, and DOCTYPE (opaque), over `XmlLexer`'s tokens. Schema-agnostic: no DTD, entity
@@ -403,7 +403,7 @@ object XmlSyntax {
     val qName = source.text(nameTok.span)
     val (prefix, local) = XmlSyntax.splitName(qName)
     // (the attributes as read: name, its span, value span, raw span, logical value, uncertain)
-    var raw = ISZ[(String, Span, Option[Span], Option[Span], String, B)]()
+    val raw = Buffer.create[(String, Span, Option[Span], Option[Span], String, B)]()
     var tagEnd = nameTok.span.end
     var empty = F
     var closedOk = T
@@ -421,21 +421,21 @@ object XmlSyntax {
             val v = cur.span
             val terminated = v.length >= 2 && source.cis(v.end - 1) == source.cis(v.offset)
             val inner = Span(v.offset + 1, if (terminated) v.length - 2 else v.length - 1)
-            raw = raw :+ ((source.text(an.span), an.span, Some(inner), Some(v), valueOf(inner), !terminated))
+            raw.append((source.text(an.span), an.span, Some(inner), Some(v), valueOf(inner), !terminated))
             tagEnd = v.end
             advance()
           } else if (cur.kind == XmlTokenKind.UnquotedValue) {
             val v = cur.span
-            raw = raw :+ ((source.text(an.span), an.span, Some(v), Some(v), valueOf(v), T))
+            raw.append((source.text(an.span), an.span, Some(v), Some(v), valueOf(v), T))
             tagEnd = v.end
             advance()
           } else {
             err(an.span, s"Expected a value for the attribute '${source.text(an.span)}'")
-            raw = raw :+ ((source.text(an.span), an.span, None(), None(), "", T))
+            raw.append((source.text(an.span), an.span, None(), None(), "", T))
           }
         } else {
           err(an.span, s"The attribute '${source.text(an.span)}' has no value")
-          raw = raw :+ ((source.text(an.span), an.span, None(), None(), "", T))
+          raw.append((source.text(an.span), an.span, None(), None(), "", T))
         }
       } else if (k == XmlTokenKind.TagClose) {
         tagEnd = cur.span.end
@@ -463,7 +463,7 @@ object XmlSyntax {
     val id = nodes.size
     // the namespace declarations of this element come into scope before its names are resolved
     val scopeBefore = scope.size
-    for (a <- raw) {
+    for (a <- raw.toIS) {
       if (a._1 == "xmlns") {
         if (a._5 == XmlSyntax.xmlNamespace || a._5 == XmlSyntax.xmlnsNamespace) {
           err(a._2, s"The default namespace cannot be '${a._5}'")
@@ -489,14 +489,14 @@ object XmlSyntax {
       err(nameTok.span, s"An element cannot have the prefix 'xmlns' ('$qName')")
     }
     val ids = Buffer.create[Z]()
-    var seen = HashSSet.empty[String]
-    var seenExpanded = HashSSet.empty[(String, String)]
-    for (a <- raw) {
+    val seen = StrTable.create[B](F)
+    val seenExpanded = StrTable.create[B](F)
+    for (a <- raw.toIS) {
       val dupName = seen.contains(a._1)
       if (dupName) {
         err(a._2, s"Duplicate attribute '${a._1}'")
       }
-      seen = seen + a._1
+      seen.put(a._1, T)
       val (ap, al) = XmlSyntax.splitName(a._1)
       if (!XmlSyntax.isQName(a._1)) {
         err(a._2, s"'${a._1}' is not a qualified name (one ':' at most, with a name on each side)")
@@ -504,10 +504,12 @@ object XmlSyntax {
       val ns: String = if (a._1 == "xmlns" || ap == "xmlns") XmlSyntax.xmlnsNamespace else resolve(ap, a._2, T)
       if (ap != "" && ns != "") {
         // (two attributes with one expanded name, such as `a:x` and `b:x` with `a` and `b` bound to one namespace)
-        if (seenExpanded.contains((ns, al)) && !dupName) {
+        // (a newline cannot be in a namespace name: attribute values normalize it to a space)
+        val expanded = st"$ns\n$al".render
+        if (seenExpanded.contains(expanded) && !dupName) {
           err(a._2, s"Duplicate attribute '${a._1}' (its namespace and local name repeat another's)")
         }
-        seenExpanded = seenExpanded + ((ns, al))
+        seenExpanded.put(expanded, T)
       }
       val aid = attrs.size
       attrs.append(XmlAttribute(id = aid, element = id, name = a._1, prefix = ap, local = al, namespace = ns,

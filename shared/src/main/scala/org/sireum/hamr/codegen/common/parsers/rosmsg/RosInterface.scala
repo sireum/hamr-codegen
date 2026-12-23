@@ -234,7 +234,7 @@ object RosInterface {
     val regions = Buffer.create[Region]()
     val comments = Buffer.create[LineComment]()
     var errors: Z = 0
-    var sections = ISZ[Span]()
+    val sections = Buffer.create[Span]()
     var sectionStart: Z = 0
     var section: Z = 0
     // the comment lines right above the next entry (cleared by a blank line or an entry)
@@ -303,7 +303,7 @@ object RosInterface {
         if (section >= maxSeparators) {
           error(Span(s, 3), s"A section separator too many for a ${if (kind == RosInterfaceKind.Message) "message" else if (kind == RosInterfaceKind.Service) "service" else "action"}")
         }
-        sections = sections :+ Span(sectionStart, b - sectionStart)
+        sections.append(Span(sectionStart, b - sectionStart))
         section = section + 1
         sectionStart = le
         pendingDocs.len = 0
@@ -473,7 +473,7 @@ object RosInterface {
         i = le
       }
     }
-    sections = sections :+ Span(sectionStart, n - sectionStart)
+    sections.append(Span(sectionStart, n - sectionStart))
     if (section < maxSeparators) {
       error(Span(n, 0),
         if (kind == RosInterfaceKind.Service) "A service needs a '---' separator between its request and response"
@@ -483,6 +483,6 @@ object RosInterface {
     val meta = CommentMeta.scanWith(source = source, comments = comments.toIS, openerLength = 1,
       limits = ParserLimits.default, reporter = reporter)
     return RosInterfaceIndex(source = source, kind = kind, tokens = toks.toIS, trivia = trivia.toIS,
-      entries = entries.toIS, sections = sections, regions = regions.toIS, headers = meta.headers, errorCount = errors)
+      entries = entries.toIS, sections = sections.toIS, regions = regions.toIS, headers = meta.headers, errorCount = errors)
   }
 }

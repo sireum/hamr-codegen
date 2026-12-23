@@ -13,7 +13,10 @@ import org.sireum.hamr.codegen.common.parsers.{CommentMeta, EditPolicyHeader, Li
   *
   * Recovery envelope (§4). A missing `,` between members or elements, or a missing `:` after a key, is reported and
   * assumed. A trailing comma is reported (allowed in `Jsonc`). A key that is not a string (a word, a number) is
-  * reported and taken as the key. A closer that does not match the innermost container closes up to the nearest one it
+  * reported and taken as the key; a missing key (a `:`, `{`, or `[` where a key belongs) is reported and the member
+  * read without one. A member (`"key":`) inside an array closes the arrays up to the object it is in (the array is
+  * missing its `]`), each reported and uncertain; a member where a value belongs (or at the top level) opens an
+  * object without its `{`, reported and uncertain, which the next `}` closes. A closer that does not match the innermost container closes up to the nearest one it
   * matches (searched at most `limits.maxSearch` deep), each container it skips reported and uncertain; one that matches
   * none, and any other token where it cannot stand, is reported and skipped (a recovered region). A value missing
   * where one is required is a `Missing` value. Containers open at the end of the input close there, reported and
@@ -44,11 +47,11 @@ object JsonSyntax {
     val first = MSZ.create(n, -1)
     val next = MSZ.create(n, -1)
     val last = MSZ.create(n, -1)
-    var roots = ISZ[Z]()
+    val rootsBuf = Buffer.create[Z]()
     for (v <- vs) {
       val q = v.parent
       if (q < 0) {
-        roots = roots :+ v.id
+        rootsBuf.append(v.id)
       } else {
         if (first(q) < 0) {
           first(q) = v.id
@@ -59,19 +62,20 @@ object JsonSyntax {
       }
     }
     // comment-borne metadata (`#` and `//` comments: openers of 1 and 2), and the `"_comment"` member's policy
-    var hash = ISZ[LineComment]()
-    var slash = ISZ[LineComment]()
+    val roots = rootsBuf.toIS
+    val hash = Buffer.create[LineComment]()
+    val slash = Buffer.create[LineComment]()
     for (t <- toks.trivia if t.kind == TriviaKind.LineComment) {
       val opener: Z = if (source.cis(t.span.offset) == '#') 1 else 2
       val body = source.text(Span(t.span.offset + opener, t.span.length - opener))
       if (opener == 1) {
-        hash = hash :+ LineComment(t.span, body)
+        hash.append(LineComment(t.span, body))
       } else {
-        slash = slash :+ LineComment(t.span, body)
+        slash.append(LineComment(t.span, body))
       }
     }
-    val m1 = CommentMeta.scanWith(source = source, comments = hash, openerLength = 1, limits = limits, reporter = reporter)
-    val m2 = CommentMeta.scan(source, slash, limits, reporter)
+    val m1 = CommentMeta.scanWith(source = source, comments = hash.toIS, openerLength = 1, limits = limits, reporter = reporter)
+    val m2 = CommentMeta.scan(source, slash.toIS, limits, reporter)
     var headers: ISZ[EditPolicyHeader] = m1.headers ++ m2.headers
     var commentMember: Option[Z] = None()
     if (roots.size >= 1 && vs(roots(0)).kind == JsonValueKind.Object) {
@@ -199,7 +203,7 @@ object JsonSyntax {
   def close(at: Z, uncertain: B): Unit = {
     val id = top
     val v = vals.data(id)
-    vals.data(id) = v(span = Span(v.span.offset, at - v.span.offset), uncertain = uncertain)
+    vals.data(id) = v(span = Span(v.span.offset, at - v.span.offset), uncertain = uncertain || v.uncertain)
     if (uncertain) {
       regions.append(Region(RegionKind.Uncertain, Span(v.span.offset, at - v.span.offset), "container not closed"))
     }
@@ -229,6 +233,32 @@ object JsonSyntax {
     advance()
   }
 
+  /** whether the cursor is at a member, `"key":` */
+  def atMember: B = {
+    return cur.kind == JsonTokenKind.Str && pos + 1 < ts.size && ts(pos + 1).kind == JsonTokenKind.Colon
+  }
+
+  /** an object whose `{` is missing opens at the cursor (a member where a value belongs), reported and uncertain */
+  def implicitObject(): Unit = {
+    err(cur.span, "Expected '{' before the member")
+    val id = add(JsonValueKind.Object, Span(cur.span.offset, 0))
+    vals.data(id) = vals.data(id)(uncertain = T)
+    regions.append(Region(RegionKind.Recovered, Span(cur.span.offset, 0), "object without its '{'"))
+    open.append(id)
+    state.append(JsonSyntax.objFirst)
+  }
+
+  /** the arrays open inside the innermost object (searched at most `limits.maxSearch` deep), when a member is at the
+    * cursor: they are missing their `]` and close before it (reported, uncertain); 0 if there is no such object */
+  def arraysBeforeObject: Z = {
+    val floor: Z = if (open.size > limits.maxSearch) open.size - limits.maxSearch else 0
+    var k = open.size - 1
+    while (k >= floor && vals.data(open.data(k)).kind == JsonValueKind.Array) {
+      k = k - 1
+    }
+    return if (k >= floor && vals.data(open.data(k)).kind == JsonValueKind.Object) open.size - 1 - k else 0
+  }
+
   /** the token at the cursor cannot stand here: reported and skipped (not advanced) */
   def skip(msg: String): Unit = {
     err(cur.span, msg)
@@ -239,7 +269,9 @@ object JsonSyntax {
     while (cur.kind != JsonTokenKind.Eof) {
       val k = cur.kind
       if (open.size == 0) {
-        if (isValueStart(k)) {
+        if (atMember) {
+          implicitObject()
+        } else if (isValueStart(k)) {
           value()
         } else if (k == JsonTokenKind.RBrace || k == JsonTokenKind.RBracket) {
           skip(s"'${source.text(cur.span)}' closes nothing open")
@@ -269,7 +301,17 @@ object JsonSyntax {
   def step(k: JsonTokenKind.Type): Unit = {
     val s = topState
     val inObj = s <= JsonSyntax.objNext
-    if (k == JsonTokenKind.RBrace || k == JsonTokenKind.RBracket) {
+    val arrays: Z = if (!inObj && atMember) arraysBeforeObject else 0
+    if (arrays > 0) {
+      // (a member inside an array: the arrays are missing their `]`; the member is the object's)
+      var j: Z = 0
+      while (j < arrays) {
+        err(vals.data(top).span, "Not closed before a member")
+        close(cur.span.offset, T)
+        j = j + 1
+      }
+      setState(JsonSyntax.objKey)
+    } else if (k == JsonTokenKind.RBrace || k == JsonTokenKind.RBracket) {
       if (s == JsonSyntax.objColon || s == JsonSyntax.objValue) {
         // (a member's value is missing)
         missing()
@@ -293,8 +335,16 @@ object JsonSyntax {
       } else if (k == JsonTokenKind.Comma) {
         skip("Expected a key")
         advance()
+      } else if (k == JsonTokenKind.Colon) {
+        // (the key is missing: the member is read without one)
+        err(cur.span, "Expected a key before ':'")
+        advance()
+        setState(JsonSyntax.objValue)
+      } else if (k == JsonTokenKind.LBrace || k == JsonTokenKind.LBracket) {
+        // (the key and its `:` are missing)
+        err(cur.span, "Expected a key")
+        setState(JsonSyntax.objValue)
       } else {
-        // (`{`, `[`, `:` where a key belongs)
         skip("Expected a key")
         advance()
       }
@@ -313,7 +363,11 @@ object JsonSyntax {
         advance()
       }
     } else if (s == JsonSyntax.objValue || s == JsonSyntax.arrFirst || s == JsonSyntax.arrValue) {
-      if (isValueStart(k)) {
+      if (s == JsonSyntax.objValue && atMember) {
+        // (the value is an object missing its `{`)
+        setState(JsonSyntax.objNext)
+        implicitObject()
+      } else if (isValueStart(k)) {
         setState(if (s == JsonSyntax.objValue) JsonSyntax.objNext else JsonSyntax.arrNext)
         value()
       } else if (k == JsonTokenKind.Comma) {
