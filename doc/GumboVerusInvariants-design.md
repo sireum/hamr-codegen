@@ -1,8 +1,9 @@
 # GUMBO Invariants in Verus: design
 
-Status: DRAFT, started 2026-12-18. Nothing is implemented yet. Codex review round 1
-(2026-12-18, `~/devel/archive/gumbo-verus-invariants/codex-review.md`, 2 P1 + 9 P2 + 1 P3)
-folded in the same day. Open items are collected in §6.
+Status: implemented, plan steps 0-9 (2026-12-18 to 2026-12-23); each step's record, with what
+it defers, is in §7. Codex review round 1 of the draft (2026-12-18,
+`~/devel/archive/gumbo-verus-invariants/codex-review.md`, 2 P1 + 9 P2 + 1 P3) was folded in the
+same day. Open items are collected in §6.
 
 Scope: the Microkit Rust/Verus code path (`GumboRustPlugin`, `GumboXRustPlugin`,
 `CRustApiPlugin`, the sys-VC serializer). It covers:
@@ -1575,5 +1576,74 @@ Part A design:
    (`StructuredEthernetMessage_i`, enum-only invariant); a SysML model with an indexed
    invariant; a nested-type model (SetPoint-over-Temp style, integer version) to exercise
    composition and the relational-witness fallback.
+
+   **Done 2026-12-23** (plan `9/plan-step9.md`):
+   - **Floats** (9a): `GumboTest/data-invariants` stays the JVM test it is: its system is empty,
+     so under Microkit no type is touched and nothing is linted. New model
+     `DataInvariants/sysml-floats` (a `Float_32` field with an invariant, carried by a port):
+     the float lint error and no other error. The error points at `Float_32` in the AADL
+     library, not at the field or the invariant.
+   - **firewall-simple** (9b): in the INSPECTA model every port that carries
+     `StructuredEthernetMessage_i` is commented out, so codegen never touches the type. New model
+     `DataInvariants/sysml-firewall` with the same enums and the exact enum-only invariant on an
+     event data port of a Rust producer and consumer: predicate, checker and witness, Verus on
+     `data`, `data_inv`, `data_inv_exec` and both components, `make test` on the consumer.
+   - **Isolette** (9c): Verus on every component at steps 7 and 8b (`7/inspecta`, `8/b6`): all
+     verify except `thermostat_mt_dmf_dmf` and `thermostat_rt_drf_drf`, whose user code doesn't
+     put its output data ports in `initialize` (O3's postcondition): a fix of the INSPECTA
+     model's user code, not of codegen.
+   - **Indexed invariants** (9d; plan section 9d with revisions V1-V14 after two plan reviews: a
+     Claude subagent's in place of Codex, out of credits, then Codex's):
+     - *Resolver.* `visitInvariant` now runs `ArrayIndexRewriter` like the other contracts, with
+       the invariant's own type for its fields and `this`; quantified variables are scoped (two
+       quantifiers may bind one name); an index yields its element's type, and a field selection
+       keeps a rewritten receiver (`a#(i).f`, `(a#(i)).b#(j)`). Symbol collection skips the
+       indexing types' fingerprint helpers, takes an index into an own array field like a field
+       (the added `this` stripped) and visits only the receiver and index of one into a record
+       value's field. An invariant on an array type is a positioned error, not a halt (only an
+       AADL model reaches it: the SysML frontend drops a GUMBO block on an Array part def). A
+       selection on an array other than `size` (e.g. `nonEmpty`) goes to the type checker; it had
+       tripped an `assert`, and an unknown one (`temps.foo`) is the type checker's positioned error.
+     - *Spec.* `value.temps[i]`, `.len()`, per-quantifier triggers, as before. An array operation
+       other than `size` is a positioned error for Microkit (SlangExpUtil had asserted); the JVM
+       platform takes it. An array's witness lemma hides its element's D-Inv before calling the
+       element's lemma: Z3 otherwise unfolds the element's quantifiers (rlimit exceeded on
+       `sysml-indexed`'s Rows).
+     - *Checkers.* An index is `<array>[(<i128>) as usize]`, Verus proving it in bounds from the
+       guards and ranges (O6); a literal one outside the array is a positioned error (rustc would
+       reject it). `size` is the array's dimension. A field of any rendered record can be selected.
+       A quantifier over an integer range directly in an invariant is a helper per quantifier
+       (8b's loop shapes, i128), taking `value` and the enclosing quantified variables, requiring
+       and keeping as loop invariants the guards and ranges that dominate it, its contract the
+       quantifier as data_inv states it. Positioned errors: a quantifier in an inlined library
+       body (V1), a quantified variable shadowing an enclosing one (V10: its bound would be
+       captured) or named `value`, and a quantifier whose variable is in no index or library call
+       outside nested quantifiers (V12: no trigger), and a range whose bounds aren't of type `Z`
+       (V14; data_inv's variable is an `int`, which a machine-typed use would mistype). A helper's
+       name extends the clause checker's, made unique among the module's functions (V9; e.g. a
+       clause `X__q0` beside a quantified `X`). An array's checker hides its elements' D-Inv
+       (`hide(..)`): element clauses like `a[i] <= a[i + 1]` otherwise send Z3 into a matching loop.
+     - *Limits.* Quantifier ranges over `Z` only (literals, `size`; others are a positioned error):
+       a machine-typed field can't bound one (`S32` - `Z`, `.toZ` rejected for Microkit). Of the
+       array operations only `size`. The SysML parser drops the first
+       index and the field of an unparenthesized `a#(i).b#(j)` (`SysMLAstBuilder` ~2223, hamr/sysml):
+       write `(a#(i)).b#(j)`. A quantifier needs an index or call on its own variable (V12).
+     - *Tests.* Models `sysml-indexed` (constant and quantified indices, `size`, `exists`, a guard
+       keeping the index in bounds, an empty range, sibling binders, a nested quantifier, an index
+       into an array in an array's element, a record declared before its array, guards from `|`
+       and both branches of `if` that nested helpers require, an indexed field in an inlined
+       library function, a clause named like a helper), `sysml-indexed-bad` (the six checker
+       errors, and `nonEmpty` and `isEmpty`) and `sysml-array-inv` (an array type's invariant,
+       the annex moved there in memory), their AIR from this checkout's frontend (the old
+       sireum.jar rejects them before writing AIR); DataInvariantTests: data_inv, checkers,
+       `D_Inv_Failure`, Verus on `data`, `data_inv`, `data_inv_exec` and a component, `make test`,
+       an unguarded index failing Verus ("index in bounds"), JVM-platform runs of both models.
+     - *Implementation review* (Codex, `codex-step9-impl-review.md`): array selections other than
+       `size` crashed the resolver; helper names could collide with clause checkers (V9 had
+       promised otherwise); machine-integer ranges weren't rejected (V14); four acceptance cases
+       were missing. All fixed as above; the richer model then exposed the witness lemma's rlimit.
+   - **Nested types and the relational witness** (9e): covered by `sysml-witness` (Band, Parent,
+     Top3), `sysml-contracts` (Band over Temp) and `DataInvariants/sysml` (Reading over an array
+     of Temp).
 
 Each step gets a review round before the next (Claude implements, Codex reviews).

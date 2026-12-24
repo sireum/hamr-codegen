@@ -38,8 +38,9 @@ import org.sireum.message.{Position, Reporter}
 //
 // Plan step 2: for every type with a D-Inv, `lemma_<T>_witness_inv` proves that `data`'s witness
 // default `<T>_WITNESS` (GumboRustWitness) satisfies it.  The lemma first calls the lemmas of the
-// witnesses the value uses and, for a candidate witness, the developer's editable
-// `lemma_<T>_witness_hint` (in `src/<module>/<T>.witness_hint.rs`, never overwritten).
+// witnesses the value uses (an array's hiding its element's D-Inv first) and, for a candidate
+// witness, the developer's editable `lemma_<T>_witness_hint` (in
+// `src/<module>/<T>.witness_hint.rs`, never overwritten).
 object GumboRustDataInv {
 
   val crateName: String = "data_inv"
@@ -298,7 +299,14 @@ object GumboRustDataInv {
           var calls: ISZ[ST] = ISZ()
           for (n <- w.nestedWitnesses) {
             infos.get(n) match {
-              case Some(ni) => calls = calls :+ st"${qualified(ni, witnessLemmaName(simpleName(ni)))}();"
+              case Some(ni) =>
+                if (info.isArray && ni.hasDInv) {
+                  // an array's lemma needs its element's lemma, not the element's D-Inv, whose
+                  // quantifiers can send Z3 into a matching loop (plan step 9d, as data_inv_exec's
+                  // array checkers do)
+                  calls = calls :+ st"hide(${qualified(ni, dInvName(simpleName(ni)))});"
+                }
+                calls = calls :+ st"${qualified(ni, witnessLemmaName(simpleName(ni)))}();"
               case _ => halt(s"Infeasible: no data_inv entry for $n, whose witness ${t.name}'s uses")
             }
           }

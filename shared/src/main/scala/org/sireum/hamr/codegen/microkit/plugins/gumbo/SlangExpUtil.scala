@@ -338,6 +338,14 @@ object SlangExpUtil {
 
         case exp: Exp.Tuple => halt(s"$exp : ${exp.posOpt}")
         case exp: Exp.Select =>
+          exp.typedOpt match {
+            case Some(m: SAST.Typed.Method) if m.owner == ISZ[String]("org", "sireum", "IS") && m.name != "size" =>
+              // e.g. `nonEmpty` on an array, which the resolver accepts (Codex's review of plan step 9)
+              reporter.error(exp.posOpt, MicrokitCodegen.toolName,
+                s"The array operation ${m.name} is not supported for Microkit (only size is)")
+              return st"TODO"
+            case _ =>
+          }
           val sepS: String = exp.typedOpt match {
             case Some(s: SAST.Typed.Name) =>
               exp.resOpt match {

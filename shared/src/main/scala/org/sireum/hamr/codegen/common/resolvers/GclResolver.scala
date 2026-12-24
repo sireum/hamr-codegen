@@ -3010,7 +3010,9 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
 
           val gclAnnexes = a.container.get.annexes.filter((a: Annex) => a.clause.isInstanceOf[GclSubclause]).map((a: Annex) => a.clause.asInstanceOf[GclSubclause])
           if (gclAnnexes.nonEmpty) {
-            halt("TODO: invariant added to an ISZ()")
+            // (plan step 9d: a positioned error, not a halt)
+            reportError(a.container.get.identifier.pos,
+              s"A data invariant on the array type ${a.name} is not supported; put it on a record that holds the array", reporter)
           }
 
           return ta

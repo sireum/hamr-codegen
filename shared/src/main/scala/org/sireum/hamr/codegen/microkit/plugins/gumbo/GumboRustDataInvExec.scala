@@ -4,6 +4,7 @@ package org.sireum.hamr.codegen.microkit.plugins.gumbo
 import org.sireum._
 import org.sireum.hamr.codegen.common.CommonUtil.Store
 import org.sireum.hamr.codegen.common.containers.Resource
+import org.sireum.hamr.codegen.common.resolvers.GclResolver
 import org.sireum.hamr.codegen.common.symbols._
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types._
@@ -45,6 +46,48 @@ import org.sireum.message.{Position, Reporter}
 // integer-valued conditionals (whose spec rendering is ill-typed), recursive library functions,
 // calls of anything else, and anything else this translation doesn't know.
 object GumboRustDataInvExec {
+
+  // whether the variable `v` occurs in what it scans
+  @record class MentionScan(val v: String) extends org.sireum.hamr.ir.MTransformer {
+    var found: B = F
+
+    override def pre_langastExpIdent(o: SAST.Exp.Ident): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
+      if (o.id.value == v) {
+        found = T
+      }
+      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
+    }
+  }
+
+  // Whether a quantifier's variable `v` gives Verus a trigger at the quantifier's own level: it
+  // occurs in an array index or a library call's argument outside the quantifiers nested in the
+  // body it scans (plan step 9d, implementation-plan review V12: trigger inference is per
+  // quantifier, so an index inside a nested quantifier doesn't count)
+  @record class TriggerScan(val v: String) extends org.sireum.hamr.ir.MTransformer {
+    var found: B = F
+
+    override def pre_langastExpQuantRange(o: SAST.Exp.QuantRange): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp.Quant] = {
+      return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
+    }
+
+    override def pre_langastExpInvoke(o: SAST.Exp.Invoke): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
+      val isIndexOrCall: B = o.attr.resOpt match {
+        case Some(m: SAST.ResolvedInfo.Method) =>
+          (m.owner == ISZ[String]("org", "sireum") && m.id == "IS") || (m.owner.size == 2 && m.owner(1) == "GUMBO__Library")
+        case _ => F
+      }
+      if (isIndexOrCall) {
+        for (a <- o.args) {
+          val ms = MentionScan(v)
+          ms.transform_langastExp(a)
+          if (ms.found) {
+            found = T
+          }
+        }
+      }
+      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
+    }
+  }
 
   val crateName: String = "data_inv_exec"
 
@@ -115,6 +158,22 @@ object GumboRustDataInvExec {
     }
     // the library spec methods a checker calls, through the developer's checker realization (R12)
     var reachedSpecMethods: HashSMap[String, org.sireum.hamr.ir.GclSpecMethod] = HashSMap.empty
+    // the quantifier helpers of the clause renderClause last rendered (plan step 9d)
+    var clauseHelpers: ISZ[ST] = ISZ()
+    // the function names of each module: the checkers' (data_inv claims their `_spec` names, so
+    // they are distinct), then the quantifier helpers', which are made to avoid them and each
+    // other (e.g. a clause `X__q0` beside a quantified clause `X`; Codex's review of step 9)
+    var moduleNames: HashSMap[String, HashSSet[String]] = HashSMap.empty
+    for (info <- infos.values) {
+      val simple = simpleName(info)
+      val existing: HashSSet[String] = moduleNames.get(info.module) match {
+        case Some(e) => e
+        case _ => HashSSet.empty
+      }
+      moduleNames = moduleNames + info.module ~> (existing ++
+        ISZ(checkerName(simple), guardCheckerName(simple), failureName(simple)) ++
+        (for (p <- info.clausePredicates) yield clauseCheckerName(p)))
+    }
 
     @pure def addItems(module: String, items: ISZ[ST]): Unit = {
       val existing: ISZ[ST] = moduleItems.get(module) match {
@@ -180,9 +239,22 @@ object GumboRustDataInvExec {
 
     // A clause's checker body.  `errors` collects why it can't be rendered (positioned), and
     // `proofs` the nonlinear_arith bounds of its products, in the order they are needed.
-    @pure def renderClause(root: AadlType, exp: SAST.Exp, label: String): (ST, ISZ[ST], B) = {
+    // `checker` is the clause checker's name, which its quantifier helpers extend, in `module`
+    // (whose names they avoid, see moduleNames); `comp` the data component whose invariant it is
+    // (for the helpers' spec text)
+    @pure def renderClause(root: AadlType, exp: SAST.Exp, label: String, checker: String, module: String,
+                           comp: AadlComponent): (ST, ISZ[ST], B) = {
       var proofs: ISZ[ST] = ISZ()
       var failed: B = F
+      clauseHelpers = ISZ()
+      // plan step 9d: the quantified variables in scope, with their exec text (the loop variable
+      // inside their own helper, a parameter in a nested one) and range, outermost first
+      var qvars: ISZ[(String, RV)] = ISZ()
+      // the guards that dominate the expression being rendered: (guard, whether it is negated)
+      var guards: ISZ[(SAST.Exp, B)] = ISZ()
+      // the ranges of the quantified variables in scope, as spec text
+      var rangeFacts: ISZ[ST] = ISZ()
+      var helperCount: Z = 0
       // while inlining a library function's body (plan step 8c, R11): its parameters' values,
       // and the functions being inlined, innermost last
       var bindings: Map[String, RV] = Map.empty
@@ -248,6 +320,12 @@ object GumboRustDataInvExec {
               case Some(_: SAST.ResolvedInfo.LocalVar) if bindings.contains(id.id.value) => return bindings.get(id.id.value).get
               case _ => return fail(e.posOpt, s"the reference ${e.prettyST.render}")
             }
+          case id: SAST.Exp.Ident if qvarOpt(id.id.value).nonEmpty =>
+            // a quantified variable (plan step 9d)
+            id.attr.resOpt match {
+              case Some(_: SAST.ResolvedInfo.LocalVar) => return qvarOpt(id.id.value).get
+              case _ =>
+            }
           case _ =>
         }
         // the invariant's own fields (a library function's body sees only its parameters)
@@ -263,8 +341,9 @@ object GumboRustDataInvExec {
               case Some(ee: SAST.ResolvedInfo.EnumElement) =>
                 // rendered against the enum type of the other side of the comparison
                 return RV(text = st"${ee.name}", kind = "enumLit", lo = 0, hi = 0, isLit = F, enumType = None())
-              case Some(_: SAST.ResolvedInfo.Var) if sel.receiverOpt.nonEmpty && inlining.nonEmpty =>
-                // a field of a record-typed parameter of the library function being inlined
+              case Some(_: SAST.ResolvedInfo.Var) if sel.receiverOpt.nonEmpty =>
+                // a field of a rendered record: a parameter of a library function being inlined,
+                // or an indexed array's element (plan step 9d, implementation-plan review V13)
                 val r = render(sel.receiverOpt.get)
                 r.enumType match {
                   case Some(rt: RecordType) if r.kind == "other" =>
@@ -275,6 +354,16 @@ object GumboRustDataInvExec {
                   case _ =>
                 }
               case _ =>
+            }
+            if (sel.id.value == "size" && sel.receiverOpt.nonEmpty) {
+              // a fixed-size array's dimension (the spec's .len() equals it; plan step 9d)
+              val r = render(sel.receiverOpt.get)
+              r.enumType match {
+                case Some(at: ArrayType) if r.kind == "other" && at.dimensions.size == 1 =>
+                  val n = at.dimensions(0)
+                  return intRV(st"${n}i128", n, n, T, e.posOpt)
+                case _ =>
+              }
             }
             return fail(e.posOpt, s"the expression ${e.prettyST.render}")
           case u: SAST.Exp.Unary =>
@@ -289,8 +378,8 @@ object GumboRustDataInvExec {
             return fail(e.posOpt, s"the operator ${u.opString}")
           case i: SAST.Exp.If =>
             val c = render(i.cond)
-            val t = render(i.thenExp)
-            val el = render(i.elseExp)
+            val t = withGuard(i.cond, F, i.thenExp)
+            val el = withGuard(i.cond, T, i.elseExp)
             if (c.kind == "bool" && t.kind == el.kind && t.kind == "int") {
               // the spec (data_inv, step 1) renders such a conditional with branches of different
               // types (int and a machine integer), which Verus rejects (implementation review)
@@ -300,7 +389,7 @@ object GumboRustDataInvExec {
             }
             return fail(e.posOpt, "a conditional expression of this type")
           case b: SAST.Exp.Binary => return binary(b)
-          case _: SAST.Exp.QuantRange => return fail(e.posOpt, "a quantifier")
+          case q: SAST.Exp.QuantRange => return quantRange(q)
           case _: SAST.Exp.QuantEach => return fail(e.posOpt, "a quantifier")
           case _: SAST.Exp.QuantType => return fail(e.posOpt, "a quantifier")
           case inv: SAST.Exp.Invoke => return invoke(inv)
@@ -381,6 +470,53 @@ object GumboRustDataInvExec {
       // force (R11); a spec method calls the developer's checker realization (R12)
       @pure def invoke(inv: SAST.Exp.Invoke): RV = {
         val pos = inv.posOpt
+        if (GclResolver.getIndexingTypeFingerprints(store).get(inv.ident.id.value).nonEmpty && inv.args.size == 1) {
+          // an array index, wrapped in its indexing type (plan step 9d)
+          return render(inv.args(0))
+        }
+        inv.attr.resOpt match {
+          case Some(mi: SAST.ResolvedInfo.Method) if mi.owner == ISZ[String]("org", "sireum") && mi.id == "IS" =>
+            // an array index (plan step 9d).  Verus checks that it is in bounds on every path, from
+            // the guards and the quantifiers' ranges (O6); a literal one outside is reported here
+            // (rustc would reject the checker before Verus runs)
+            if (inv.ident.id.value == "IS" || inv.args.size != 1) {
+              return fail(pos, s"the array construction ${inv.prettyST.render}")
+            }
+            val arr: RV =
+              if (inv.ident.id.value == "apply") {
+                render(inv.receiverOpt.get)
+              } else if (inv.receiverOpt.nonEmpty) {
+                val recv = render(inv.receiverOpt.get)
+                val fieldOpt: Option[AadlType] = recv.enumType match {
+                  case Some(rt: RecordType) if recv.kind == "other" => rt.fields.get(inv.ident.id.value)
+                  case _ => None()
+                }
+                if (fieldOpt.nonEmpty) typedRV(st"${recv.text}.${inv.ident.id.value}", rep(fieldOpt.get), pos)
+                else fail(pos, s"the index expression ${inv.prettyST.render}")
+              } else {
+                render(inv.ident)
+              }
+            if (failed) {
+              return fail(None(), "")
+            }
+            val at: ArrayType = arr.enumType match {
+              case Some(a: ArrayType) if arr.kind == "other" && a.dimensions.size == 1 => a
+              case _ => return fail(pos, s"the index expression ${inv.prettyST.render}")
+            }
+            val idx = render(inv.args(0))
+            if (failed) {
+              return fail(None(), "")
+            }
+            if (idx.kind != "int") {
+              return fail(pos, s"the index of ${inv.prettyST.render}")
+            }
+            val n = at.dimensions(0)
+            if (idx.isLit && (idx.lo < 0 || idx.lo >= n)) {
+              return fail(inv.args(0).posOpt, s"the index ${idx.lo}, outside the array's 0 .. ${n - 1}")
+            }
+            return typedRV(st"${arr.text}[(${idx.text}) as usize]", rep(at.baseType), pos)
+          case _ =>
+        }
         inv.attr.resOpt match {
           case Some(mi: SAST.ResolvedInfo.Method) if mi.owner.size == 2 && mi.owner(1) == "GUMBO__Library" =>
             val lib = mi.owner(0)
@@ -407,16 +543,16 @@ object GumboRustDataInvExec {
               libType(prm.tipe) match {
                 case Some(t) =>
                   val (b0, _) = fit(a, t, s"the argument ${prm.id.value} of $k", inv.args(i).posOpt)
+                  val dataTypeOpt: Option[String] = b0.enumType match {
+                    case Some(bt) => Some(s"data::${tp.getTypeNameProvider(bt).qualifiedRustName}")
+                    case _ => None()
+                  }
                   val localTypeOpt: Option[String] =
                     if (b0.isLit || failed || isPlace(inv.args(i))) None()
                     else if (b0.kind == "int") Some("i128")
                     else if (b0.kind == "bool") Some("bool")
-                    else if (b0.kind == "enum" || b0.kind == "other") {
-                      b0.enumType match {
-                        case Some(bt) => Some(s"data::${tp.getTypeNameProvider(bt).qualifiedRustName}")
-                        case _ => None()
-                      }
-                    } else None()
+                    else if (b0.kind == "enum" || b0.kind == "other") dataTypeOpt
+                    else None()
                   val b: RV = localTypeOpt match {
                     case Some(lt) =>
                       val local = s"arg__$argLocals"
@@ -488,6 +624,227 @@ object GumboRustDataInvExec {
         return x.text
       }
 
+      @pure def qvarOpt(name: String): Option[RV] = {
+        for (q <- qvars if q._1 == name) {
+          return Some(q._2)
+        }
+        return None()
+      }
+
+      @pure def withGuard(g: SAST.Exp, negated: B, e: SAST.Exp): RV = {
+        val saved = guards
+        guards = guards :+ ((g, negated))
+        val r = render(e)
+        guards = saved
+        return r
+      }
+
+      // The spec text of `e`, as data_inv's predicate states it, for a quantifier's helper: the
+      // invariant's fields on `value`, library calls through data_inv (another crate here), and the
+      // quantified variables in scope, i128 parameters or loop variables there, as ints
+      @pure def spec(e: SAST.Exp): ST = {
+        var substitutions: Map[String, String] = Map.empty[String, String] + "this" ~> "value"
+        rep(root) match {
+          case rt: RecordType =>
+            for (f <- rt.fields.keys) {
+              substitutions = substitutions + f ~> s"value.$f"
+            }
+          case _ =>
+        }
+        val e2: SAST.Exp =
+          if (qvars.isEmpty) e
+          else GumboRustLibraryExec.AsInt(for (q <- qvars) yield q._1).transform_langastExp(e).getOrElse(e)
+        return SlangExpUtil.rewriteExpH(
+          rexp = e2, owner = comp.classifier, optComponent = Some(comp), context = SlangExpUtil.Context.datatype_invariant,
+          substitutions = substitutions, inRequires = F, inEnsures = F, target = SlangExpUtil.TargetLanguage.verus,
+          tp = tp, aadlTypes = types,
+          store = SlangExpUtil.withLibraryPaths(SlangExpUtil.sysProofLibraryPaths, store),
+          reporter = Reporter.create)
+      }
+
+      // the facts a quantifier's helper requires: the guards and ranges that dominate it
+      @pure def facts(): ISZ[ST] = {
+        var ret: ISZ[ST] = ISZ()
+        for (g <- guards) {
+          ret = ret :+ (if (g._2) st"!(${spec(g._1)})" else spec(g._1))
+        }
+        return ret ++ rangeFacts
+      }
+
+      // A quantifier over a range of Z (plan step 9d): a call of a generated helper that loops
+      // over the range, verified equal to the quantifier as data_inv states it.  It takes `value`
+      // and the enclosing quantified variables, and requires (and keeps as loop invariants) the
+      // guards and ranges that dominate the quantifier, which the body's safety may need.  Its
+      // name extends the clause checker's, made unique in the module.
+      @pure def quantRange(q: SAST.Exp.QuantRange): RV = {
+        val pos = q.posOpt
+        if (inlining.nonEmpty) {
+          return fail(pos, "a quantifier in a GUMBO library function an invariant calls")
+        }
+        if (q.fun.params.size != 1 || q.fun.params(0).idOpt.isEmpty) {
+          return fail(pos, "a quantifier without a single named variable")
+        }
+        val bodyExp: SAST.Exp = q.fun.exp match {
+          case se: SAST.Stmt.Expr => se.exp
+          case _ => return fail(pos, "a quantifier whose body is not an expression")
+        }
+        // the variable is a spec `int` in data_inv, and a machine integer elsewhere in its body
+        // (e.g. a library call's argument) would be ill-typed there (Codex's review of step 9)
+        @strictpure def isZ(e: SAST.Exp): B = e.typedOpt match {
+          case Some(t: SAST.Typed.Name) => t.ids == SAST.Typed.zName
+          case _ => F
+        }
+        if (!isZ(q.lo) || !isZ(q.hi)) {
+          return fail(pos, "a quantifier whose range is not over Z (e.g. over a machine integer type)")
+        }
+        val v = q.fun.params(0).idOpt.get.value
+        if (v == "value") {
+          return fail(pos, "a quantified variable named value (the checker's parameter)")
+        }
+        if (qvarOpt(v).nonEmpty) {
+          // its range would be rendered inside its own binder's scope (implementation-plan review V10)
+          return fail(pos, s"a quantified variable $v that has the name of an enclosing one")
+        }
+        val scan = TriggerScan(v)
+        scan.transform_langastExp(bodyExp)
+        if (!scan.found) {
+          return fail(pos, s"a quantifier whose variable $v is not an index nor a library call's argument outside the quantifiers nested in it (Verus needs a trigger)")
+        }
+        val enclosing = qvars
+        val (savedQvars, savedGuards, savedRanges) = (qvars, guards, rangeFacts)
+        // inside the helper, the enclosing quantified variables are parameters (its bounds too are
+        // computed there)
+        qvars = for (x <- enclosing) yield (x._1, x._2(text = st"${x._1}"))
+        val lo = render(q.lo)
+        val hi = render(q.hi)
+        qvars = savedQvars
+        if (failed) {
+          return fail(None(), "")
+        }
+        if (lo.kind != "int" || hi.kind != "int") {
+          return fail(pos, "a quantifier whose bounds are not integers")
+        }
+        val taken: ISZ[String] = (for (x <- qvars) yield x._1) :+ v :+ "value"
+        @pure def fresh(base: String, others: ISZ[String]): String = {
+          var n = base
+          while (ops.ISZOps(taken ++ others).contains(n)) {
+            n = s"${n}_"
+          }
+          return n
+        }
+        val loopVar = fresh(s"q__$v", ISZ())
+        val loName = fresh("q__lo", ISZ(loopVar))
+        val hiName = fresh("q__hi", ISZ(loopVar, loName))
+        val rName = fresh("r", ISZ(loopVar, loName, hiName))
+        // a module-level name no other function has, nor a quantified variable in scope where
+        // the helper is called (a parameter of an enclosing helper would shadow it)
+        val inModule: HashSSet[String] = moduleNames.get(module).get
+        var name = s"${checker}__q$helperCount"
+        while (inModule.contains(name) || ops.ISZOps(taken).contains(name)) {
+          name = s"${name}_"
+        }
+        moduleNames = moduleNames + module ~> (inModule + name)
+        helperCount = helperCount + 1
+        val entryFacts = facts()
+        val loS = spec(q.lo)
+        val hiS = spec(q.hi)
+        val whole = spec(q)
+        val sofar = SAST.Exp.Ident(
+          id = SAST.Id(value = loopVar, attr = SAST.Attr(posOpt = None())),
+          attr = SAST.ResolvedAttr(posOpt = None(), resOpt = None(), typedOpt = q.hi.typedOpt))
+        val partial = spec(q(hi = sofar, hiExact = F))
+        val cmp: String = if (q.hiExact) "<=" else "<"
+        val qHi: Z = if (q.hiExact) hi.hi else hi.hi - 1
+        val qv = RV(text = st"$loopVar", kind = "int", lo = lo.lo, hi = if (qHi < lo.lo) lo.lo else qHi, isLit = F, enumType = None())
+        qvars = (for (x <- enclosing) yield (x._1, x._2(text = st"${x._1}"))) :+ ((v, qv))
+        guards = ISZ()
+        rangeFacts = entryFacts :+ st"$loS <= $v && $v $cmp $hiS"
+        val body = render(bodyExp)
+        qvars = savedQvars
+        guards = savedGuards
+        rangeFacts = savedRanges
+        if (failed) {
+          return fail(None(), "")
+        }
+        if (body.kind != "bool") {
+          return fail(pos, "a quantifier whose body is not a boolean expression")
+        }
+        val params: ISZ[ST] = ISZ[ST](st"value: data::${tp.getTypeNameProvider(rep(root)).qualifiedRustName}") ++
+          (for (x <- enclosing) yield st"${x._1}: i128")
+        val req: Option[ST] =
+          if (entryFacts.isEmpty) None()
+          else Some(
+            st"""
+                |  requires
+                |    ${(entryFacts, ",\n")},""")
+        val factInvs: Option[ST] = if (entryFacts.isEmpty) None() else Some(st"${(entryFacts, ",\n")},")
+        val bodyCheck: ST = if (q.isForall) st"!${body.text}" else body.text
+        val found: String = if (q.isForall) "false" else "true"
+        val notFound: String = if (q.isForall) "true" else "false"
+        val partialInv: ST = if (q.isForall) partial else st"!($partial)"
+        val sig: ST = st"fn $name(${(params, ", ")}) -> ($rName: bool)$req"
+        clauseHelpers = clauseHelpers :+ (
+          if (q.hiExact)
+            st"""// ${if (q.isForall) "forall" else "exists"} in invariant clause $checker, over its range
+                |$sig
+                |  ensures
+                |    $rName == ($whole),
+                |{
+                |  let $loName: i128 = ${lo.text};
+                |  let $hiName: i128 = ${hi.text};
+                |  if $loName > $hiName {
+                |    return $notFound;
+                |  }
+                |  let mut $loopVar: i128 = $loName;
+                |  loop
+                |    invariant
+                |      $factInvs
+                |      $loName == $loS,
+                |      $hiName == $hiS,
+                |      $loName <= $loopVar,
+                |      $loopVar <= $hiName,
+                |      $partialInv,
+                |    decreases $hiName - $loopVar,
+                |  {
+                |    if $bodyCheck {
+                |      return $found;
+                |    }
+                |    if $loopVar == $hiName {
+                |      return $notFound;
+                |    }
+                |    $loopVar = $loopVar + 1i128;
+                |  }
+                |}"""
+          else
+            st"""// ${if (q.isForall) "forall" else "exists"} in invariant clause $checker, over its range
+                |$sig
+                |  ensures
+                |    $rName == ($whole),
+                |{
+                |  let $loName: i128 = ${lo.text};
+                |  let $hiName: i128 = ${hi.text};
+                |  let mut $loopVar: i128 = $loName;
+                |  while $loopVar < $hiName
+                |    invariant
+                |      $factInvs
+                |      $loName == $loS,
+                |      $hiName == $hiS,
+                |      $loName <= $loopVar,
+                |      $loopVar <= $hiName || $loopVar == $loName,
+                |      $partialInv,
+                |    decreases $hiName - $loopVar,
+                |  {
+                |    if $bodyCheck {
+                |      return $found;
+                |    }
+                |    $loopVar = $loopVar + 1i128;
+                |  }
+                |  $notFound
+                |}""")
+        val args: ISZ[ST] = ISZ[ST](st"value") ++ (for (x <- enclosing) yield x._2.text)
+        return RV(text = st"$name(${(args, ", ")})", kind = "bool", lo = 0, hi = 0, isLit = F, enumType = None())
+      }
+
       @pure def binary(b: SAST.Exp.Binary): RV = {
         val op = b.op
         val pos = b.posOpt
@@ -495,7 +852,10 @@ object GumboRustDataInvExec {
           op == SAST.Exp.BinaryOp.Or || op == SAST.Exp.BinaryOp.CondOr ||
           op == SAST.Exp.BinaryOp.Imply || op == SAST.Exp.BinaryOp.CondImply) {
           val l = render(b.left)
-          val r = render(b.right)
+          // the right operand is evaluated only where the left one allows it (plan step 9d: a
+          // quantifier's helper there requires it)
+          val isOr: B = op == SAST.Exp.BinaryOp.Or || op == SAST.Exp.BinaryOp.CondOr
+          val r = withGuard(b.left, isOr, b.right)
           if (l.kind != "bool" || r.kind != "bool") {
             return fail(pos, s"the operator $op on non-boolean operands")
           }
@@ -642,8 +1002,11 @@ object GumboRustDataInvExec {
               for (inv <- gcl.annex.invariants if i < info.clausePredicates.size) {
                 val specName = info.clausePredicates(i)
                 val name = clauseCheckerName(specName)
-                val (body, proofs, ok) = renderClause(t, inv.exp, s"Data invariant ${inv.id} of ${t.name}")
+                val (body, proofs, ok) = renderClause(root = t, exp = inv.exp,
+                  label = s"Data invariant ${inv.id} of ${t.name}", checker = name, module = info.module,
+                  comp = symbolTable.componentMap.get(ISZ(t.name)).get)
                 if (ok) {
+                  items = items ++ clauseHelpers
                   val proofBlock: Option[ST] =
                     if (proofs.isEmpty) None()
                     else Some(
@@ -669,8 +1032,12 @@ object GumboRustDataInvExec {
             case at: ArrayType =>
               val ei = infos.get(rep(at.baseType).name).get
               val n = at.dimensions(0)
+              // The proof needs the elements' D-Inv only as a whole, so its definition is hidden: an
+              // element clause whose trigger's instances make new ones (a[i] <= a[i + 1]) would
+              // otherwise send Z3 into a matching loop (plan step 9d)
               val loop =
-                st"""let mut i: usize = 0;
+                st"""hide(${GumboRustDataInv.crateName}::${ei.module}::${GumboRustDataInv.dInvName(simpleName(ei))});
+                    |let mut i: usize = 0;
                     |while i < $n
                     |  invariant
                     |    0 <= i <= $n,
