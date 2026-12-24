@@ -265,11 +265,12 @@ object GumboRustLibraryExec {
     @pure def aadlTypeOf(t: SAST.Type): Option[AadlType] = {
       t match {
         case tn: SAST.Type.Named =>
-          val n = st"${(for (id <- tn.name.ids) yield id.value, "::")}".render
-          if (types.typeMap.contains(n)) {
-            return Some(tp.getRepresentativeType(types.typeMap.get(n).get))
+          // normalized as elsewhere (an enum may be spelled <Pkg>.<Enum>.Type)
+          val ids: ISZ[String] = for (id <- tn.name.ids) yield id.value
+          types.getTypeByPathOpt(ids) match {
+            case Some(at) => return Some(tp.getRepresentativeType(at))
+            case _ => return None()
           }
-          return None()
         case _ => return None()
       }
     }

@@ -1533,6 +1533,43 @@ Part A design:
      variables in scope render as `(<v> as int)` in spec text. Quantifiers over array elements
      stay unsupported: the spec rendering has none either. Tests: `GumboLibraryTests` 22, new
      codegen-only model `GumboLibrary/sysml-mixed`.
+   **8c implemented 2026-12-23** (plan §2 8c with R11, R12):
+   - **Checkers inline library calls** (R11; `GumboRustDataInvExec.renderClause`). A call of a
+     GUMBO library function in an invariant is rendered as the function's body, its parameters
+     bound to the arguments' checker values (i128 for integers, with their ranges), recursively
+     through the functions it calls. The guards that dominate the call stay in force, so
+     `count == 0 or per(count) <= 100` with `per(x) := 100 / x` verifies. An integer argument or
+     result must fit its machine type, where the spec's cast is the identity; one that may not
+     is a positioned error, as is a recursive library function. A record parameter's fields are
+     selected through its type. `data_inv_exec` still depends only on `data` and `data_inv`.
+   - **Spec methods** (R12): a call of a library spec method calls the developer's checker
+     realization `crate::libraries::<Lib>::<f>__developer_checker(..)`, which `ensures res ==
+     data_inv::libraries::<Lib>::<f>_spec(..)`, in a preserved file
+     `data_inv_exec/src/libraries/<Lib>/<f>.developer_checker.rs` (default body `true`, right only
+     for the default spec), included by an overwritten module per library. Only methods some
+     invariant reaches get one, and only with a boolean result (the default body is `true`). A
+     project whose developer edited `<f>__developer_verus` fails Verus on `data_inv_exec` until the
+     checker realization matches it; nothing is trusted.
+   - **Not in 8c:** quantifiers in checkers, in an invariant or in an inlined body (R11 mentions
+     R9's helpers; the step-5 renderer has no quantifiers at all yet), and the optimization of
+     calling the public library function where its `requires` holds.
+   - **Tests**: `DataInvariantTests` (54 before the review fixes): model `DataInvariants/sysml-libcall` extended (a call
+     inlined through another library function, a library function's own guard and the invariant's
+     guard over an inlined division, a spec method's checker realization); Verus on `data_inv` and
+     `data_inv_exec`, `make test` on a component (the harness runs the checkers), the inlined
+     division without its guard fails ("division by zero"), and the library's own unguarded
+     `per` fails Verus on its crate (8b); new codegen-only model `sysml-libcall-bad` (an argument
+     that may not fit its parameter, a recursive library function: two positioned errors). The
+     test-only reporter that downgraded the checker's call error is gone.
+   - **Codex's implementation review** (`codex-step8c-impl-review.md`: 3 P2, 1 P3;
+     `8/review-fixes-8c.md`): an argument that computes something is evaluated once into a local
+     at the call site (`arg__<n>`), so a product's bound proof stays exec code; library parameter
+     and result types are looked up normalized (`getTypeByPathOpt`, also in 8b's renderer); the
+     invariant's `this` renders as `value` (no model: the SysML frontend doesn't resolve `this`
+     in an invariant). New tests: a product argument, a developer checker realization that doesn't
+     match an edited spec fails Verus until it does, the realization survives a rerun, and
+     `D_Inv_Failure` names a library-calling clause. DataInvariantTests 55/55, GumboLibraryTests
+     22/22, MicrokitTests 39/0/0/4.
 9. Tests and models: `GumboTest/data-invariants` (floats: expect the lint error); Isolette
    (`Temp_i` etc.; run Verus on all components); firewall-simple
    (`StructuredEthernetMessage_i`, enum-only invariant); a SysML model with an indexed

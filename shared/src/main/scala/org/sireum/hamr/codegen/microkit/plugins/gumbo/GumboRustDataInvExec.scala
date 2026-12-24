@@ -34,11 +34,16 @@ import org.sireum.message.{Position, Reporter}
 // clauses are rendered by this file's own translation, not the general exec one: `&` / `|` /
 // implications short-circuit (a guard protects what follows it), integer arithmetic is evaluated
 // in i128 with each subexpression's range computed here, and a product of two non-literals gets a
-// generated nonlinear_arith bound.  What can't be rendered as a checker that is equal to the
-// spec and safe is a positioned codegen error: signed division and remainder (Verus specs
-// divide Euclidean, Rust and Slang truncate), a subexpression that may exceed i128, quantifiers,
-// equality of records or arrays, integer-valued conditionals (whose spec rendering is ill-typed),
-// calls, and anything else this translation doesn't know.
+// generated nonlinear_arith bound.  A call of a GUMBO library function is inlined: its body with
+// its parameters bound to the arguments' values, so the guards that dominate the call stay in
+// force, and an argument or result must fit its machine type, where the spec's cast is the
+// identity (plan step 8c, R11).  A call of a library spec method calls the developer's checker
+// realization, a preserved file under src/libraries/<Lib>/ (R12).  What can't be rendered as a
+// checker that is equal to the spec and safe is a positioned codegen error: signed division and
+// remainder (Verus specs divide Euclidean, Rust and Slang truncate), a subexpression that may
+// exceed i128, quantifiers (also inside an inlined body), equality of records or arrays,
+// integer-valued conditionals (whose spec rendering is ill-typed), recursive library functions,
+// calls of anything else, and anything else this translation doesn't know.
 object GumboRustDataInvExec {
 
   val crateName: String = "data_inv_exec"
@@ -85,7 +90,8 @@ object GumboRustDataInvExec {
                      val hi: Z,
                      // an integer literal
                      val isLit: B,
-                     // for an enum: its type
+                     // for an enum: its type; for "other" (a record or an array): its type, when known
+                     // (plan step 8c: a library function's parameter's fields are selected through it)
                      val enumType: Option[AadlType])
 
   // Generates data_inv_exec for the types data_inv covers (`infos`, in dependency order).
@@ -99,6 +105,16 @@ object GumboRustDataInvExec {
                      reporter: Reporter): ISZ[Resource] = {
 
     var moduleItems: HashSMap[String, ISZ[ST]] = HashSMap.empty
+
+    // the GUMBO library functions, keyed <Lib>::<f>, which a checker inlines (plan step 8c, R11)
+    var libraryMethods: HashSMap[String, org.sireum.hamr.ir.GclMethod] = HashSMap.empty
+    for (lib <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) {
+      for (m <- lib.annex.methods) {
+        libraryMethods = libraryMethods + s"${lib.name(0)}::${m.id}" ~> m
+      }
+    }
+    // the library spec methods a checker calls, through the developer's checker realization (R12)
+    var reachedSpecMethods: HashSMap[String, org.sireum.hamr.ir.GclSpecMethod] = HashSMap.empty
 
     @pure def addItems(module: String, items: ISZ[ST]): Unit = {
       val existing: ISZ[ST] = moduleItems.get(module) match {
@@ -167,6 +183,12 @@ object GumboRustDataInvExec {
     @pure def renderClause(root: AadlType, exp: SAST.Exp, label: String): (ST, ISZ[ST], B) = {
       var proofs: ISZ[ST] = ISZ()
       var failed: B = F
+      // while inlining a library function's body (plan step 8c, R11): its parameters' values,
+      // and the functions being inlined, innermost last
+      var bindings: Map[String, RV] = Map.empty
+      var inlining: ISZ[String] = ISZ()
+      // the locals that hold inlined calls' arguments, numbered across the clause
+      var argLocals: Z = 0
 
       @pure def fail(posOpt: Option[Position], why: String): RV = {
         if (!failed) {
@@ -184,6 +206,24 @@ object GumboRustDataInvExec {
         return RV(text = text, kind = "int", lo = lo, hi = hi, isLit = isLit, enumType = None())
       }
 
+      // a value of AADL type `t`, rendered as `text`
+      @pure def typedRV(text: ST, t: AadlType, posOpt: Option[Position]): RV = {
+        t match {
+          case bt: BaseType =>
+            if (bt.name == "Base_Types::Boolean") {
+              return RV(text = text, kind = "bool", lo = 0, hi = 0, isLit = F, enumType = None())
+            }
+            GumboRustWitness.intRange(bt.name) match {
+              case Some((lo, hi)) => return intRV(st"($text as i128)", lo, hi, F, posOpt)
+              case _ => return fail(posOpt, s"a value of type ${bt.name}")
+            }
+          case et: EnumType =>
+            return RV(text = text, kind = "enum", lo = 0, hi = 0, isLit = F, enumType = Some(et))
+          case ot =>
+            return RV(text = text, kind = "other", lo = 0, hi = 0, isLit = F, enumType = Some(ot))
+        }
+      }
+
       @strictpure def minOf(xs: ISZ[Z]): Z = ops.ISZOps(xs).foldLeft((m: Z, x: Z) => if (x < m) x else m, xs(0))
 
       @strictpure def maxOf(xs: ISZ[Z]): Z = ops.ISZOps(xs).foldLeft((m: Z, x: Z) => if (x > m) x else m, xs(0))
@@ -199,26 +239,23 @@ object GumboRustDataInvExec {
         e match {
           case l: SAST.Exp.LitB =>
             return RV(text = st"${if (l.value) "true" else "false"}", kind = "bool", lo = 0, hi = 0, isLit = F, enumType = None())
-          case _ =>
-        }
-        pathOf(root, e) match {
-          case Some(p) =>
-            val text = st"value.${(p, ".")}"
-            typeOfPath(root, p).get match {
-              case bt: BaseType =>
-                if (bt.name == "Base_Types::Boolean") {
-                  return RV(text = text, kind = "bool", lo = 0, hi = 0, isLit = F, enumType = None())
-                }
-                GumboRustWitness.intRange(bt.name) match {
-                  case Some((lo, hi)) => return intRV(st"($text as i128)", lo, hi, F, e.posOpt)
-                  case _ => return fail(e.posOpt, s"a field of type ${bt.name}")
-                }
-              case et: EnumType =>
-                return RV(text = text, kind = "enum", lo = 0, hi = 0, isLit = F, enumType = Some(et))
-              case _ =>
-                return RV(text = text, kind = "other", lo = 0, hi = 0, isLit = F, enumType = None())
+          case _: SAST.Exp.This if inlining.isEmpty =>
+            // the invariant's whole value, e.g. an argument of a library function (implementation review)
+            return typedRV(st"value", root, e.posOpt)
+          case id: SAST.Exp.Ident if inlining.nonEmpty =>
+            // a parameter of the library function being inlined
+            id.attr.resOpt match {
+              case Some(_: SAST.ResolvedInfo.LocalVar) if bindings.contains(id.id.value) => return bindings.get(id.id.value).get
+              case _ => return fail(e.posOpt, s"the reference ${e.prettyST.render}")
             }
           case _ =>
+        }
+        // the invariant's own fields (a library function's body sees only its parameters)
+        if (inlining.isEmpty) {
+          pathOf(root, e) match {
+            case Some(p) => return typedRV(st"value.${(p, ".")}", typeOfPath(root, p).get, e.posOpt)
+            case _ =>
+          }
         }
         e match {
           case sel: SAST.Exp.Select =>
@@ -226,6 +263,17 @@ object GumboRustDataInvExec {
               case Some(ee: SAST.ResolvedInfo.EnumElement) =>
                 // rendered against the enum type of the other side of the comparison
                 return RV(text = st"${ee.name}", kind = "enumLit", lo = 0, hi = 0, isLit = F, enumType = None())
+              case Some(_: SAST.ResolvedInfo.Var) if sel.receiverOpt.nonEmpty && inlining.nonEmpty =>
+                // a field of a record-typed parameter of the library function being inlined
+                val r = render(sel.receiverOpt.get)
+                r.enumType match {
+                  case Some(rt: RecordType) if r.kind == "other" =>
+                    rt.fields.get(sel.id.value) match {
+                      case Some(ft) => return typedRV(st"${r.text}.${sel.id.value}", rep(ft), e.posOpt)
+                      case _ =>
+                    }
+                  case _ =>
+                }
               case _ =>
             }
             return fail(e.posOpt, s"the expression ${e.prettyST.render}")
@@ -255,9 +303,178 @@ object GumboRustDataInvExec {
           case _: SAST.Exp.QuantRange => return fail(e.posOpt, "a quantifier")
           case _: SAST.Exp.QuantEach => return fail(e.posOpt, "a quantifier")
           case _: SAST.Exp.QuantType => return fail(e.posOpt, "a quantifier")
-          case _: SAST.Exp.Invoke => return fail(e.posOpt, "a call")
+          case inv: SAST.Exp.Invoke => return invoke(inv)
           case _: SAST.Exp.InvokeNamed => return fail(e.posOpt, "a call")
           case _ => return fail(e.posOpt, s"the expression ${e.prettyST.render}")
+        }
+      }
+
+      // the AADL type of a library function's parameter or result
+      @pure def libType(t: SAST.Type): Option[AadlType] = {
+        t match {
+          case tn: SAST.Type.Named =>
+            // normalized as elsewhere (an enum may be spelled <Pkg>.<Enum>.Type; implementation review)
+            val ids: ISZ[String] = for (id <- tn.name.ids) yield id.value
+            types.getTypeByPathOpt(ids) match {
+              case Some(at) => return Some(rep(at))
+              case _ => return None()
+            }
+          case _ => return None()
+        }
+      }
+
+      // `v` as a value of type `t`, which the spec casts it to (a call's argument or result): an
+      // integer must fit `t`, where the spec's cast is the identity and the checker's i128 value
+      // the spec's.  Also its text in `t`'s machine type, for a call of an executable function
+      @pure def fit(v: RV, t: AadlType, what: String, posOpt: Option[Position]): (RV, ST) = {
+        t match {
+          case bt: BaseType if bt.name == "Base_Types::Boolean" =>
+            if (v.kind != "bool") {
+              return (fail(posOpt, s"$what is not a boolean"), st"")
+            }
+            return (v, v.text)
+          case bt: BaseType =>
+            GumboRustWitness.intRange(bt.name) match {
+              case Some((lo, hi)) =>
+                if (v.kind != "int") {
+                  return (fail(posOpt, s"$what is not an integer"), st"")
+                }
+                if (v.lo < lo || v.hi > hi) {
+                  return (fail(posOpt, s"$what may not fit its type ${bt.name} (the spec would cast it)"), st"")
+                }
+                return (v, st"((${v.text}) as ${tp.getTypeNameProvider(bt).qualifiedRustName})")
+              case _ => return (fail(posOpt, s"$what is of type ${bt.name}"), st"")
+            }
+          case et: EnumType =>
+            if (v.kind == "enumLit") {
+              val lit = st"data::${tp.getTypeNameProvider(et).qualifiedRustName}::${v.text}"
+              return (v(text = lit, kind = "enum", enumType = Some(et)), lit)
+            }
+            if (v.kind != "enum") {
+              return (fail(posOpt, s"$what is not an enum value"), st"")
+            }
+            return (v, v.text)
+          case _ =>
+            if (v.kind != "other") {
+              return (fail(posOpt, s"$what is not a record or an array"), st"")
+            }
+            return (v(enumType = Some(t)), v.text)
+        }
+      }
+
+      // a variable, `this` or a field of one: substituted as it is (it holds no computation)
+      @pure def isPlace(e: SAST.Exp): B = {
+        e match {
+          case _: SAST.Exp.Ident => return T
+          case _: SAST.Exp.This => return T
+          case sel: SAST.Exp.Select =>
+            sel.receiverOpt match {
+              case Some(r) => return isPlace(r)
+              case _ => return T
+            }
+          case _ => return F
+        }
+      }
+
+      // A call of a GUMBO library function (plan step 8c): a function with a body is inlined, its
+      // parameters bound to the arguments' values, so the guards that dominate the call stay in
+      // force (R11); a spec method calls the developer's checker realization (R12)
+      @pure def invoke(inv: SAST.Exp.Invoke): RV = {
+        val pos = inv.posOpt
+        inv.attr.resOpt match {
+          case Some(mi: SAST.ResolvedInfo.Method) if mi.owner.size == 2 && mi.owner(1) == "GUMBO__Library" =>
+            val lib = mi.owner(0)
+            val k = s"$lib::${mi.id}"
+            if (libraryMethods.get(k).isEmpty) {
+              return fail(pos, s"a call of $k, which is not a GUMBO library function of the model")
+            }
+            val m = libraryMethods.get(k).get
+            if (ops.ISZOps(inlining).contains(k)) {
+              return fail(pos, s"a call of the recursive library function $k")
+            }
+            if (m.sig.params.size != inv.args.size) {
+              return fail(pos, s"the call ${inv.prettyST.render}")
+            }
+            // each argument is evaluated once, into a local at the call site, inside the guards that
+            // dominate the call: substituting its text could copy a product's proof block into a
+            // spec position, which Verus rejects (implementation review)
+            var bound: Map[String, RV] = Map.empty
+            var execArgs: ISZ[ST] = ISZ()
+            var lets: ISZ[ST] = ISZ()
+            for (i <- 0 until m.sig.params.size) {
+              val prm = m.sig.params(i)
+              val a = render(inv.args(i))
+              libType(prm.tipe) match {
+                case Some(t) =>
+                  val (b0, _) = fit(a, t, s"the argument ${prm.id.value} of $k", inv.args(i).posOpt)
+                  val localTypeOpt: Option[String] =
+                    if (b0.isLit || failed || isPlace(inv.args(i))) None()
+                    else if (b0.kind == "int") Some("i128")
+                    else if (b0.kind == "bool") Some("bool")
+                    else if (b0.kind == "enum" || b0.kind == "other") {
+                      b0.enumType match {
+                        case Some(bt) => Some(s"data::${tp.getTypeNameProvider(bt).qualifiedRustName}")
+                        case _ => None()
+                      }
+                    } else None()
+                  val b: RV = localTypeOpt match {
+                    case Some(lt) =>
+                      val local = s"arg__$argLocals"
+                      argLocals = argLocals + 1
+                      lets = lets :+ st"let $local: $lt = ${b0.text};"
+                      b0(text = st"$local")
+                    case _ => b0
+                  }
+                  val (_, text) = fit(b, t, s"the argument ${prm.id.value} of $k", inv.args(i).posOpt)
+                  bound = bound + prm.id.value ~> b
+                  execArgs = execArgs :+ text
+                case _ => return fail(pos, s"the type of the parameter ${prm.id.value} of $k")
+              }
+            }
+            @pure def withLets(v: RV): RV = {
+              if (lets.isEmpty) {
+                return v
+              }
+              return v(text = st"({ ${(lets, " ")} ${v.text} })")
+            }
+            if (failed) {
+              return fail(None(), "")
+            }
+            val rt: AadlType = libType(m.sig.returnType) match {
+              case Some(t) => t
+              case _ => return fail(pos, s"the result type of $k")
+            }
+            m match {
+              case bm: org.sireum.hamr.ir.GclBodyMethod =>
+                val body: SAST.Exp = bm.method.bodyOpt match {
+                  case Some(b) if b.stmts.size == 1 =>
+                    b.stmts(0) match {
+                      case r: SAST.Stmt.Return if r.expOpt.nonEmpty => r.expOpt.get
+                      case _ => return fail(pos, s"the body of $k")
+                    }
+                  case _ => return fail(pos, s"the body of $k")
+                }
+                val (savedBindings, savedInlining) = (bindings, inlining)
+                bindings = bound
+                inlining = inlining :+ k
+                val v = render(body)
+                bindings = savedBindings
+                inlining = savedInlining
+                if (failed) {
+                  return fail(None(), "")
+                }
+                return withLets(fit(v, rt, s"the result of $k", pos)._1)
+              case sm: org.sireum.hamr.ir.GclSpecMethod =>
+                rt match {
+                  case bt: BaseType if bt.name == "Base_Types::Boolean" =>
+                  case _ => return fail(pos, s"a call of the spec function $k, whose result is not a boolean")
+                }
+                reachedSpecMethods = reachedSpecMethods + k ~> sm
+                return withLets(RV(text = st"crate::libraries::$lib::${mi.id}__developer_checker(${(execArgs, ", ")})",
+                  kind = "bool", lo = 0, hi = 0, isLit = F, enumType = None()))
+              case _ => return fail(pos, s"the call ${inv.prettyST.render}")
+            }
+          case _ => return fail(pos, "a call of anything but a GUMBO library function")
         }
       }
 
@@ -533,6 +750,78 @@ object GumboRustDataInvExec {
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/${m._1}.rs", content, T)
     }
 
+    // The developer's checker realizations of the library spec methods a checker calls (plan step
+    // 8c, R12): preserved files, included by an overwritten module per library
+    var libsReached: HashSMap[String, ISZ[String]] = HashSMap.empty // library -> its methods' files
+    for (e <- reachedSpecMethods.entries) {
+      val lib = ops.StringOps(e._1).substring(0, ops.StringOps(e._1).indexOf(':'))
+      val sm = e._2
+      val f = sm.id
+      var params: ISZ[ST] = ISZ()
+      var args: ISZ[String] = ISZ()
+      for (prm <- sm.sig.params) {
+        val ids: ISZ[String] = for (id <- prm.tipe.asInstanceOf[SAST.Type.Named].name.ids) yield id.value
+        val t = rep(types.getTypeByPathOpt(ids).get)
+        params = params :+ st"${prm.id.value}: ${tp.getTypeNameProvider(t).qualifiedRustName}"
+        args = args :+ prm.id.value
+      }
+      var resName: String = "res"
+      while (ops.ISZOps(args).contains(resName)) {
+        resName = s"${resName}_"
+      }
+      val file = s"${f}.developer_checker.rs"
+      resources = resources :+ ResourceUtil.createResourceH(
+        path = s"$rootDir/src/${GumboRustDataInv.librariesModule}/$lib/$file",
+        content =
+          st"""${CommentTemplate.safeToEditComment_slash}
+              |
+              |// The developer's executable realization of the GUMBO spec function $lib::$f for the
+              |// data-invariant checkers, which call it where an invariant calls $f.  Verus checks that
+              |// it equals the spec (data_inv's ${f}__developer_verus) and is safe on any value.
+              |// Written once, never overwritten.
+              |
+              |verus! {
+              |
+              |  pub fn ${f}__developer_checker(${(params, ", ")}) -> ($resName: bool)
+              |    ensures
+              |      $resName == ${GumboRustDataInv.libraryModulePath(lib)}::${f}_spec(${(args, ", ")}),
+              |  {
+              |    // This default is right only while ${f}__developer_verus is the default `true`:
+              |    // realize the spec you wrote there here too
+              |    true
+              |  }
+              |
+              |}
+              |""",
+        overwrite = F, isDatatype = T)
+      val sofar: ISZ[String] = libsReached.get(lib) match {
+        case Some(fs) => fs
+        case _ => ISZ[String]()
+      }
+      libsReached = libsReached + lib ~> (sofar :+ file)
+    }
+    for (e <- libsReached.entries) {
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/${GumboRustDataInv.librariesModule}/${e._1}.rs",
+        st"""${CommentTemplate.doNotEditComment_slash}
+            |
+            |// The developer's checker realizations of the GUMBO library ${e._1}'s spec functions
+            |
+            |use vstd::prelude::*;
+            |use data::*;
+            |
+            |${(for (f <- e._2) yield st"""include!("${e._1}/$f");""", "\n")}
+            |""", T)
+    }
+    if (libsReached.nonEmpty) {
+      resources = resources :+ ResourceUtil.createResource(s"$rootDir/src/${GumboRustDataInv.librariesModule}.rs",
+        st"""${CommentTemplate.doNotEditComment_slash}
+            |
+            |${(for (l <- libsReached.keys) yield st"pub mod $l;", "\n")}
+            |""", T)
+    }
+    val rootMods: ISZ[ST] = (for (m <- moduleItems.keys) yield st"pub mod $m;") ++
+      (if (libsReached.isEmpty) ISZ[ST]() else ISZ[ST](st"pub mod ${GumboRustDataInv.librariesModule};"))
+
     // the crate root declares the failure types next to the package modules
     for (m <- moduleItems.keys if m == failureTypeName || m == failureKindTypeName) {
       reporter.error(None(), MicrokitCodegen.toolName,
@@ -552,7 +841,7 @@ object GumboRustDataInvExec {
             |
             |use vstd::prelude::*;
             |
-            |${(for (m <- moduleItems.keys) yield st"pub mod $m;", "\n")}
+            |${(rootMods, "\n")}
             |
             |verus! {
             |
