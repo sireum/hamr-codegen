@@ -111,7 +111,8 @@ object Ros2Codegen {
           val gumbox: Ros2GumboxC.Pkg =
             if (options.strictAadlMode)
               Ros2GumboxC.generate(pkgName = Generator.genCppPackageName(modelName), threads = ros2Threads,
-                symbolTable = symbolTable, aadlTypes = aadlTypes, store = store, maxStringSize = options.maxStringSize,
+                symbolTable = symbolTable, aadlTypes = aadlTypes, datatypeMap = datatypeMap, store = store,
+                maxStringSize = options.maxStringSize,
                 reporter = reporter)
             else Ros2GumboxC.empty
           files = Generator.genCppNodePkg(modelName = modelName, threadComponents = ros2Threads,
@@ -411,28 +412,8 @@ object Ros2Codegen {
     return str
   }
 
-  def formatFieldName(name: String): String = {
-    var str = ops.StringOps(name).substring(ops.StringOps(name).lastIndexOf(':') + 1, name.size)
-    str = ops.StringOps(str).replaceAllLiterally(".", "_")
-
-    var char: C = 'A'
-    while (char <= 'Z') {
-      var index = ops.StringOps(str).indexOf(char)
-      while (index != -1) {
-        str = s"${ops.StringOps(str).substring(0, index)}_${char + '\u0020'}${ops.StringOps(str).substring(index + 1, str.size)}"
-        index = ops.StringOps(str).indexOf(char)
-      }
-      char = char + '\u0001'
-    }
-
-    if (ops.StringOps(str).startsWith("_")) {
-      str = ops.StringOps(str).substring(1, str.size)
-    }
-
-    str = ops.StringOps(str).replaceAllLiterally("__", "_")
-
-    return str
-  }
+  // a message field's name from a model field's (or an enum message's from its type's): RosUtil.rosFieldName
+  @strictpure def formatFieldName(name: String): String = RosUtil.rosFieldName(name)
 
   def getModelName(symbolTable: SymbolTable): String = {
 

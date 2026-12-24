@@ -7,7 +7,7 @@ import org.sireum.hamr.codegen.common.containers.Marker
 import org.sireum.hamr.codegen.common.gumboc.{GumboCDesc, GumboCGen, GumboCTypes}
 import org.sireum.hamr.codegen.common.symbols.{AadlThread, SymbolTable}
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
-import org.sireum.hamr.codegen.common.types.AadlTypes
+import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes}
 import org.sireum.message.Reporter
 
 /** The C GUMBOX in the ROS 2 C++ node package (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md, M3-e):
@@ -15,7 +15,8 @@ import org.sireum.message.Reporter
   * `src/gumbox/` (regenerated), built as the static library `<pkg>_gumbox` inside `if(BUILD_TESTING)`, and per
   * such node the generated property test `test/<node>_gumbox_test.cpp`, built as `<node>_gumbox_test` with
   * RapidCheck (the pinned commit's archive, hash-checked; `FETCHCONTENT_SOURCE_DIR_RAPIDCHECK` for an offline
-  * build) and the C++ support header `hamr_rc_compat.hpp`.
+  * build) and the C++ support header `hamr_rc_compat.hpp`; the ROS adapters of the containers' types,
+  * `hamr_gumbox_ros_adapters.hpp` (Ros2GumboxAdapters).
   *
   * P and PS forms: the C containers are the PS form (milestone 1). A P-form trial runs on a freshly
   * initialized node, so its vector is recorded as a PS container whose pre-state is the state the trial
@@ -61,9 +62,11 @@ object Ros2GumboxC {
     * of them has contracts the C GUMBOX checks (then only the run's warnings are reported). The C GUMBOX's
     * errors (a contract it cannot translate yet, a name clash) are reported as **warnings**: the thread they
     * concern gets no C GUMBOX and no property test, and the node package is generated all the same (an error
-    * would stop the whole ROS 2 generation of a model arsit accepts). */
+    * would stop the whole ROS 2 generation of a model arsit accepts). `datatypeMap` holds the ROS messages of the
+    * model's types (Ros2Codegen's), which the adapters convert from and to; a type without an adapter is reported
+    * as a warning. */
   def generate(pkgName: String, threads: ISZ[AadlThread], symbolTable: SymbolTable, aadlTypes: AadlTypes,
-               store: Store, maxStringSize: Z, reporter: Reporter): Pkg = {
+               datatypeMap: Map[AadlType, Ros2Datatype], store: Store, maxStringSize: Z, reporter: Reporter): Pkg = {
     if (threads.isEmpty) {
       return empty
     }
@@ -185,6 +188,14 @@ object Ros2GumboxC {
       }
     }
 
+    // the ROS adapters of the containers' types
+    val adapters = Ros2GumboxAdapters.generate(pkgName = pkgName, threads = f.threads, datatypeMap = datatypeMap)
+    header(Ros2GumboxAdapters.headerName, adapters.header)
+    for (u <- adapters.unsupported) {
+      reporter.warn(None(), toolName,
+        s"The C GUMBOX's type ${u._1} has no ROS adapter: ${u._2}; the property tests of the nodes using it cannot convert its values")
+    }
+
     // the nodes, and their generated property tests
     var nodes = ISZ[Node]()
     for (tf <- f.threads) {
@@ -215,7 +226,7 @@ object Ros2GumboxC {
   }
 
   /** `test/<node>_gumbox_test.cpp` (regenerated): for now the build of the property test binary only -- the C
-    * GUMBOX library, RapidCheck through hamr_rc_compat.hpp, and the node's test API in one gtest -- until the
+    * GUMBOX library, RapidCheck through hamr_rc_compat.hpp, the ROS adapters and the node's test API in one gtest -- until the
     * harness (milestone 3, pieces 3e and 3f) generates the properties here. */
   @pure def genPropertyTest(pkgName: String, n: Node): ST = {
     val ns = GumboCTypes.mangle(n.path)
@@ -223,13 +234,14 @@ object Ros2GumboxC {
                |// doc/CppPythonTestingAndMonitoring-design.md.
                |// ${CommentTemplate.doNotEditComment}
                |// This version checks the build: the C GUMBOX library (${pkgName}_gumbox), RapidCheck through
-               |// $rcCompatHeader and the node's test API in one test binary; the properties come with the harness.
+               |// $rcCompatHeader, the ROS adapters and the node's test API in one test binary; the properties come with the harness.
                |#include <gtest/gtest.h>
                |
                |#include <type_traits>
                |
                |#include "$rcCompatHeader"
                |#include "${n.prefix}_gumbox.hpp"
+               |#include "${Ros2GumboxAdapters.headerName}"
                |#include "$pkgName/test/${n.nodeName}_test_api.hpp"
                |
                |namespace gx = hamr::gumbox::$ns;

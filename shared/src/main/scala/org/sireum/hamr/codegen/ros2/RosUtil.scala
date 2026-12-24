@@ -35,6 +35,33 @@ import org.sireum.message.{Position, Reporter}
 
 object RosUtil {
 
+  /** A message field's name from a model field's name (and an enum message's field from its type's name): the last
+    * `::` segment, `.` to `_`, each upper-case letter to `_` and its lower case (camelCase to snake_case), no
+    * leading `_`, no `__` (Ros2Codegen's messages; the C GUMBOX adapters read the same fields). */
+  @pure def rosFieldName(name: String): String = {
+    var str = ops.StringOps(name).substring(ops.StringOps(name).lastIndexOf(':') + 1, name.size)
+    str = ops.StringOps(str).replaceAllLiterally(".", "_")
+
+    var char: C = 'A'
+    while (char <= 'Z') {
+      var index = ops.StringOps(str).indexOf(char)
+      while (index != -1) {
+        str = s"${ops.StringOps(str).substring(0, index)}_${char + '\u0020'}${ops.StringOps(str).substring(index + 1, str.size)}"
+        index = ops.StringOps(str).indexOf(char)
+      }
+      char = char + '\u0001'
+    }
+
+    if (ops.StringOps(str).startsWith("_")) {
+      str = ops.StringOps(str).substring(1, str.size)
+    }
+
+    str = ops.StringOps(str).replaceAllLiterally("__", "_")
+
+    return str
+  }
+
+
   // Python's hard keywords (3.12).  Soft keywords (match, case, type, _) can be identifiers.
   val pythonKeywords: ISZ[String] = ISZ("False", "None", "True", "and", "as", "assert", "async", "await",
     "break", "class", "continue", "def", "del", "elif", "else", "except", "finally", "for", "from",
