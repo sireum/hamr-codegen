@@ -1,6 +1,6 @@
 # Robust parsers, Phase 3: Rust integration (plan and compatibility matrix)
 
-Status (2026-12-19): **Phase 3 is done**: criteria 5 and 7 for Rust are met, the Codex review is fixed, and the work is committed (codegen `8b0962d5`, test `8b2fc688`). The old reader stays the default until Phase 9. Nothing in Phase 3 is implemented. The compatibility matrix
+Status (2026-12-19): **Phase 3 is done**: criteria 5 and 7 for Rust are met, the Codex review is fixed, and the work is committed (codegen `8b0962d5`, test `8b2fc688`). The old reader stayed the default until Phase 9: since the Rust switch-over (2026-12-23, `RobustParsers-phase9-rust-plan.md`), the robust reader is the only one; the old scanner, the selector (D4), and the report's note are deleted, and the old scanner's results are frozen as the parity baseline. Nothing in Phase 3 is implemented. The compatibility matrix
 below must be reviewed and its open decisions settled before any adapter or reporter code is written
 (requirements §8 step 2, §11).
 
@@ -135,6 +135,8 @@ they are not compared.
     native `sireum` and OSATE's child JVM need no launcher change); the property wins when both are set; an unknown value
     gives a warning and the old reader. The default is `legacy`. The report's tool section records which parser produced
     it. Later consumers get their own property (`…parsers.c`, `…parsers.aadl`, `…parsers.msd`).
+  - **Deleted (Phase 9, 2026-12-23)** with the old reader and the note (`RobustParsers-phase9-rust-plan.md`, DR2, DR3);
+    a leftover setting is ignored.
 
 ## Guarded-lookup policy (§8 step 3)
 

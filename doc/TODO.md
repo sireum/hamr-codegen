@@ -587,4 +587,7 @@ line 83 (offset 2962), and `logging.rs`'s `init_logging` at line 24 instead of 3
 of 51,120 matched functions skewed this way. Not investigated further: the report's source links
 for those functions are wrong today, and the robust parser replaces the scanner (§8); the
 compatibility matrix (§8) must not reproduce this.
+Fixed on 2026-12-23 by the Phase 9 switch-over (`RobustParsers-phase9-rust-plan.md`): the reporter
+reads Rust only with the robust parser, whose projection gives the legacy extents from the parser's
+own spans (Phase 3 matrix, D1 (a)), so these positions are now correct; the old scanner is deleted.
 

@@ -76,7 +76,7 @@ object RustLegacyProjection {
   @datatype class Projector(val idx: RustIndex, val uriOpt: Option[String], val userModifable: B) {
 
     /** whether the old scanner reads the keyword whose token starts at `offset` and ends at `end`: white space (or the
-      * start of the file) before it, and white space or a comment after it (`RustParser.isH`) */
+      * start of the file) before it, and white space or a comment after it (the deleted `RustParser.isH`) */
     @pure def isLegacyKeyword(offset: Z, end: Z): B = {
       val cis = idx.source.cis
       val before = offset == 0 || cis(offset - 1).isWhitespace
@@ -323,7 +323,7 @@ object RustLegacyProjection {
       return (methods, constants)
     }
 
-    /** A field as the old scanner extends it (`RustParser.scanToChar` with `,` and the line end): from its visibility (or
+    /** A field as the old scanner extends it (the deleted `RustParser.scanToChar` with `,` and the line end): from its visibility (or
       * name) to the first `,` or line end after its name, skipping block comments and running a line comment to its end,
       * with a length that stops one character before that. */
     @pure def field(f: org.sireum.hamr.codegen.common.parsers.rust.RustField): RustField = {
