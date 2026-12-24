@@ -484,7 +484,7 @@ import org.sireum.message.Reporter
             cCodeContributions.cBridge_EntrypointMethodSignatures :+
             st"void ${cUserNotifyMethodName}(microkit_channel channel)",
         cUser_MethodDefaultImpls = st"""void $initializeMethodName(void) {
-                                       |  printf("%s: $initializeMethodName invoked\n", microkit_name);
+                                       |  ${(CComponentPlugin.initializeStubBody(t, initializeMethodName, !isRustic && !isVM, localStore), "\n")}
                                        |}""" +: cCodeContributions.cUser_MethodDefaultImpls
       )
 

@@ -17,6 +17,7 @@ import org.sireum.hamr.codegen.microkit.plugins.rust.component.CRustComponentPlu
 import org.sireum.hamr.codegen.microkit.plugins.rust.testing.CRustTestingPlugin
 import org.sireum.hamr.codegen.microkit.plugins.rust.types.{CRustTypePlugin, CRustTypeProvider}
 import org.sireum.hamr.codegen.microkit.plugins.{MicrokitFinalizePlugin, MicrokitInitPlugin, MicrokitPlugin, StoreUtil}
+import org.sireum.hamr.codegen.microkit.types.MicrokitTypeUtil
 import org.sireum.hamr.codegen.microkit.util.{MakefileTarget, MakefileUtil, MicrokitUtil, RustUtil}
 import org.sireum.hamr.codegen.microkit.{MicrokitCodegen, rust => RAST}
 import org.sireum.hamr.ir._
@@ -1057,8 +1058,10 @@ object GumboRustPlugin {
 
   // The generated initialize stub's puts (O3): for each application output data port, a put of
   // the value a GUMBO initialize guarantee fixes -- a conjunct `api.<p> == <e>` (either way
-  // round) whose <e> mentions no port or state variable -- else a TODO.  These are only stub
-  // lines: the body is written once, into the developer's file (decided 2026-12-18).
+  // round) whose <e> mentions no port or state variable -- else a put of the port type's default
+  // (its witness, for a type with a D-Inv, after the witness lemma) under a TODO to choose the
+  // value.  These are only stub lines: the body is written once, into the developer's file
+  // (decided 2026-12-18; the default instead of a bare TODO decided 2026-12-24).
   @pure def initializeStubPuts(thread: AadlThread,
                                guarantees: ISZ[GclGuarantee],
                                types: AadlTypes,
@@ -1159,7 +1162,16 @@ object GumboRustPlugin {
         case Some((id, v)) =>
           items = items :+ RAST.BodyItemST(st"api.put_${p.identifier}($v); // initial value from GUMBO guarantee $id")
         case _ =>
-          items = items :+ RAST.BodyItemST(st"// TODO: put an initial value on output data port ${p.identifier}")
+          val portType = MicrokitTypeUtil.getPortType(p)
+          val lemma: ISZ[ST] = GumboRustDInvContracts.dInvOf(portType, tp, store) match {
+            case Some(info) =>
+              ISZ(st"proof { ${GumboRustDInvContracts.path(info, GumboRustDataInv.witnessLemmaName(GumboRustDInvContracts.simpleName(info)))}(); }")
+            case _ => ISZ()
+          }
+          val lines: ISZ[ST] =
+            ISZ[ST](st"// TODO: the type's default, not an initial value from the model: choose the initial value of output data port ${p.identifier}") ++
+              lemma :+ st"api.put_${p.identifier}(${MicrokitTypeUtil.getCRustTypeDefaultValue(portType, tp)});"
+          items = items :+ RAST.BodyItemST(st"${(lines, "\n")}")
       }
     }
     return items

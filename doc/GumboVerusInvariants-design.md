@@ -802,28 +802,52 @@ hold:
         application ports.
       - It would only detect a missing put at boot, not prove the rule.
   - **Generated `initialize` stubs. DECIDED 2026-12-18: puts from GUMBO initial values, a TODO
-    otherwise.** Today the C stub only prints and the Rust stub only logs, so every newly
-    generated component with an output data port fails the rule (Rust components fail Verus).
-    - Rejected: a default put in every stub (the Q3 witness for Rust, zero for C, with a TODO).
-      Codex (P2): it lets a developer who never chose an initial value pass O3; the witness
-      satisfies D-Inv but not necessarily `I_Guar` or the intended initial state, and a C zero
-      not even D-Inv. Example: the C structs/arrays producer's `initialize` is empty
-      (`producer_producer_user.c` ~5).
+    otherwise. REVISED 2026-12-24 (user): a default put under that TODO, for Rust and C.**
+    Before, the C stub only printed and the Rust stub only logged, so every newly generated
+    component with an output data port failed the rule (Rust components failed Verus).
+    - **Now** every application output data port of a newly generated stub is put: the GUMBO
+      initial value where a guarantee fixes one (below), else the port type's default under
+      `// TODO: the type's default, not an initial value from the model: choose the initial
+      value of output data port <p>`.
+      - Rust (`GumboRustPlugin.initializeStubPuts`, Verus components): the type's default
+        (`MicrokitTypeUtil.getCRustTypeDefaultValue`): for a type with a D-Inv, its witness
+        (`<T>::default()`, `<A>_default()` for an array), after
+        `proof { data_inv::<mod>::lemma_<T>_witness_inv(); }`, so the setter's D-Inv `requires`
+        holds. Components without Verus are fully generated (monitors) and keep their bodies.
+      - C (`CComponentPlugin.initializeStubBody`, both schedulers): zero for every port, since
+        C has no GUMBO initial values yet (the TODO says zero), each in a block of its own:
+        `{ static const <T> value = {0}; put_<p>(&value); }`. Static, because a port's value may
+        not fit the thread's stack (Microkit's default is 8 KiB; a 64 KiB array would fault
+        before the barrier); a block, because a function-level name could hide a C type another
+        port needs (e.g. a type `init_p`; Codex's review). Not for a Rust component's C user
+        file (it isn't built) nor a VM's (`VmUser`; the linter rejects VM components with output
+        data ports).
+      - Tests: DataInvariantTests on `DataInvariants/sysml-stubs` (C under both schedulers,
+        compiled; Rust: array and cross-package witnesses, a GUMBO-fixed port, an excluded event
+        data port, and a default an integration guarantee rejects, which Verus reports until a
+        value is chosen).
+    - Codex's objection to it (P2, 2026-12-18) still holds in part: a developer who never chose
+      an initial value passes O3. What remains caught: a default that breaks a port's `I_Guar`
+      or an `initialize` guarantee fails Verus; a C zero may break D-Inv, which C doesn't check
+      yet. The TODO marks every default. Example of the old gap: the C structs/arrays
+      producer's `initialize` was empty (`producer_producer_user.c` ~5).
     - **Where the initial values come from.** HAMR has
       no initial-value property for ports today (no `Initial_Value` in the AADL, SysML or codegen
       sources). The model already states initial values in GUMBO `initialize` guarantees,
       e.g. Isolette's `REQ_MMM_1`: `monitor_mode == Monitor_Mode.Init_Monitor_Mode`, and
       `REQ_MA_1`: `alarm_control == On_Off.Off & lastCmd == On_Off.Off`.
-      - Split each `initialize` guarantee at `&`. A conjunct of the form
+      - Rust only, so far (a C stub puts zero; see above). Split each `initialize` guarantee at
+        `&`. A conjunct of the form
         `<out data port> == <expression without ports or state variables>` gives that port's
         initial value, and the stub gets `api.put_<p>(<expression>)`, translated the way GUMBO
-        expressions already are for Rust (and later C).
+        expressions already are for Rust (C later).
       - Implemented in step 0c, for executable values only: literals, names (enum elements,
         constants), selects of them, operators other than implication, and `if`. Calls
         (component GUMBO functions are spec-only), quantifiers and implications (rendered as
         Verus macros) get a TODO instead (Codex 0c review, P2).
-      - A port whose guarantees only constrain it (e.g. `x >= 0`), or that has none, gets a TODO
-        and no put, so Verus (later Frama-C) reports it until the developer picks a value.
+      - A port whose guarantees only constrain it (e.g. `x >= 0`), or that has none, gets the
+        default put under a TODO (since 2026-12-24; before, a TODO and no put, which Verus
+        reported until the developer picked a value).
       - The generated put satisfies the guarantee by construction. If it breaks a data
         invariant, the model is inconsistent, and Verus says so.
       - Alternatives not supported today: an AADL property on the port (the Data Model annex's

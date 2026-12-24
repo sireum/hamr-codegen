@@ -6,13 +6,15 @@ import org.sireum.hamr.codegen.common.CommonUtil.{BoolValue, IdPath, MapValue, S
 import org.sireum.hamr.codegen.common.containers.{Marker, Resource}
 import org.sireum.hamr.codegen.common.plugin.Plugin
 import org.sireum.hamr.codegen.common.properties.{Hamr_Microkit_Properties, PropertyUtil}
-import org.sireum.hamr.codegen.common.symbols.{AadlSystem, AadlThread, SymbolTable}
+import org.sireum.hamr.codegen.common.symbols.{AadlDataPort, AadlPort, AadlSystem, AadlThread, SymbolTable}
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types.AadlTypes
 import org.sireum.hamr.codegen.common.util.{HamrCli, ResourceUtil}
 import org.sireum.hamr.codegen.microkit.MicrokitCodegen
-import org.sireum.hamr.codegen.microkit.plugins.MicrokitPlugin
+import org.sireum.hamr.codegen.microkit.plugins.{MicrokitPlugin, StoreUtil}
 import org.sireum.hamr.codegen.microkit.plugins.c.connections.CConnectionProviderPlugin
+import org.sireum.hamr.codegen.microkit.plugins.c.types.CTypePlugin
+import org.sireum.hamr.codegen.microkit.types.MicrokitTypeUtil
 import org.sireum.hamr.codegen.microkit.util.MicrokitUtil
 import org.sireum.hamr.codegen.microkit.{rust => RAST}
 import org.sireum.hamr.ir.Aadl
@@ -42,6 +44,35 @@ object CComponentPlugin {
   )
 
   @strictpure def processedThreads(store: Store): B = store.contains(name)
+
+  // The body of a C thread's generated initialize stub: its log line, then, since AADL requires
+  // initialize to put every output data port (O3, GumboVerusInvariants-design.md), a put of a
+  // zero value on each application output data port, under a TODO to choose the value (decided
+  // 2026-12-24).  Each put is a block of its own with a static value: a port's value may be
+  // larger than the thread's stack (Microkit's default is 8 KiB), and a block-local name can't
+  // hide a type another port needs (Codex's review).  `withPuts` is false for a Rust thread (its
+  // C user file isn't built) and a VM (VmUser; the linter rejects VM components with output data
+  // ports).  Written once, into the developer's file.
+  @pure def initializeStubBody(t: AadlThread, initializeMethodName: ST, withPuts: B, store: Store): ISZ[ST] = {
+    var ret: ISZ[ST] = ISZ(st"""printf("%s: $initializeMethodName invoked\n", microkit_name);""")
+    val outPorts: ISZ[AadlPort] = t.getPorts().filter((p: AadlPort) =>
+      p.direction == ir.Direction.Out && p.isInstanceOf[AadlDataPort] && !StoreUtil.isSynthetic(p.path, store))
+    CTypePlugin.getCTypeProvider(store) match {
+      case Some(ctp) if withPuts && outPorts.nonEmpty =>
+        ret = ret :+ st"// AADL requires initialize to put every output data port"
+        for (p <- outPorts) {
+          val cType = ctp.getTypeNameProvider(MicrokitTypeUtil.getPortType(p)).mangledName
+          ret = ret :+
+            st"""// TODO: zero, not an initial value from the model: choose the initial value of output data port ${p.identifier}
+                |{
+                |  static const $cType value = {0};
+                |  put_${p.identifier}(&value);
+                |}"""
+        }
+      case _ =>
+    }
+    return ret
+  }
 
   // Generate the native C R2U2 files from monitor-specific contributions.
   @pure def r2u2Resources(component: AadlThread,
