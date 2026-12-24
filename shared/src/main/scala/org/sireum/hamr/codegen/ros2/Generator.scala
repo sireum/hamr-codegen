@@ -5877,8 +5877,12 @@ object Generator {
   // For BaseType: "accessExpr.data"
   // For EnumType: "enumToString(accessExpr)"
   // For RecordType: "\"TypeName{field1: \" << val1 << \", field2: \" << val2 << \"}\""
+  // For ArrayType: an immediately invoked lambda printing "TypeName[e0, e1, ...]" (the elements of the
+  // message's arr field, each printed by its element type's chain).  depth is the number of arrays
+  // enclosing accessExpr: it names the lambda's locals, so a nested array's loop does not shadow an
+  // enclosing one's.
   def genCppOssChain(aadlType: AadlType, accessExpr: String, simpleTypeName: String,
-      datatypeMap: Map[AadlType, Ros2Datatype], hasEnumConverter: B): ST = {
+      datatypeMap: Map[AadlType, Ros2Datatype], hasEnumConverter: B, depth: Z): ST = {
     val content: ISZ[String] = datatypeMap.get(aadlType).get.content
     val fieldLines: ISZ[String] = ISZOps(content).filter(line => !ops.StringOps(line).contains("="))
     val r: ST = aadlType match {
@@ -5903,13 +5907,28 @@ object Generator {
           val nestedAccess: String = st"${accessExpr}.${fieldName}".render
           lookupAadlTypeByRos2Name(fieldTypeName, datatypeMap) match {
             case Some(nestedType) =>
-              val innerChain = genCppOssChain(nestedType, nestedAccess, fieldTypeName, datatypeMap, hasEnumConverter)
+              val innerChain = genCppOssChain(aadlType = nestedType, accessExpr = nestedAccess,
+                simpleTypeName = fieldTypeName, datatypeMap = datatypeMap, hasEnumConverter = hasEnumConverter,
+                depth = depth)
               parts = parts :+ st""""${labelStr}" << ${innerChain}"""
             case _ =>
               parts = parts :+ st""""${labelStr}" << ${nestedAccess}"""
           }
         }
         st"""${(parts, " << ")} << "}""""
+      case at: ArrayType =>
+        // an array message has one field, arr, of its base type's message (Ros2Codegen.aadlToRosArrayType;
+        // a multi-dimensional array is flattened, row-major, with DIM_i constants)
+        val oss: String = st"_oss${depth}".render
+        val elem: String = st"_e${depth}".render
+        val first: String = st"_first${depth}".render
+        val elemChain: ST = datatypeMap.get(at.baseType) match {
+          case Some(elemDatatype) =>
+            genCppOssChain(aadlType = at.baseType, accessExpr = elem, simpleTypeName = elemDatatype.name,
+              datatypeMap = datatypeMap, hasEnumConverter = hasEnumConverter, depth = depth + 1)
+          case _ => st"${elem}"
+        }
+        st"""[&]() { std::ostringstream ${oss}; bool ${first} = true; ${oss} << "${simpleTypeName}["; for (const auto& ${elem} : ${accessExpr}.arr) { if (!${first}) { ${oss} << ", "; } ${first} = false; ${oss} << ${elemChain}; } ${oss} << "]"; return ${oss}.str(); }()"""
       case _ =>
         st""""unknown""""
     }
@@ -5987,7 +6006,8 @@ object Generator {
                   aadlType = key
                 }
               }
-              val ossChain = genCppOssChain(aadlType, "msg", simpleTypeName, datatypeMap, hasEnumConverter)
+              val ossChain = genCppOssChain(aadlType = aadlType, accessExpr = "msg", simpleTypeName = simpleTypeName,
+                datatypeMap = datatypeMap, hasEnumConverter = hasEnumConverter, depth = 0)
               helpers = helpers :+ ((portDatatype,
                 st"""static inline std::string _messageToString(const ${portDatatype}& msg) {
                     |    std::ostringstream oss;
