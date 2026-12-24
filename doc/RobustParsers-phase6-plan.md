@@ -652,8 +652,9 @@ Not reviewed: these fixes.
   The unescaped-quote heuristic (codegen's templates) continues a string only before a word that is not a literal. A
   lost or added `{`, `[`, `}`, or `]` makes the next closer close another container, so later members are read in
   another one (the Phase 5 AADL grid rule).
-- **Nesting limit `limits.maxDataNesting`,** as for XML: a container beyond it is reported and uncertain, and its
-  content through its matching closer is skipped. The corpus's deepest JSON is 105 levels: an AIR instance model,
+- **Nesting limit `limits.maxDataNesting`,** as for XML: a container beyond it, an object missing its `{` included, is
+  reported and uncertain, and its content through its matching closer is skipped. A closer that matches nothing inside
+  the skipped region ends it only if it matches a container open outside; otherwise it is skipped with the content. The corpus's deepest JSON is 105 levels: an AIR instance model,
   `Initialize_Entrypoint_s_impl_Instance.json`.
 
 ### Limitations: TOML (§7.6)
@@ -698,20 +699,24 @@ Not reviewed: these fixes.
 Each class ran in its own clone of one compiled core (`out/p6-core`), with its own temp folder and log
 (`--java -Xmx6g`), on an Apple M3 Max with 16 cores. Other sessions' JVMs kept the load average between 11 and 30.
 `testmodes` was empty and `HAMR_REGEN_EXPECTED` unset.
-- **Revisions:** codegen `440674df` and test `70e3b003`. The working tree also had this text and the benchmark test,
-  uncommitted, and another session's uncommitted `arsit/gcl/GumboXGen.scala`.
+- **Revisions:** codegen `1d710c67` and test `14b34179`, with the Codex p6d fixes uncommitted in the working tree
+  (`JsonSyntax`, the two data test classes, the oracle tools), and another session's uncommitted ROS 2 generator
+  edits. The p6d fixes changed no code the XML, TOML, ROS 2, and MSD classes or MicrokitTests run, so their logs are
+  the p6c run's; the JSON, recovery, and corpus classes and the oracles were rerun.
 - **Corpus:** INSPECTA-models at `c2e54413`.
 - **Results:** `results/` holds what the test suites last generated, and the resources hold another session's
   untracked `models/Ros2` models. That is why the corpus test reads more files (5,570) than in step 7 (5,406).
-- **One frozen manifest (Codex p6c #12):** the corpus test (`HAMR_DATACORPUS_MANIFEST`) and the oracles' listing each
-  wrote a manifest of format, label, and SHA-256. They are identical (5,570 inputs), so the oracles compared the same
-  files the corpus test reports on. Both are kept with the run.
+- **One frozen manifest (Codex p6c #12, p6d #7):** the corpus test (`HAMR_DATACORPUS_MANIFEST`) and the oracles'
+  listing each wrote a manifest of format, label, and SHA-256; they are identical (5,570 inputs). The oracles read
+  frozen copies made at listing, and every reader (the JVM comparisons, xmllint on its standard input, tomllib) checked
+  each input's hash as it read it: 0 changed, 0 unread. So the oracles compared exactly the contents the corpus test
+  parsed. The manifests and the readers' consumed hashes are kept with the run.
 
 | Criterion | XML | JSON | TOML | ROS 2 interfaces |
 |---|---|---|---|---|
 | 1 No crash | Fuzz: 1,008 mutations, 21 seeds, no crash, all lossless | 1,008 strict and 1,008 JSONC | 1,008 | 1,008 |
 | 2 Coverage | 1,847 files (resources, results, bundles), 300,859 tokens, 0 errors, no opaque (no internal subset), recovered, or uncertain token | 691 files (203.7 MB), 10.7 M tokens, 0 errors | 1,374 files, 126,979 tokens, 0 errors | 1,658 files, 13,906 tokens, 0 errors |
-| 2 Oracles (DF2) | StAX: events with prefixes, written and local names, namespace declarations, and positions; xmllint: verdicts; 0 differences on 1,847 corpus files and 38 fixtures | Jackson: tokens and offsets, 0 differences on 691 files and 26 fixtures | tomllib: whole typed trees and value parents, 0 differences on 1,374 files and 25 fixtures | 38 rosidl fixtures, 0 disagreements |
+| 2 Oracles (DF2) | StAX: events with prefixes, written and local names, namespace declarations as full attribute records, and positions; an explicit `xmlns:xml` against the start tag; xmllint: verdicts; 0 differences on 1,847 corpus files and 38 fixtures | Jackson: tokens and offsets, 0 differences on 691 files and 26 fixtures | tomllib: whole typed trees, value parents, and inline-table ownership by span, 0 differences on 1,374 files and 25 fixtures | 38 rosidl fixtures, 0 disagreements |
 | 3 Recovery | Grid 202 edits; inside the envelope 10 damages; outside it 4; 0 failures, parents compared | Grid 104 + 36; inside 10; outside 2; 0 failures | Grid 224; inside 8; outside 2; 0 failures | Grid 64; inside 5; 0 failures |
 | 6 Round trip | 210 variants (BOM, NUL, non-BMP, combining, CRLF, CR) and every corpus file under 2 MB byte for byte, all formats |  |  |  |
 | 7 Positions | `XmlParserUnitTest` 7 | `JsonParserUnitTest` 5 | `TomlParserUnitTest` 6 | `RosInterfaceUnitTest` 5 |
@@ -724,22 +729,22 @@ Each class ran in its own clone of one compiled core (`out/p6-core`), with its o
   differ only by the robust reader's note and by 169 memory-map ends (DF1 (b)).
 
 **Speed (criterion 9).** Medians of timed rounds after warm-up, on one thread, from the retained run
-(`DataParserCorpusTest.log`, after the Codex p6c fixes, under a load average of 24 to 36).
+(`DataParserCorpusTest.log`, after the Codex p6d fixes; the load average was 13.4 at the AIR measurement).
 - The parse alone is timed. The text is in memory, the source text is made from it, and the corpus checks are left
   out (Codex p6c #11).
 - "With indexes" adds building the lookup indexes the index otherwise builds on first use.
 
 | Measure | Result |
 |---|---|
-| XML corpus (1,847 files, 3.1 MB) | parse 449 ms; with indexes 530 ms; largest file (`monitor.microkit.system`, 30 KB) 3.3 ms |
-| JSON corpus (691 files, 203.7 MB) | parse 15.2 s (74 ms per MB); with indexes 19.9 s |
-| TOML corpus (1,374 files, 1.3 MB) | parse 185 ms; with indexes 283 ms; largest file 0.4 ms |
-| ROS 2 corpus (1,658 files, 179 KB) | parse 129 ms in this run, against 33 ms with indexes in the same run: the load varied between the two |
-| Generated 10,000-line files | XML 121 ms, JSON 117 ms, TOML 70 ms, ROS 2 31 ms, against the one-second target |
-| Largest AIR model (14.1 MB, DF5) | 1,218 ms median, 1,060 ms min: 865 ms per 10 MB, against one second. This run, at load 28.9 on 16 cores, is not held to the target; the step 9 run, at load 13.6, gave 739 ms per 10 MB and was held to it |
-| Scaling (×8 input; linear 8) | 24 shapes (parse, recovery, lookups, markers, the MSD projection), 5.6 to 25.0. The highest is `json depth`, whose 16,000-level input now crosses the nesting limit, so its two sizes do different work (each token still once). Under the load, XML mismatched end tags gave 15.5. |
-| Lookups on a built index | XML `elements(name)` 4.8 µs and `path` 10.7 µs (593 nodes); JSON `pointer` 9.2 µs and `member` 0.8 µs (305,691 values); TOML `value(path)` 9.3 µs, `cargoDependencies` 212 µs (rebuilt each call) |
-| MSD, both readers reading their files (124 descriptions) | old SAX reader 531 ms; robust parse and projection 176 ms |
+| XML corpus (1,847 files, 3.1 MB) | parse 402 ms; with indexes 503 ms; largest file (`monitor.microkit.system`, 30 KB) 3.3 ms |
+| JSON corpus (691 files, 203.7 MB) | parse 10.9 s (53 ms per MB); with indexes 15.0 s |
+| TOML corpus (1,374 files, 1.3 MB) | parse 138 ms; with indexes 176 ms; largest file 0.2 ms |
+| ROS 2 corpus (1,658 files, 179 KB) | parse 25.7 ms; with indexes 25.0 ms (the two runs' noise exceeds the indexes' cost); largest file 0.1 ms |
+| Generated 10,000-line files | XML 78 ms, JSON 61 ms, TOML 28 ms, ROS 2 17 ms, against the one-second target |
+| Largest AIR model (14.1 MB, DF5) | 988 ms median, 912 ms min: 702 ms per 10 MB, against one second; held to the target (load 13.4 on 16 cores) |
+| Scaling (×8 input; linear 8) | 25 shapes (parse, recovery, lookups, ROS 2 `field(name)` included, markers, the MSD projection), 5.7 to 13.2 (XML mismatched end tags). An earlier run under load gave `json depth` 25.0: its 16,000-level input crosses the nesting limit, so its two sizes do different work (each token still once) |
+| Lookups on a built index | XML `elements(name)` 4.5 µs and `path` 8.4 µs (593 nodes); JSON `pointer` 6.3 µs and `member` 0.6 µs (305,691 values); TOML `value(path)` 5.8 µs, `cargoDependencies` 156 µs (rebuilt each call); ROS 2 `field(name)` 0.25 µs (21 entries) and 0.42 µs (5,000 entries) |
+| MSD, both readers reading their files (124 descriptions) | old SAX reader 290 ms; robust parse and projection 131 ms |
 
 Runs: `XmlParserUnitTest` 7/7, `JsonParserUnitTest` 5/5, `TomlParserUnitTest` 6/6, `RosInterfaceUnitTest` 5/5,
 `DataParserRecoveryTest` 6/6, `DataParserCorpusTest` 2/2 (manifest and benchmark), `MsdReporterParityTest` 4/4. Their
@@ -791,7 +796,8 @@ Codex reviewed the p6b fixes, step 9, and the data nesting limit on 2026-12-23: 
 - the AIR load guard checked and met in the retained run;
 - criteria 1, 6, and 7, and the MSD adapter's functional parity, not blocked.
 
-It found Phase 6 not ready to close because of the findings below. All 12 are fixed (2026-12-23, uncommitted).
+It found Phase 6 not ready to close because of the findings below. All 12 are fixed (2026-12-23; codegen `1d710c67`,
+test `14b34179`).
 
 - **P1:**
   1. **XML's depth-limit skip** counted a start tag only at its `>`. It now matches tags as the parser does: a start
@@ -843,5 +849,70 @@ It found Phase 6 not ready to close because of the findings below. All 12 are fi
 - **The oracles** (`recorded-run-2026-12-23`, replaced): no difference on any of the 5,570 inputs or the 89 fixtures,
   and the self-tests caught 559, 100, and 542 mutations.
 - **MicrokitTests:** 39 of 39 (4 ignored) with each reader; every report is byte-identical to the step 8 run's.
+
+Codex reviewed these fixes as p6d, below.
+
+## Codex verification of the p6c fixes (p6d)
+
+Codex reviewed the p6c fixes on 2026-12-23: 3 P1 and 5 P2 (`codex-p6d-review.md` in the archive). It found no
+defect in:
+- the XML depth-limit skip (a start tag missing its `>`, empty elements, outer matches, unmatched end tags, EOF, scope;
+  O(tokens × `maxSearch`));
+- the MSD projection's fixes;
+- the indexed lookups (duplicates, order, keys with `:`, Pointer unescaping);
+- the benchmark's workloads and the speed and recorded-run tables.
+
+It found Phase 6 not ready to close because of the findings below. All 8 are fixed (2026-12-23, uncommitted).
+
+- **P1:**
+  1. **JSON's depth-limit skip** ended at any closer matching nothing inside the skipped region, even one matching
+     nothing outside either. In `{"a":{],"leak":1}}` with a limit of 1, the `]` was then dropped and `leak` read as an
+     exact member of the root. Such a closer is now skipped with the content; only one matching a container open
+     outside (searched as the parser searches, at most `maxSearch` deep) ends the skip.
+  2. **JSON's implicit object past the limit** skipped only the member's key and `:`, so the value's `{` was dropped
+     and its members read into the outer object (`{"a":"b":{"leak":1}}`). The object missing its `{` is now added,
+     reported, and uncertain like any container past the limit, and its content is skipped through the `}` that closes
+     it, with the same closer tracking (`skipNested`, shared with the too-deep container).
+  3. **The recovery comparator accepted any new parent** for an item the envelope lets move. It now checks the
+     destination too. A changed, unflagged parent must be one of:
+     - one the format's envelope names (XML: the destroyed element's parent, the top level for the root; JSON: a
+       container whose original extent holds the edit);
+     - a container the parser flags whose extent holds the edit;
+     - a container with no counterpart in the original (made by recovery, or by the edit's own text) that the parser
+       flags or whose extent holds the edit.
+
+     An intact, earlier container the edit is not in is never valid. Each structural check now also requires a parent
+     to contain its child. Two negatives are added: an XML child moved into an earlier, closed sibling after its
+     parent's `<` is deleted, and a JSON member moved into an intact closed object after a `}` is deleted. Each negative
+     first checks that the real edited records pass.
+- **P2:**
+  - `Oracle6` compares each namespace declaration as a full attribute record (namespace, prefix, written name, local
+    name, value), derived on the StAX side from its namespace records. New self-test tampers: a declaration's written
+    name, or its prefix.
+  - The explicit-`xmlns:xml` check scans the start tag's attributes with their quotes and normalizes values (character
+    and entity references, whitespace), and compares every field of the index's record. Self-test fixtures:
+    - declaration-like text inside a quoted value, and a declaration whose value has a character reference, give no
+      discrepancy;
+    - a phantom `xmlns:xml` record beside such text is caught.
+  - `toml6.py` checks each key's owner against the source: the innermost inline table whose span holds the key
+    (`Oracle6` now dumps key and value spans). A new mutation changes the owner and the value's parent together.
+  - The oracles read frozen copies made at listing. Every reader checks each input's hash against the manifest as it
+    reads it, and compares that text: the JVM comparisons, xmllint on its standard input, and tomllib. Each writes the
+    hashes it consumed.
+  - The benchmark records ROS 2 `field(name)` latency on the largest corpus interface and a generated one. The
+    recovery test adds its repeated-lookup scaling, and checks that a name in several sections comes back in their
+    order.
+
+**Results.** Type check clean. Rerun in their own clones (the other classes' code is unchanged):
+- `JsonParserUnitTest` 5 of 5.
+- `DataParserRecoveryTest` 6 of 6. The first run failed: the new destination rule rejected valid recovery (a root's
+  children at the top level; containers made by recovery or by inserted damage). The rule was widened to the one above,
+  and the rerun passes. All grids show 0 failures, all four negatives are rejected, and the scaling ratios are 5.7 to
+  13.2 (ROS 2 `field(name)` lookups 7.2).
+- `DataParserCorpusTest` 2 of 2: 5,570 files, 0 failures.
+- **The oracles** (`recorded-run-2026-12-23`, replaced): no difference on any of the 5,570 inputs or the 89 fixtures.
+  - The self-tests caught 564, 100, and 581 mutations.
+  - The two manifests are identical, every reader's consumed hashes match them, and 0 inputs changed.
+- **MicrokitTests:** not rerun. Nothing on its path changed: the JSON parser has no user outside the parsers.
 
 Not reviewed: these fixes.
