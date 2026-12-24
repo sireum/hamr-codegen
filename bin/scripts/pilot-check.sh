@@ -17,7 +17,7 @@ set -euo pipefail
 PILOT_RELEASE=2026-10        # https://github.com/Systems-Modeling/SysML-v2-Pilot-Implementation/releases
 PILOT_KERNEL=0.64.0          # the version of that release's jupyter-sysml-kernel
 AADL_LIB=https://github.com/santoslab/sysml-aadl-libraries.git
-AADL_LIB_COMMIT=270b1a16ed4da89662daa4c6dea9a07b0eb25e11
+AADL_LIB_COMMIT=ad693d3e75cbf156540395d6823a1a1913bc5845
 INSPECTA=https://github.com/loonwerks/INSPECTA-models.git
 
 # Model directories not checked (paths relative to the models directory, or prefixes ending with /):
