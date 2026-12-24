@@ -1,6 +1,6 @@
 # Robust Parsers for HAMR Inputs and Outputs — Requirements
 
-Status (2026-12-23): in progress. Phase 0 (spike and inventories), Phase 1 (Rust), Phase 2 (Verus), Phase 3 (Rust integration, behind a selector that defaults to the old reader), Phase 4 (C, `RobustParsers-phase4-plan.md`), and Phase 5 (AADL with GUMBO and the SysML adapter, `RobustParsers-phase5-plan.md`) are done. Phase 2's progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
+Status (2026-12-23): in progress. Phase 0 (spike and inventories), Phase 1 (Rust), Phase 2 (Verus), Phase 3 (Rust integration, behind a selector that defaults to the old reader), Phase 4 (C, `RobustParsers-phase4-plan.md`), Phase 5 (AADL with GUMBO and the SysML adapter, `RobustParsers-phase5-plan.md`), and Phase 6 (XML, JSON, TOML, ROS 2 interface files, and the MSD adapter, behind a selector that defaults to the old reader, `RobustParsers-phase6-plan.md`) are done. Phase 2's progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
 
 ## 1. Background
 
@@ -1245,7 +1245,10 @@ Progress (2026-12-23): Phases 0 to 3 are done; the phase plans record each step,
 reviews and a verification pass with their fixes, the documented conditional and macro limitations, and the recorded
 run (`RobustParsers-phase4-plan.md`). Phase 5 (AADL with GUMBO, and the SysML adapter) is done (2026-12-23): all its
 steps, four reviews with their fixes, the documented limitations, and the recorded run (`RobustParsers-phase5-plan.md`).
-Phases 6 to 9 have not started.
+Phase 6 (data formats and the MSD adapter) is done (2026-12-23): all its steps, four Codex reviews with their fixes, the
+documented limitations, the data nesting limit (`ParserLimits.maxDataNesting`), and the recorded run, with the oracles
+reading the same frozen inputs as the corpus test (`RobustParsers-phase6-plan.md`). The owner has asked for device-tree
+parsing and resolution and XML schema support as later work (§12). Phases 7 to 9 have not started.
 
 Artifact lookups for locals become complete with full body parsing in Phase 1; Phase 2
 extends them to Verus proof containers. Rust performance acceptance (criterion 9) is
@@ -1275,7 +1278,8 @@ would need its own tier decision and §7-style section before work starts:
 | Shell scripts and polyglot `.cmd` scripts | Arsit run/build scripts; `.cmd` files are shell plus Slash/Scala | Needs a policy for the two embedded languages |
 | INI-style `setup.cfg` | ROS 2 Python packages | |
 | Java `.properties` | Arsit | |
-| Device Tree source | Microkit MCS components | C preprocessor applies |
+| Device Tree source | Microkit MCS components | C preprocessor applies. Requested by the owner (2026-12-23): parsing and, if possible, resolution (includes, overlays, labels and phandles, address and size cells), e.g. to determine a board's memory layout |
+| XML schemas | — | Requested by the owner (2026-12-23): schema support as a separate layer over the schema-agnostic XML parser (§7.4); which schema languages is open |
 | DOT | ACT | Generated only |
 | SMT-LIB | ACT proofs | Generated only |
 | C2PO specifications and maps | R2U2 components | Generated only |
