@@ -692,7 +692,9 @@ Not reviewed: these fixes.
   - where the old reader throws, the projection warns and goes on, so a damaged or unusual description still gives a
     report.
 - **The schedule file is checked to exist, not read,** as before.
-- **The default reader stays `legacy`** (DF3) until Phase 9's switch-over.
+- **The default reader stayed `legacy`** (DF3) until Phase 9's switch-over (2026-12-23,
+  `RobustParsers-phase9-msd-plan.md`), which made the robust reader the only one and deleted the old reader and the
+  selector; the old reader's results are frozen as the parity baseline.
 
 ### The recorded run
 

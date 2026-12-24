@@ -8,7 +8,9 @@ import org.sireum.message.{Position, Reporter}
 
 /** The robust XML index (`XmlIndex`) of a `microkit.system` projected onto `MSDContainers.system`
   * (`RobustParsers-phase6-plan.md`, step 8; the compatibility matrix rows M1–M5). This is the only Microkit-specific
-  * reading of the general-purpose XML index.
+  * reading of the general-purpose XML index. Since the Phase 9 switch-over (`RobustParsers-phase9-msd-plan.md`) it is
+  * the only reader of the description; "the old reader" below is the deleted SAX reader (`MSDParser`), whose results
+  * are frozen as the parity baseline (`msd-baseline` in the test resources).
   *  - M1: the root `system` with its protection domains (nested, with their maps, irqs, and virtual machines),
   *    memory regions, channels, and `xi:include` as the `domain_schedule` (its `href`; the schedule file is checked to
   *    exist, as the old reader does, and not read). Elements and attributes are matched by name as written, as the

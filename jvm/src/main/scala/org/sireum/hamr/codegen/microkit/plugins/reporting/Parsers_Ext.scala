@@ -9,8 +9,8 @@ import org.sireum.message.{Level, Reporter}
 
 object Parsers_Ext {
 
-  // The reporting parsers are hand-written and only approximate C, Rust, and the MSD
-  // format, so a parse failure must not fail codegen. Each parser runs against a local
+  // The old reporting parsers are hand-written and only approximate C and Rust,
+  // so a parse failure must not fail codegen. Each parser runs against a local
   // reporter; its errors (and any exception it throws) are passed on to 'reporter' as
   // warnings and None is returned so the caller can suspend report generation.
   def tryParse[T](f: Os.Path, reporter: Reporter, parser: Reporter => Option[T]): Option[T] = {
@@ -189,34 +189,12 @@ object Parsers_Ext {
     return AadlLegacyProjection.project(files, workspaceRoot, reportDir)
   }
 
-  /** The selector of the Microkit system description reader (`doc/RobustParsers-phase6-plan.md`, DF3, as D4 for
-    * Rust): the system property `org.sireum.hamr.codegen.parsers.msd`, else the environment variable
-    * `HAMR_MSD_PARSER`, `legacy` (the default) or `robust`; an unknown value gives a warning and the old reader. */
-  val msdParserProperty: Predef.String = "org.sireum.hamr.codegen.parsers.msd"
-  val msdParserEnv: Predef.String = "HAMR_MSD_PARSER"
-
-  def msdParser(reporter: Reporter): Predef.String = {
-    val v = scala.Option(System.getProperty(msdParserProperty)).orElse(scala.Option(System.getenv(msdParserEnv))).getOrElse("legacy").trim
-    v match {
-      case "legacy" | "robust" => v
-      case _ =>
-        reporter.warn(None(), "Parsers", s"Unknown MSD parser '$v' ($msdParserProperty or $msdParserEnv: legacy or robust); using legacy")
-        "legacy"
-    }
-  }
-
+  /** The reader of the Microkit system description: the general-purpose XML parser's index, projected onto the
+    * reporting containers (`MsdLegacyProjection`). Syntax errors are passed on as warnings and the recovered index is
+    * used. Only a file that cannot be read, or one without a `system` root, gives none (the report is then suspended).
+    * Since the Phase 9 switch-over (`doc/RobustParsers-phase9-msd-plan.md`) it is the only reader: the old SAX reader
+    * and its selector are gone, its results frozen as the parity baseline (`msd-baseline` in the test resources). */
   def parseMSD(xml: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[system] = {
-    if (msdParser(reporter) == "robust") {
-      return parseMSDRobust(xml, rootDir, reporter)
-    }
-    return tryParse(xml, reporter, (r: Reporter) => MSDParser.parse(xml, rootDir, r))
-  }
-
-  /** The robust reader of the system description: the general-purpose XML parser's index, projected
-    * (`MsdLegacyProjection`); syntax errors are passed on as warnings and the recovered index is used. Only a file that
-    * cannot be read, or one without a `system` root, gives none (the report is then suspended, as when the old reader
-    * fails). */
-  def parseMSDRobust(xml: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[system] = {
     val text: String =
       try xml.read
       catch {
@@ -225,11 +203,6 @@ object Parsers_Ext {
           return None()
       }
     val uri = rootDir.relativize(xml).value
-    // (the report records which reader produced it: once per run)
-    val note = s"The Microkit system description was read with the robust parser ($msdParserProperty=robust)"
-    if (!reporter.messages.elements.exists(m => m.text.value == note)) {
-      reporter.warn(None(), "Parsers", note)
-    }
     val local = Reporter.create
     val idx = org.sireum.hamr.codegen.common.parsers.xml.XmlSyntax.parse(
       org.sireum.hamr.codegen.common.parsers.SourceText.create(Some(uri), text), local)

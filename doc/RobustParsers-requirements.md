@@ -1,6 +1,6 @@
 # Robust Parsers for HAMR Inputs and Outputs — Requirements
 
-Status (2026-12-23): in progress. Phase 0 (spike and inventories), Phase 1 (Rust), Phase 2 (Verus), Phase 3 (Rust integration, behind a selector that defaults to the old reader), Phase 4 (C, `RobustParsers-phase4-plan.md`), Phase 5 (AADL with GUMBO and the SysML adapter, `RobustParsers-phase5-plan.md`), and Phase 6 (XML, JSON, TOML, ROS 2 interface files, and the MSD adapter, behind a selector that defaults to the old reader, `RobustParsers-phase6-plan.md`) are done. Phase 2's progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
+Status (2026-12-23): in progress. Phase 0 (spike and inventories), Phase 1 (Rust), Phase 2 (Verus), Phase 3 (Rust integration, behind a selector that defaults to the old reader), Phase 4 (C, `RobustParsers-phase4-plan.md`), Phase 5 (AADL with GUMBO and the SysML adapter, `RobustParsers-phase5-plan.md`), and Phase 6 (XML, JSON, TOML, ROS 2 interface files, and the MSD adapter, `RobustParsers-phase6-plan.md`) are done. Phase 9 (switch-over) has started: the MSD consumer has switched to the robust reader and its old reader is deleted (`RobustParsers-phase9-msd-plan.md`); the Rust, C, and AADL consumers keep their selectors, which default to the old readers. Phase 2's progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
 
 ## 1. Background
 
@@ -1248,7 +1248,10 @@ steps, four reviews with their fixes, the documented limitations, and the record
 Phase 6 (data formats and the MSD adapter) is done (2026-12-23): all its steps, four Codex reviews with their fixes, the
 documented limitations, the data nesting limit (`ParserLimits.maxDataNesting`), and the recorded run, with the oracles
 reading the same frozen inputs as the corpus test (`RobustParsers-phase6-plan.md`). The owner has asked for device-tree
-parsing and resolution and XML schema support as later work (§12). Phases 7 to 9 have not started.
+parsing and resolution and XML schema support as later work (§12). Phases 7 and 8 have not started. Phase 9 has
+started with the MSD consumer (2026-12-23, `RobustParsers-phase9-msd-plan.md`): its old reader's results are frozen as
+an owner-reviewed baseline that the robust reader replays cleanly, the robust reader is its only reader, and the old
+reader and the selector are deleted.
 
 Artifact lookups for locals become complete with full body parsing in Phase 1; Phase 2
 extends them to Verus proof containers. Rust performance acceptance (criterion 9) is
