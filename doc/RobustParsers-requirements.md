@@ -1,6 +1,6 @@
 # Robust Parsers for HAMR Inputs and Outputs — Requirements
 
-Status (2026-12-23): in progress. Phase 0 (spike and inventories), Phase 1 (Rust), Phase 2 (Verus), Phase 3 (Rust integration, behind a selector that defaulted to the old reader until the Phase 9 switch-over), Phase 4 (C, `RobustParsers-phase4-plan.md`), Phase 5 (AADL with GUMBO and the SysML adapter, `RobustParsers-phase5-plan.md`), and Phase 6 (XML, JSON, TOML, ROS 2 interface files, and the MSD adapter, `RobustParsers-phase6-plan.md`) are done. Phase 9 (switch-over) has started: the MSD and Rust consumers have switched to the robust readers and their old readers are deleted (`RobustParsers-phase9-msd-plan.md`, `RobustParsers-phase9-rust-plan.md`); the C and AADL consumers keep their selectors, which default to the old readers. Phase 2's progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
+Status (2026-12-23): in progress. Phase 0 (spike and inventories), Phase 1 (Rust), Phase 2 (Verus), Phase 3 (Rust integration, behind a selector that defaulted to the old reader until the Phase 9 switch-over), Phase 4 (C, `RobustParsers-phase4-plan.md`), Phase 5 (AADL with GUMBO and the SysML adapter, `RobustParsers-phase5-plan.md`), and Phase 6 (XML, JSON, TOML, ROS 2 interface files, and the MSD adapter, `RobustParsers-phase6-plan.md`) are done. Phase 9 (switch-over) has started: the MSD, Rust, and C consumers have switched to the robust readers and their old readers are deleted (`RobustParsers-phase9-msd-plan.md`, `RobustParsers-phase9-rust-plan.md`, `RobustParsers-phase9-c-plan.md`); the AADL consumer keeps its selector, which defaults to the old reader. Phase 2's progress, open items, and oracle are in `RobustParsers-phase2-plan.md`. The requirements were revised 2026-12-14 after four Codex review rounds; the scope was widened the same day to a parser family, with further languages listed as future work in §12. Implementer: Claude; reviewer: Codex (read-only review of each phase), or a fresh Claude when the owner asks for one.
 
 ## 1. Background
 
@@ -1254,6 +1254,8 @@ an owner-reviewed baseline that the robust reader replays cleanly, the robust re
 reader and the selector are deleted. The Rust consumer followed the same day (`RobustParsers-phase9-rust-plan.md`): the
 old scanner's results on Phase 3's parity corpus are frozen as an owner-reviewed baseline that the projection replays
 cleanly, `parseRust` is the robust reader only, and the old scanner, its selector, and the report's note are deleted.
+The C consumer followed on 2026-12-24 (`RobustParsers-phase9-c-plan.md`), in the same way, with the Phase 4 clang
+oracle rerun.
 
 Artifact lookups for locals become complete with full body parsing in Phase 1; Phase 2
 extends them to Verus proof containers. Rust performance acceptance (criterion 9) is

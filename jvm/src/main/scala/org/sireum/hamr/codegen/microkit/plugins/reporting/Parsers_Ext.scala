@@ -9,8 +9,8 @@ import org.sireum.message.{Level, Reporter}
 
 object Parsers_Ext {
 
-  // The old reporting parsers are hand-written and only approximate C and AADL,
-  // so a parse failure must not fail codegen. Each parser runs against a local
+  // The old AADL reporting parser is hand-written and only approximates AADL,
+  // so a parse failure must not fail codegen. It runs against a local
   // reporter; its errors (and any exception it throws) are passed on to 'reporter' as
   // warnings and None is returned so the caller can suspend report generation.
   def tryParse[T](f: Os.Path, reporter: Reporter, parser: Reporter => Option[T]): Option[T] = {
@@ -33,32 +33,12 @@ object Parsers_Ext {
     return if (localReporter.hasError) None() else r
   }
 
-  /** The selector of the C reader (`doc/RobustParsers-phase4-plan.md`, DC3, as Phase 3's D4 for Rust): the system property
-    * `org.sireum.hamr.codegen.parsers.c`, else the environment variable `HAMR_C_PARSER`, `legacy` (the default) or
-    * `robust`; an unknown value gives a warning and the old reader. */
-  val cParserProperty: Predef.String = "org.sireum.hamr.codegen.parsers.c"
-  val cParserEnv: Predef.String = "HAMR_C_PARSER"
-
-  def cParser(reporter: Reporter): Predef.String = {
-    val v = scala.Option(System.getProperty(cParserProperty)).orElse(scala.Option(System.getenv(cParserEnv))).getOrElse("legacy").trim
-    v match {
-      case "legacy" | "robust" => v
-      case _ =>
-        reporter.warn(None(), "Parsers", s"Unknown C parser '$v' ($cParserProperty or $cParserEnv: legacy or robust); using legacy")
-        "legacy"
-    }
-  }
-
+  /** The reader of the C sources (`doc/RobustParsers-phase4-plan.md`): the C index (`CSyntax`), projected onto the
+    * reporting containers (`CLegacyProjection`). The recovered index is used also when the file has syntax errors,
+    * which are passed on as warnings; only a file that cannot be read gives none. Since the Phase 9 switch-over
+    * (`doc/RobustParsers-phase9-c-plan.md`) it is the only reader: the old scanner and its selector are gone, its
+    * results frozen as the parity baseline (`c-baseline` in the test resources). */
   def parseC(f: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[CFile] = {
-    if (cParser(reporter) == "robust") {
-      return parseCRobust(f, rootDir, reporter)
-    }
-    return tryParse(f, reporter, (r: Reporter) => Some(CParser.parse(f, rootDir, r)))
-  }
-
-  /** The robust C reader: the recovered index is used also when the file has syntax errors, which are passed on as
-    * warnings; only a file that cannot be read gives none (as `parseRust`). */
-  def parseCRobust(f: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[CFile] = {
     val text: String =
       try f.read
       catch {
@@ -67,11 +47,6 @@ object Parsers_Ext {
           return None()
       }
     val uri = rootDir.relativize(f).value
-    // (the report records which reader produced it: once per run)
-    val note = s"C sources were read with the robust parser ($cParserProperty=robust)"
-    if (!reporter.messages.elements.exists(m => m.text.value == note)) {
-      reporter.warn(None(), "Parsers", note)
-    }
     val local = Reporter.create
     val idx = org.sireum.hamr.codegen.common.parsers.c.CSyntax.parse(
       org.sireum.hamr.codegen.common.parsers.SourceText.create(Some(uri), text), local)
@@ -100,7 +75,7 @@ object Parsers_Ext {
     return Some(RustLegacyProjection.projectReport(idx, Some(uri), userModifable))
   }
 
-  /** The selector of the AADL reader (`doc/RobustParsers-phase5-plan.md`, DA4, as Phase 3's D4 for Rust): the system property
+  /** The selector of the AADL reader (`doc/RobustParsers-phase5-plan.md`, DA4, as Phase 3's D4 for Rust and Phase 4's DC3 for C): the system property
     * `org.sireum.hamr.codegen.parsers.aadl`, else the environment variable `HAMR_AADL_PARSER`, `legacy` (the default)
     * or `robust`; an unknown value gives a warning and the old reader. */
   val aadlParserProperty: Predef.String = "org.sireum.hamr.codegen.parsers.aadl"
@@ -132,7 +107,7 @@ object Parsers_Ext {
   }
 
   /** The robust AADL reader: every file's recovered index is used also when it has syntax errors, which are passed on
-    * as warnings; a file that cannot be read gives a warning and is left out (as `parseCRobust`). */
+    * as warnings; a file that cannot be read gives a warning and is left out (as `parseC`). */
   def parseAadlModelRobust(workspaceRoot: Os.Path, reportDir: Os.Path, reporter: Reporter): ReportUtil.ModelReport = {
     // (the report records which reader produced it: once per run)
     val note = s"AADL models were read with the robust parser ($aadlParserProperty=robust)"

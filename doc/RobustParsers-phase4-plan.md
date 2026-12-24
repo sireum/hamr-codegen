@@ -1,6 +1,9 @@
 # Robust parsers, Phase 4: C (plan)
 
 Status (2026-12-19): **plan reviewed; DC1–DC3 decided by the owner (the recommendations).** Implementation starts with step 0.
+Since the Phase 9 switch-over (2026-12-24, `RobustParsers-phase9-c-plan.md`) the robust reader is the only one: the old
+scanner (`CParser`), the selector (DC3), and the report's note are deleted, and the old scanner's results are frozen as
+the parity baseline.
 
 Requirements: `RobustParsers-requirements.md` §6 (C parser: lexer §6.1, grammar §6.2, symbol table §6.3), §4 (shared
 architecture: recovery, certainty, never halt, linear time, limits, comment metadata), §8 (integration, guarded lookups,
@@ -47,6 +50,8 @@ apply), §11 ("documented conditional/macro limitations"). Inventory: `RobustPar
   need unknown headers are counted, not compared. **Decided (owner, 2026-12-19): yes.**
 - **DC3. The selector** follows D4: `org.sireum.hamr.codegen.parsers.c=legacy|robust`, with `HAMR_C_PARSER` as fallback,
   default `legacy`, read in `Parsers_Ext.parseC`; one note per run when robust. **Confirmed (owner, 2026-12-19).**
+  **Deleted (Phase 9, 2026-12-24)** with the old reader and the note (`RobustParsers-phase9-c-plan.md`, DC5, DC6); a
+  leftover setting is ignored.
 
 ## Steps
 
