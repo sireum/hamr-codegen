@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.ros2
 import org.sireum._
 import org.sireum.hamr.ir
 import org.sireum.hamr.codegen.common.properties._
-import org.sireum.hamr.codegen.common.symbols.{AadlEventDataPort, AadlFeatureData, AadlPort, AadlThread, SymbolTable}
+import org.sireum.hamr.codegen.common.symbols.{AadlEventDataPort, AadlFeatureData, AadlPort, AadlThread, GclAnnexClauseInfo, SymbolTable}
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArrayType, RecordType, TypeUtil}
 import org.sireum.hamr.codegen.common.util.TimeUtil
 import org.sireum.message.{Position, Reporter}
@@ -633,17 +633,41 @@ object RosUtil {
     }
   }
 
-  // Returns the types reachable from the model's ports, ordered so that a type always
-  // follows the types it depends on.
-  //
-  // Platform-provided types are collected but not descended into: their fields are
-  // specification-level mirrors rather than a layout claim, so codegen never emits them
-  // (nor anything they reference).  They carry no dependencies and are therefore appended
-  // after the ordered generated types.
-  //
-  // Returns None, after reporting an error, when a generated type has a platform-provided
-  // field: that field is outside the generated set, so the types cannot be ordered.
-  def getTouchedTypes(aadlTypes: AadlTypes, symbolTable: SymbolTable, reporter: Reporter): Option[ISZ[AadlType]] = {
+  /** A GUMBO state variable of a thread: its name, its type (none: the classifier is not a model type, which
+    * the GUMBO resolver reports) and position. */
+  @datatype class StateVar(val name: String, val aadlTypeOpt: Option[AadlType], val posOpt: Option[Position])
+
+  /** The GUMBO state variables of a thread, in declaration order. */
+  @pure def getStateVars(thread: AadlThread, symbolTable: SymbolTable, aadlTypes: AadlTypes): ISZ[StateVar] = {
+    var r = ISZ[StateVar]()
+    symbolTable.annexClauseInfos.get(thread.path) match {
+      case Some(infos) =>
+        for (info <- infos) {
+          info match {
+            case g: GclAnnexClauseInfo =>
+              for (sv <- g.annex.state) {
+                r = r :+ StateVar(name = sv.name, aadlTypeOpt = aadlTypes.typeMap.get(sv.classifier), posOpt = sv.posOpt)
+              }
+            case _ =>
+          }
+        }
+      case _ =>
+    }
+    return r
+  }
+
+  /** The types the interfaces package must define: every port's (of every thread), and the GUMBO state
+    * variables' of `stateThreads` (the nodes that get their state variables as members: strict C++), with
+    * what their records and arrays reach, ordered so that a type always follows the types it depends on.
+    *
+    * Platform-provided types are collected but not descended into: their fields are specification-level
+    * mirrors rather than a layout claim, so codegen never emits them (nor anything they reference). They carry
+    * no dependencies and are therefore appended after the ordered generated types.
+    *
+    * Returns None, after reporting an error, when a generated type has a platform-provided field: that field is
+    * outside the generated set, so the types cannot be ordered. */
+  def getTouchedTypes(aadlTypes: AadlTypes, symbolTable: SymbolTable, stateThreads: ISZ[AadlThread],
+                      reporter: Reporter): Option[ISZ[AadlType]] = {
     var generated: Set[AadlType] = Set.empty
     var platformProvided: Set[AadlType] = Set.empty
     var hasPlatformProvidedField: B = F
@@ -676,6 +700,13 @@ object RosUtil {
          port <- thread.getPorts()) {
       port match {
         case d: AadlFeatureData => add(port.feature.identifier.pos, d.aadlType)
+        case _ =>
+      }
+    }
+
+    for (thread <- stateThreads; sv <- getStateVars(thread, symbolTable, aadlTypes)) {
+      sv.aadlTypeOpt match {
+        case Some(t) => add(sv.posOpt, t)
         case _ =>
       }
     }

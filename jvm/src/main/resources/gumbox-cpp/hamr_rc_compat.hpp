@@ -189,8 +189,18 @@ Outcome check(const std::string &id, const Settings &settings, Testable &&testab
   return fromResult(r, l);
 }
 
+/// Replays a failure's token against a property (its id must be the one the failure was found under, and not
+/// empty: RapidCheck runs nothing for an empty id and calls that a success). The result is Failure whenever the
+/// property fails on the token's case, whatever the failure: the caller compares the failure's identity with the
+/// recorded one. A replay that does not fail is an Error ("Reproduced result is not a failure").
 template <typename Testable>
 Outcome replay(const std::string &id, const std::string &token, Testable &&testable) {
+  if (id.empty()) {
+    Outcome o;
+    o.kind = Kind::Error;
+    o.description = "replay needs the property's id";
+    return o;
+  }
   rc::detail::Reproduce rep;
   std::string why;
   if (!decodeToken(token, rep, why)) {

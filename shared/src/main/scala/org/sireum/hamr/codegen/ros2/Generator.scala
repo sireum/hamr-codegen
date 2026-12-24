@@ -245,6 +245,31 @@ object Generator {
   // Populated by resolveTopicBindings; a port absent from the map keeps the path-derived default.
   var topicBindings: Map[ISZ[String], ISZ[String]] = Map.empty
 
+  // The GUMBO state variables of the nodes that get them as members (strict C++: milestone 3 of
+  // doc/CppPythonTestingAndMonitoring-design.md, M3-d), by thread path; set by Ros2Codegen.run each run.
+  var stateVariables: Map[ISZ[String], ISZ[RosUtil.StateVar]] = Map.empty
+
+  // A node's state variables with their C++ types (the messages a port of the type carries)
+  def stateVarDecls(component: AadlThread, packageName: String, datatypeMap: Map[AadlType, Ros2Datatype],
+                    reporter: Reporter): ISZ[(String, String)] = {
+    val interfacesPackageName: String = s"${packageName}_interfaces"
+    var r = ISZ[(String, String)]()
+    for (sv <- stateVariables.get(component.path).getOrElse(ISZ())) {
+      val cppType: String = sv.aadlTypeOpt match {
+        case Some(t) =>
+          datatypeMap.get(t) match {
+            case Some(dtype) => dtype.cppType(interfacesPackageName)
+            case _ =>
+              reporter.error(sv.posOpt, toolName, s"State variable ${sv.name}: its type ${t.name} has no message")
+              s"${interfacesPackageName}::msg::Empty"
+          }
+        case _ => s"${interfacesPackageName}::msg::Empty"
+      }
+      r = r :+ ((sv.name, cppType))
+    }
+    return r
+  }
+
   // The topics an in port subscribes to.  The platform pins the reserved `rosout` port to
   // /rosout; otherwise a resolved binding wins over the path-derived default.
   def subscriptionTopicNames(inPort: AadlPort, derived: ISZ[String]): ISZ[String] = {
@@ -580,6 +605,8 @@ object Generator {
   // supplying their platform-provided payload types.  These become build/runtime dependencies
   // of the generated node packages, so the walk follows generated code: an infrastructure-
   // realized port contributes nothing, since no generated code names its payload type.
+  // The packages of the platform-provided types the nodes' ports carry, and their GUMBO state variables have
+  // (strict C++: stateVariables)
   def getNativePackages(threadComponents: ISZ[AadlThread], datatypeMap: Map[AadlType, Ros2Datatype]): ISZ[String] = {
     var packages: ISZ[String] = IS()
     for (comp <- threadComponents;
@@ -587,6 +614,23 @@ object Generator {
       portAadlTypeOpt(port) match {
         case Some(aadlType) =>
           datatypeMap.get(aadlType) match {
+            case Some(dtype) =>
+              dtype.nativePackageOpt match {
+                case Some(nativePackage) =>
+                  if (!ISZOps(packages).contains(nativePackage)) {
+                    packages = packages :+ nativePackage
+                  }
+                case _ =>
+              }
+            case _ =>
+          }
+        case _ =>
+      }
+    }
+    for (comp <- threadComponents; sv <- stateVariables.get(comp.path).getOrElse(ISZ())) {
+      sv.aadlTypeOpt match {
+        case Some(t) =>
+          datatypeMap.get(t) match {
             case Some(dtype) =>
               dtype.nativePackageOpt match {
                 case Some(nativePackage) =>
@@ -3610,7 +3654,15 @@ object Generator {
       subscriptionHeaders = subscriptionHeaders :+ st""
     }
 
-    val typeIncludes: ISZ[ST] = genCppHeaderFileMsgTypeIncludes(msgTypes)
+    // the messages of the ports, and of the GUMBO state variables (strict C++), which no port of the node may carry
+    // (they are not in MsgType, the ports' variant)
+    var includeTypes: ISZ[String] = msgTypes
+    if (strictAADLMode) {
+      for (sv <- stateVarDecls(component, packageName, datatypeMap, reporter) if !ISZOps(includeTypes).contains(sv._2)) {
+        includeTypes = includeTypes :+ sv._2
+      }
+    }
+    val typeIncludes: ISZ[ST] = genCppHeaderFileMsgTypeIncludes(includeTypes)
     var stdIncludes: ST =
       st"""#include <queue>
           |#include <sstream>"""
@@ -3710,6 +3762,24 @@ object Generator {
         st"""${fileBody}
             |    // Methods to be used to set initial values for data ports
             |    ${(dataPortInitializerHeaders, "\n")}
+          """
+    }
+
+    val stateVars: ISZ[(String, String)] =
+      if (strictAADLMode) stateVarDecls(component, packageName, datatypeMap, reporter) else ISZ()
+    if (stateVars.nonEmpty) {
+      val members: ISZ[ST] = for (sv <- stateVars) yield st"${sv._2} ${sv._1}{};"
+      fileBody =
+        st"""${fileBody}
+            |    //=================================================
+            |    //  G U M B O   S t a t e   V a r i a b l e s
+            |    //=================================================
+            |    // The thread's GUMBO state variables, which its contracts name: the entry points read and write them.
+            |    // Each starts as the default-constructed message (zero, false, the first enum literal, empty strings and
+            |    // unbounded arrays; element-wise in records and fixed arrays) until initialize sets it -- ART's example()
+            |    // but for a Character (' ' in ART) and an unbounded array (one element in ART).  A member of the same name
+            |    // in the node's class would hide one: the node's constructor file refuses it at compile time.
+            |    ${(members, "\n")}
           """
     }
 
@@ -4509,7 +4579,9 @@ object Generator {
   // empty application queue, but reading inputs in the initialize entry point is outside HAMR's
   // semantics.  An
   // init_<port> call in the user's initialize() still overrides the default: in lax mode it replaces
-  // the holder, and in strict mode enqueue keeps only the newest value.
+  // the holder, and in strict mode enqueue keeps only the newest value.  For a node with GUMBO state variables
+  // (strict C++) it begins with one static_assert per state variable, which fails when the node's class declares
+  // a member of that name (one that would hide the generated member of the base class).
   def genCppNodeCtorFile(packageName: String, component: AadlThread,
                          datatypeMap: Map[AadlType, Ros2Datatype], reporter: Reporter): (ISZ[String], ST, B, ISZ[Marker]) = {
     val nodeName = genNodeName(component)
@@ -4527,14 +4599,31 @@ object Generator {
             |
             |""")
 
+    // the GUMBO state variables (strict C++): a member of the node's class of the same name would compile and hide
+    // the generated one, so the build refuses it (&Node::m names the base class only when m is the inherited member)
+    val stateVars: ISZ[(String, String)] = stateVarDecls(component, packageName, datatypeMap, reporter)
+    val stateChecks: ISZ[ST] = for (sv <- stateVars) yield
+      st"""static_assert(std::is_same<decltype(&${nodeName}::${sv._1}), ${sv._2} ${nodeName}_base::*>::value,
+          |    "${nodeName} declares ${sv._1}, which hides the GUMBO state variable ${sv._1} of ${nodeName}_base: remove the declaration");"""
+    val stateChecksOpt: Option[ST] =
+      if (stateVars.isEmpty) None()
+      else Some(
+        st"""// The GUMBO state variables are ${nodeName}_base's: a member of ${nodeName} of the same name would hide one
+            |${(stateChecks, "\n")}
+            |
+            |""")
+    val typeTraitsOpt: Option[ST] = if (stateVars.isEmpty) None() else Some(st"#include <type_traits>\n\n")
+    // one template argument, so that both parts are indented
+    val preamble: ST = st"${stateChecksOpt}${defaultInitsOpt}"
+
     val fileBody =
-      st"""#include "${packageName}/user_headers/${nodeName}${cpp_src_node_header_name_suffix}"
+      st"""${typeTraitsOpt}#include "${packageName}/user_headers/${nodeName}${cpp_src_node_header_name_suffix}"
           |
           |${CommentTemplate.doNotEditComment_slash}
           |
           |${nodeName}::${nodeName}() : ${nodeName}_base()
           |{
-          |    ${defaultInitsOpt}// Invoke initialize entry point
+          |    ${preamble}// Invoke initialize entry point
           |    HAMR_HOOK("INITIALIZE_BEGIN", "${nodeName}");
           |    initialize();
           |    HAMR_HOOK("INITIALIZE_END", "${nodeName}");
@@ -4849,8 +4938,28 @@ object Generator {
             |${(inputs, "\n\n")}
             |
             |"""
-    // one template argument, so that both sections are indented
-    val sections: ST = st"${observationSection}${inputSection}"
+    val stateVars: ISZ[(String, String)] =
+      if (strict) stateVarDecls(component, packageName, datatypeMap, reporter) else ISZ()
+    val stateAccessors: ISZ[ST] = for (sv <- stateVars) yield
+      st"""${sv._2} get_${sv._1}() const {
+          |    return node_->${sv._1};
+          |}
+          |
+          |void put_${sv._1}(const ${sv._2} &value) {
+          |    node_->${sv._1} = value;
+          |}"""
+    val stateSection: ST =
+      if (stateVars.isEmpty) st""
+      else
+        st"""//=================================================
+            |//  S t a t e   v a r i a b l e s  (GUMBO: the thread running the entry points owns them, so read and set
+            |//  them between calls, or from an observer)
+            |//=================================================
+            |${(stateAccessors, "\n\n")}
+            |
+            |"""
+    // one template argument, so that the sections are indented
+    val sections: ST = st"${observationSection}${stateSection}${inputSection}"
     val observerError: ST =
       st"std::exception_ptr observerError_;  // the first exception an observer threw during the call"
     // with the lax handlers' frozen events (one template argument, so that it is indented)

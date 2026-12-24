@@ -35,6 +35,9 @@ object RosLinter {
     checkHybridThreads(options, symbolTable, reporter)
     if (options.ros2NodesLanguage == CodegenNodesCodeLanguage.Cpp) {
       checkTestApiNames(symbolTable, reporter)
+      if (options.strictAadlMode) {
+        checkStateVariableNames(symbolTable, aadlTypes, reporter)
+      }
     }
     checkDispatchTriggers(symbolTable = symbolTable,
       honoured = options.strictAadlMode && options.ros2NodesLanguage == CodegenNodesCodeLanguage.Cpp, reporter = reporter)
@@ -106,6 +109,70 @@ object RosLinter {
          p <- thread.getPorts() if p.direction == Direction.In && p.identifier == "concrete_inputs") {
       reporter.error(p.posOpt, Ros2Codegen.toolName,
         s"${thread.identifier}.${p.identifier}: an in port named concrete_inputs clashes with the test API's put_concrete_inputs; rename the port")
+    }
+  }
+
+  // C++ keywords and alternative tokens (a state variable becomes a C++ member of its name)
+  val cppKeywords: ISZ[String] = ISZ(
+    "alignas", "alignof", "and", "and_eq", "asm", "auto", "bitand", "bitor", "bool", "break", "case", "catch", "char",
+    "char8_t", "char16_t", "char32_t", "class", "compl", "concept", "const", "consteval", "constexpr", "constinit",
+    "const_cast", "continue", "co_await", "co_return", "co_yield", "decltype", "default", "delete", "do", "double",
+    "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "float", "for", "friend", "goto", "if",
+    "inline", "int", "long", "mutable", "namespace", "new", "noexcept", "not", "not_eq", "nullptr", "operator", "or",
+    "or_eq", "private", "protected", "public", "register", "reinterpret_cast", "requires", "return", "short", "signed",
+    "sizeof", "static", "static_assert", "static_cast", "struct", "switch", "template", "this", "thread_local",
+    "throw", "true", "try", "typedef", "typeid", "typename", "union", "unsigned", "using", "virtual", "void",
+    "volatile", "wchar_t", "while", "xor", "xor_eq",
+    // macros of the C library and of the compilers on Linux
+    "errno", "assert", "linux", "unix", "NULL", "EOF")
+
+  // The names the generated node classes define for themselves (besides the per-port names, which the prefixes
+  // below cover, and the internals, which end with '_'), the rclcpp::Node members they use, and concrete_inputs (the
+  // test API's put_concrete_inputs).  (The test API's own members, failures() and the like, are another class's.)
+  val nodeMemberNames: ISZ[String] = ISZ(
+    "MsgType", "InPort", "PortQueues", "initialize", "timeTriggered", "timeTriggeredCaller", "sendOutputs", "enqueue",
+    "completeInitialization", "awaitInitializationSubscribers", "dispatch", "dispatchArt", "clearEvents",
+    "testFailure", "testObserve", "invoke", "receiveInputs", "pendingTriggers", "queuesOf", "handleMsg",
+    "inDataPortTupleVector", "outPortTupleVector", "dataSubscriptionHandler", "eventSubscriptionHandler",
+    "applicationQueue", "infrastructureQueue", "heldSeq", "concrete_inputs",
+    "now", "create_publisher", "create_subscription", "create_wall_timer", "create_timer", "create_callback_group",
+    "create_client", "create_service", "declare_parameter", "set_parameter", "set_parameters", "count_publishers",
+    "count_subscribers", "shared_from_this")
+
+  // Prefixes of the generated per-port and per-state-variable members ("<prefix>_<name>")
+  val nodeMemberPrefixes: ISZ[String] = ISZ(
+    "get", "put", "has", "init", "accept", "handle", "invoke", "call", "dispatch", "captured", "frozen", "staged",
+    "applicationIn", "applicationOut", "infrastructureIn", "infrastructureOut", "heldSeqIn", "example", "absentLog",
+    "frozenEvent", "event", "hamr", "stage", "sendOut", "seqIn")
+
+  // A strict C++ node's GUMBO state variables become members of its base class, with get_/put_ in its test API
+  // (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md, M3-d): a name the node or its test API already
+  // uses, or one C++ does not allow, would not compile or would silently hide another member.
+  def checkStateVariableNames(symbolTable: SymbolTable, aadlTypes: AadlTypes, reporter: Reporter): Unit = {
+    for (thread <- symbolTable.getThreads() if !RosUtil.isPlatformProvidedComponent(thread) && !RosUtil.isMicroRos(thread)) {
+      val nodeName = Generator.genNodeName(thread)
+      val portNames: ISZ[String] = for (p <- thread.getPorts()) yield p.identifier
+      for (sv <- RosUtil.getStateVars(thread, symbolTable, aadlTypes)) {
+        val n = sv.name
+        var prefixWhy: Option[String] = None()
+        for (pre <- nodeMemberPrefixes if prefixWhy.isEmpty && ops.StringOps(n).startsWith(s"${pre}_")) {
+          prefixWhy = Some(s"starts with ${pre}_, as the node's generated per-port members do")
+        }
+        val why: Option[String] =
+          if (ISZOps(cppKeywords).contains(n)) Some("is a C++ keyword")
+          else if (ops.StringOps(n).startsWith("_") || ops.StringOps(n).contains("__")) Some("is reserved in C++ (a leading underscore or a double underscore)")
+          else if (ops.StringOps(n).endsWith("_")) Some("ends with '_', as the node's generated internals do")
+          else if (ISZOps(portNames).contains(n)) Some(s"is also a port of ${thread.identifier}: their test API get_/put_ would clash")
+          else if (ISZOps(nodeMemberNames).contains(n)) Some("is a member the generated node defines or uses")
+          else if (ops.StringOps(n).startsWith(s"${nodeName}_")) Some(s"starts with the node's name, ${nodeName}_, as the node's generated members do")
+          else prefixWhy
+        why match {
+          case Some(w) =>
+            reporter.error(sv.posOpt, Ros2Codegen.toolName,
+              s"${thread.identifier}: the GUMBO state variable $n $w; rename it (a strict C++ node declares its state variables as members)")
+          case _ =>
+        }
+      }
     }
   }
 

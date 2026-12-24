@@ -42,7 +42,22 @@ object Ros2Codegen {
 
     mapConnections(symbolTable.rootSystem, symbolTable, options.invertTopicBinding, reporter)
 
-    if (!mapDatatypes(aadlTypes, symbolTable, reporter)) {
+    // the nodes that get their GUMBO state variables as members: strict C++ (milestone 3, M3-d; lax with
+    // milestone 4), so their state variables' types are messages too
+    val stateThreads: ISZ[AadlThread] =
+      if (options.strictAadlMode && options.ros2NodesLanguage == CodegenNodesCodeLanguage.Cpp)
+        for (t <- threadComponents if !RosUtil.isPlatformProvidedComponent(t) && !RosUtil.isMicroRos(t)) yield t
+      else ISZ()
+    var svs: Map[ISZ[String], ISZ[RosUtil.StateVar]] = Map.empty
+    for (t <- stateThreads) {
+      val vs = RosUtil.getStateVars(t, symbolTable, aadlTypes)
+      if (vs.nonEmpty) {
+        svs = svs + t.path ~> vs
+      }
+    }
+    Generator.stateVariables = svs
+
+    if (!mapDatatypes(aadlTypes, symbolTable, stateThreads, reporter)) {
       // the datatypes the remaining checks run against could not be determined
       return (Ros2Results(ISZ()), store)
     }
@@ -232,8 +247,8 @@ object Ros2Codegen {
   }
 
   // Returns F, after reporting an error, when the touched types cannot be determined
-  def mapDatatypes(aadlTypes: AadlTypes, symbolTable: SymbolTable, reporter: Reporter): B = {
-    RosUtil.getTouchedTypes(aadlTypes, symbolTable, reporter) match {
+  def mapDatatypes(aadlTypes: AadlTypes, symbolTable: SymbolTable, stateThreads: ISZ[AadlThread], reporter: Reporter): B = {
+    RosUtil.getTouchedTypes(aadlTypes, symbolTable, stateThreads, reporter) match {
       case Some(touchedTypes) =>
         for (t <- touchedTypes) {
           resolveDatatype(t, reporter)

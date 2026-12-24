@@ -58,7 +58,10 @@ object Ros2GumboxC {
   val empty: Pkg = Pkg(files = ISZ(), sources = ISZ(), libraries = ISZ(), nodes = ISZ())
 
   /** The C GUMBOX of `threads` (the package's strict C++ threads) for the package `pkgName`; empty when none
-    * of them has contracts the C GUMBOX checks (then only the run's warnings and errors are reported). */
+    * of them has contracts the C GUMBOX checks (then only the run's warnings are reported). The C GUMBOX's
+    * errors (a contract it cannot translate yet, a name clash) are reported as **warnings**: the thread they
+    * concern gets no C GUMBOX and no property test, and the node package is generated all the same (an error
+    * would stop the whole ROS 2 generation of a model arsit accepts). */
   def generate(pkgName: String, threads: ISZ[AadlThread], symbolTable: SymbolTable, aadlTypes: AadlTypes,
                store: Store, maxStringSize: Z, reporter: Reporter): Pkg = {
     if (threads.isEmpty) {
@@ -67,13 +70,22 @@ object Ros2GumboxC {
     val r = Reporter.create
     val f = GumboCGen.generateFor(symbolTable = symbolTable, aadlTypes = aadlTypes, store = store,
       maxStringSize = maxStringSize, threads = for (t <- threads) yield t.path, reporter = r)
-    if (f.threads.isEmpty) {
-      for (m <- r.messages if !m.isInfo) {
+    var problems: Z = 0
+    for (m <- r.messages) {
+      if (m.isError && !m.isInternalError) {
+        problems = problems + 1
+        reporter.warn(m.posOpt, m.kind, m.text)
+      } else if (!m.isInfo || f.threads.nonEmpty) {
         reporter.report(m)
       }
+    }
+    if (problems > 0) {
+      reporter.warn(None(), toolName,
+        s"The C GUMBOX reported $problems problem(s), above as warnings: the threads they concern get no C GUMBOX and no property test; the ROS 2 packages are generated without them")
+    }
+    if (f.threads.isEmpty) {
       return empty
     }
-    reporter.reports(r.messages)
 
     val runtime = getRuntime(store)
     if (runtime.isEmpty) {
@@ -247,7 +259,13 @@ object Ros2GumboxC {
           |endif()"""
     return st"""# The C GUMBOX (include/$pkgName/gumbox and src/gumbox, regenerated) of the nodes with contracts, and
                |# each such node's generated property test, test/<node>_gumbox_test.cpp, built as <node>_gumbox_test
-               |# (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md).
+               |# (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md).  They fetch RapidCheck: build with
+               |# -DHAMR_PROPERTY_TESTS=OFF to leave them out (an offline build without the source override below).
+               |option(HAMR_PROPERTY_TESTS "Build the C GUMBOX property tests (fetches RapidCheck)" ON)
+               |if(HAMR_PROPERTY_TESTS)
+               |if(CMAKE_VERSION VERSION_LESS 3.15)
+               |    message(FATAL_ERROR "The C GUMBOX property tests need CMake 3.15 or later (FetchContent, generator expressions); build with -DHAMR_PROPERTY_TESTS=OFF")
+               |endif()
                |find_package(Threads REQUIRED)
                |add_library($lib STATIC
                |    ${(p.sources, "\n")})
@@ -255,10 +273,11 @@ object Ros2GumboxC {
                |    POSITION_INDEPENDENT_CODE ON)
                |target_include_directories($lib PUBLIC include/$pkgName/gumbox)
                |target_link_libraries($lib PUBLIC ${(libs, " ")})
-               |if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
-               |    # the C GUMBOX's float semantics: no contraction of float expressions (and no -ffast-math)
-               |    target_compile_options($lib PUBLIC -ffp-contract=off)
-               |endif()
+               |# the C GUMBOX's float semantics: no contraction of float expressions (and no -ffast-math), in the C GUMBOX
+               |# and in the C++ that links it
+               |target_compile_options($lib PUBLIC
+               |    $$<$$<COMPILE_LANG_AND_ID:C,GNU,Clang,AppleClang>:-ffp-contract=off>
+               |    $$<$$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-ffp-contract=off>)
                |# RapidCheck: the pinned commit's archive, hash-checked; for an offline build set
                |# FETCHCONTENT_SOURCE_DIR_RAPIDCHECK to an unpacked copy of that commit.  Its tests, examples and test
                |# framework integrations stay off (ament's googletest is the only one), and it is not installed.
@@ -278,6 +297,7 @@ object Ros2GumboxC {
                |    FetchContent_Populate(rapidcheck)
                |    add_subdirectory($${rapidcheck_SOURCE_DIR} $${rapidcheck_BINARY_DIR} EXCLUDE_FROM_ALL)
                |endif()
-               |${(tests, "\n")}"""
+               |${(tests, "\n")}
+               |endif()"""
   }
 }
