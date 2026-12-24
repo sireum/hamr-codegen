@@ -133,10 +133,13 @@ object GumboCGen {
 
   /** A thread's files: `<prefix>_gumbox.h` and `.c`, the C++ facade `<prefix>_gumbox.hpp`, and its
     * containers' codec wrappers `<prefix>_codec.h`; its classifier and its containers' sorted
-    * parameters (for the descriptors). */
+    * parameters (for the descriptors); and which container predicates it has
+    * (`initialize_IEP_Post_Container`, `compute_CEP_Pre_Container`, `compute_CEP_Post_Container`: each only when
+    * the thread has contracts of that kind). */
   @datatype class ThreadFiles(val path: IdPath, val classifier: String, val prefix: String, val header: ST, val source: ST,
                               val cppHeader: ST, val codecHeader: ST, val predicates: Z, val clauses: Z, val preds: ISZ[Pred],
-                              val pre: ISZ[Param], val post: ISZ[Param])
+                              val pre: ISZ[Param], val post: ISZ[Param],
+                              val hasIepPost: B, val hasCepPre: B, val hasCepPost: B)
 
   /** The model's C GUMBOX: the portable types, the C++ facade's common header `hamr_gumbox.hpp`, the
     * datatype invariants (if any type has one, with their C++ facade), the files of each thread
@@ -1541,7 +1544,10 @@ import GumboCGen._
       clauses = leaves.size,
       preds = preds,
       pre = sortParams(inPorts ++ preParams),
-      post = sortParams(outPorts ++ postParams)))
+      post = sortParams(outPorts ++ postParams),
+      hasIepPost = iepPost.nonEmpty,
+      hasCepPre = cepPre.nonEmpty,
+      hasCepPost = cepPost.nonEmpty))
   }
 }
 

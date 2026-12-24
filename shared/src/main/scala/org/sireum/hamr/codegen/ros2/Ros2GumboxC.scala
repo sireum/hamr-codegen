@@ -196,11 +196,25 @@ object Ros2GumboxC {
         s"The C GUMBOX's type ${u._1} has no ROS adapter: ${u._2}; the property tests of the nodes using it cannot convert its values")
     }
 
-    // the nodes, and their generated property tests
+    // the nodes, their harnesses and their generated property tests
+    header(Ros2GumboxHarness.commonHeaderName, Ros2GumboxHarness.commonHeader)
     var nodes = ISZ[Node]()
+    var harnessed = ISZ[String]()
     for (tf <- f.threads) {
       for (t <- threads if t.path == tf.path) {
-        nodes = nodes :+ Node(nodeName = Generator.genNodeName(t), path = t.path, prefix = tf.prefix)
+        val node = Node(nodeName = Generator.genNodeName(t), path = t.path, prefix = tf.prefix)
+        nodes = nodes :+ node
+        Ros2GumboxHarness.describeNode(thread = t, tf = tf, datatypeMap = datatypeMap, interfacesPkg = s"${pkgName}_interfaces") match {
+          case Either.Left((ins, outs, svs)) =>
+            val sporadic = Generator.isSporadic(t)
+            val h = Ros2GumboxHarness.nodeHeader(pkgName = pkgName, node = node, sporadic = sporadic,
+              triggers = if (sporadic) Generator.dispatchTriggers(t) else ISZ(), tf = tf, ins = ins, outs = outs, svs = svs)
+            files = files :+ ((ISZ("src", pkgName, "include", pkgName, "test", Ros2GumboxHarness.nodeHeaderName(node.nodeName)),
+              regenerated(h), T, ISZ[Marker]()))
+            harnessed = harnessed :+ node.nodeName
+          case Either.Right(why) =>
+            reporter.warn(None(), toolName, s"The node ${node.nodeName} gets no C GUMBOX harness: $why")
+        }
       }
     }
     val names: ISZ[String] = for (t <- threads) yield Generator.genNodeName(t)
@@ -209,7 +223,7 @@ object Ros2GumboxC {
         s"The node ${n.nodeName}'s property test ${n.nodeName}_gumbox_test would have the name of node ${other}'s test: rename one of them")
     }
     for (n <- nodes) {
-      files = files :+ ((ISZ("src", pkgName, "test", s"${n.nodeName}_gumbox_test.cpp"), genPropertyTest(pkgName, n), T,
+      files = files :+ ((ISZ("src", pkgName, "test", s"${n.nodeName}_gumbox_test.cpp"), genPropertyTest(pkgName, n, ops.ISZOps(harnessed).contains(n.nodeName)), T,
         ISZ[Marker]()))
     }
     return Pkg(files = files, sources = sources, libraries = libraries, nodes = nodes)
@@ -226,15 +240,19 @@ object Ros2GumboxC {
   }
 
   /** `test/<node>_gumbox_test.cpp` (regenerated): for now the build of the property test binary only -- the C
-    * GUMBOX library, RapidCheck through hamr_rc_compat.hpp, the ROS adapters and the node's test API in one gtest -- until the
-    * harness (milestone 3, pieces 3e and 3f) generates the properties here. */
-  @pure def genPropertyTest(pkgName: String, n: Node): ST = {
+    * GUMBOX library, RapidCheck through hamr_rc_compat.hpp, the ROS adapters, the node's harness (when it has one) and
+    * test API in one gtest -- until the properties (milestone 3, piece 3f) are generated here. */
+  @pure def genPropertyTest(pkgName: String, n: Node, hasHarness: B): ST = {
     val ns = GumboCTypes.mangle(n.path)
+    val harnessInclude: Option[ST] =
+      if (hasHarness) Some(st"#include \"$pkgName/test/${Ros2GumboxHarness.nodeHeaderName(n.nodeName)}\"") else None()
+    val harnessCheck: Option[ST] =
+      if (hasHarness) Some(st"EXPECT_FALSE(${n.nodeName}_gumbox::triggers().empty()) << \"the harness has an entry point\";") else None()
     return st"""// The C GUMBOX property tests of node ${n.nodeName} (thread ${(n.path, ".")}): milestone 3 of
                |// doc/CppPythonTestingAndMonitoring-design.md.
                |// ${CommentTemplate.doNotEditComment}
                |// This version checks the build: the C GUMBOX library (${pkgName}_gumbox), RapidCheck through
-               |// $rcCompatHeader, the ROS adapters and the node's test API in one test binary; the properties come with the harness.
+               |// $rcCompatHeader, the ROS adapters, the node's harness and test API in one test binary; the properties come with 3f.
                |#include <gtest/gtest.h>
                |
                |#include <type_traits>
@@ -243,6 +261,7 @@ object Ros2GumboxC {
                |#include "${n.prefix}_gumbox.hpp"
                |#include "${Ros2GumboxAdapters.headerName}"
                |#include "$pkgName/test/${n.nodeName}_test_api.hpp"
+               |$harnessInclude
                |
                |namespace gx = hamr::gumbox::$ns;
                |
@@ -252,6 +271,7 @@ object Ros2GumboxC {
                |  const hamr::rc_compat::Outcome o =
                |    hamr::rc_compat::check("${n.nodeName}_gumbox.builds", hamr::rc_compat::Settings(), [] { RC_ASSERT(true); });
                |  EXPECT_EQ(o.kind, hamr::rc_compat::Kind::Success) << o.description;
+               |  $harnessCheck
                |}
                |"""
   }
