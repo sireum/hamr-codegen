@@ -322,19 +322,38 @@ object GumboCGen {
   /** The C GUMBOX of a model, with the given codec backends' generated files. */
   def generateWith(symbolTable: SymbolTable, aadlTypes: AadlTypes, store: Store, maxStringSize: Z,
                    codecs: ISZ[GumboCCodecGen], reporter: Reporter): Files = {
-    return GumboCGenerator(symbolTable, aadlTypes, store, maxStringSize, codecs, reporter).generate()
+    return GumboCGenerator(symbolTable = symbolTable, aadlTypes = aadlTypes, store = store, maxStringSize = maxStringSize,
+      codecs = codecs, only = None(), reporter = reporter).generate()
+  }
+
+  /** The C GUMBOX of a model with the sergen JSON codec backend, its thread files for `threads` only (a
+    * platform's nodes: the ROS 2 C++ package's).  The portable types and the datatype invariants are the whole
+    * model's; the other threads get no files, are not in the summary, and their devices are not reported. */
+  def generateFor(symbolTable: SymbolTable, aadlTypes: AadlTypes, store: Store, maxStringSize: Z,
+                  threads: ISZ[IdPath], reporter: Reporter): Files = {
+    return GumboCGenerator(symbolTable = symbolTable, aadlTypes = aadlTypes, store = store, maxStringSize = maxStringSize,
+      codecs = ISZ(SergenJsonCodecGen()), only = Some(threads), reporter = reporter).generate()
   }
 }
 
 import GumboCGen._
 
-/** One generation run over a model (`GumboCGen.generate`). */
+/** One generation run over a model (`GumboCGen.generate`); `only`, if given, the threads that get files. */
 @record class GumboCGenerator(val symbolTable: SymbolTable,
                               val aadlTypes: AadlTypes,
                               val store: Store,
                               val maxStringSize: Z,
                               val codecs: ISZ[GumboCCodecGen],
+                              val only: Option[ISZ[IdPath]],
                               val reporter: Reporter) {
+
+  /** whether a thread is one this run generates files for */
+  @pure def wanted(t: AadlThread): B = {
+    only match {
+      case Some(ps) => return ops.ISZOps(ps).contains(t.path)
+      case _ => return T
+    }
+  }
 
   // the model types the emitted expressions name, and whether they name hamr_String (every emitter's)
   var exprTypes: ISZ[AadlType] = ISZ()
@@ -376,7 +395,7 @@ import GumboCGen._
     // in case (`pp.t`, `PP.t`: the include guards are upper case, and on a case-insensitive file
     // system the files coincide): neither gets files
     val accepted: ISZ[AadlThread] =
-      if (typesOk) for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) yield t
+      if (typesOk) for (t <- symbolTable.getThreads() if wanted(t) && ops.ISZOps(portable.acceptedThreads).contains(t.path)) yield t
       else ISZ()
     val prefixes: ISZ[String] = for (t <- accepted) yield ops.StringOps(threadPrefix(t)).toLower
     for (i <- accepted.indices) {
@@ -396,16 +415,16 @@ import GumboCGen._
         }
       }
     }
-    for (t <- symbolTable.getThreads() if !ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
+    for (t <- symbolTable.getThreads() if wanted(t) && !ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
       skipped = skipped :+ st"${(t.path, ".")}: none (outside the C GUMBOX profile, reported)"
     }
     if (!typesOk) {
-      for (t <- symbolTable.getThreads() if ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
+      for (t <- symbolTable.getThreads() if wanted(t) && ops.ISZOps(portable.acceptedThreads).contains(t.path)) {
         skipped = skipped :+ st"${(t.path, ".")}: none (the portable types have errors, reported)"
       }
     }
     // devices: arsit's GumboX covers them, the C GUMBOX does not yet
-    for (d <- symbolTable.getDevices() if ops.ISZOps(symbolTable.annexClauseInfos.get(d.path).getOrElse(ISZ())).exists((i: AnnexClauseInfo) => i.isInstanceOf[GclAnnexClauseInfo])) {
+    for (d <- symbolTable.getDevices() if only.isEmpty && ops.ISZOps(symbolTable.annexClauseInfos.get(d.path).getOrElse(ISZ())).exists((i: AnnexClauseInfo) => i.isInstanceOf[GclAnnexClauseInfo])) {
       reporter.warn(d.component.identifier.pos, GumboCGen.toolName,
         s"${d.identifier} is a device: the C GUMBOX does not generate a device's contracts yet")
     }

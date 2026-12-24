@@ -19,7 +19,7 @@ import org.sireum.hamr.codegen.microkit.util.{JvmMicrokitUtil, MicrokitUtil}
 import org.sireum.hamr.ir.Aadl
 import org.sireum.message._
 import org.sireum.ops.StringOps
-import org.sireum.hamr.codegen.ros2.Ros2Codegen
+import org.sireum.hamr.codegen.ros2.{JvmRos2Gumbox, Ros2Codegen, Ros2GumboxC}
 
 object CodeGen {
 
@@ -229,7 +229,9 @@ object CodeGen {
     }
 
     if (~reporter.hasError && runRos2) {
-      val results = Ros2Codegen().run(rmodel, modOptions, aadlTypes, symbolTable, plugins, localStore, reporter)
+      // the C GUMBOX runtime and the property tests' support headers, JVM resources (Ros2GumboxC)
+      val ros2Store = Ros2GumboxC.putRuntime(localStore, JvmRos2Gumbox.getRuntimeFiles)
+      val results = Ros2Codegen().run(rmodel, modOptions, aadlTypes, symbolTable, plugins, ros2Store, reporter)
       localStore = results._2
       if (!reporter.hasError) {
         writeOutResources(results._1.resources, reporter)

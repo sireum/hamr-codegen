@@ -1,0 +1,283 @@
+// #Sireum
+package org.sireum.hamr.codegen.ros2
+
+import org.sireum._
+import org.sireum.hamr.codegen.common.CommonUtil.{IdPath, MapValue, Store}
+import org.sireum.hamr.codegen.common.containers.Marker
+import org.sireum.hamr.codegen.common.gumboc.{GumboCDesc, GumboCGen, GumboCTypes}
+import org.sireum.hamr.codegen.common.symbols.{AadlThread, SymbolTable}
+import org.sireum.hamr.codegen.common.templates.CommentTemplate
+import org.sireum.hamr.codegen.common.types.AadlTypes
+import org.sireum.message.Reporter
+
+/** The C GUMBOX in the ROS 2 C++ node package (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md, M3-e):
+  * the C GUMBOX of the package's strict C++ threads with contracts in `include/<pkg>/gumbox/` and
+  * `src/gumbox/` (regenerated), built as the static library `<pkg>_gumbox` inside `if(BUILD_TESTING)`, and per
+  * such node the generated property test `test/<node>_gumbox_test.cpp`, built as `<node>_gumbox_test` with
+  * RapidCheck (the pinned commit's archive, hash-checked; `FETCHCONTENT_SOURCE_DIR_RAPIDCHECK` for an offline
+  * build) and the C++ support header `hamr_rc_compat.hpp`.
+  *
+  * P and PS forms: the C containers are the PS form (milestone 1). A P-form trial runs on a freshly
+  * initialized node, so its vector is recorded as a PS container whose pre-state is the state the trial
+  * observed, with the form named in the replay metadata (3f): replaying it as PS reproduces the trial, and
+  * the descriptors, codec tags and schema hashes stay those of milestone 1. */
+object Ros2GumboxC {
+
+  val toolName: String = "Ros2GumboxC"
+
+  val KEY_RUNTIME: String = "KEY_ROS2_GUMBOX_RUNTIME"
+
+  /** RapidCheck's pinned commit and the SHA-256 of GitHub's archive of it (milestone 3, piece 3s) */
+  val rapidcheckPin: String = "2c3c4365aca21ef4e612768fdc95b1ce8b39a651"
+  val rapidcheckSha256: String = "d7c87d2a728b9cd7adec09aed44f34938cd1b0928b373f9b490c5b2f6d5ab9dc"
+
+  val rcCompatHeader: String = "hamr_rc_compat.hpp"
+
+  /** the runtime files the JVM side supplies, by "gumbox-c/<name>" and "gumbox-cpp/<name>" */
+  @strictpure def getRuntime(store: Store): Map[String, String] =
+    store.get(KEY_RUNTIME) match {
+      case Some(m) => m.asInstanceOf[MapValue[String, String]].map
+      case _ => Map.empty[String, String]
+    }
+
+  @strictpure def putRuntime(store: Store, files: Map[String, String]): Store =
+    store + KEY_RUNTIME ~> MapValue(files)
+
+  /** A node with a C GUMBOX: its node name (`<node>_lib`, `<node>_gumbox_test`), its thread's path and C prefix. */
+  @datatype class Node(val nodeName: String, val path: IdPath, val prefix: String)
+
+  /** What the package gets: its files (Generator's tuples), the library's sources (package-relative), the
+    * libraries the library links, and the nodes with a C GUMBOX. */
+  @datatype class Pkg(val files: ISZ[(ISZ[String], ST, B, ISZ[Marker])],
+                      val sources: ISZ[String],
+                      val libraries: ISZ[String],
+                      val nodes: ISZ[Node]) {
+    @strictpure def isEmpty: B = nodes.isEmpty
+  }
+
+  val empty: Pkg = Pkg(files = ISZ(), sources = ISZ(), libraries = ISZ(), nodes = ISZ())
+
+  /** The C GUMBOX of `threads` (the package's strict C++ threads) for the package `pkgName`; empty when none
+    * of them has contracts the C GUMBOX checks (then only the run's warnings and errors are reported). */
+  def generate(pkgName: String, threads: ISZ[AadlThread], symbolTable: SymbolTable, aadlTypes: AadlTypes,
+               store: Store, maxStringSize: Z, reporter: Reporter): Pkg = {
+    if (threads.isEmpty) {
+      return empty
+    }
+    val r = Reporter.create
+    val f = GumboCGen.generateFor(symbolTable = symbolTable, aadlTypes = aadlTypes, store = store,
+      maxStringSize = maxStringSize, threads = for (t <- threads) yield t.path, reporter = r)
+    if (f.threads.isEmpty) {
+      for (m <- r.messages if !m.isInfo) {
+        reporter.report(m)
+      }
+      return empty
+    }
+    reporter.reports(r.messages)
+
+    val runtime = getRuntime(store)
+    if (runtime.isEmpty) {
+      reporter.error(None(), toolName,
+        "The C GUMBOX runtime is not available on this platform (it is a JVM resource): the C++ nodes get no C GUMBOX")
+      return empty
+    }
+
+    val incDir: ISZ[String] = ISZ("src", pkgName, "include", pkgName, "gumbox")
+    val srcDir: ISZ[String] = ISZ("src", pkgName, "src", "gumbox")
+    var files = ISZ[(ISZ[String], ST, B, ISZ[Marker])]()
+    var sources = ISZ[String]()
+    def header(name: String, content: ST): Unit = {
+      files = files :+ ((incDir :+ name, regenerated(content), T, ISZ[Marker]()))
+    }
+    def source(name: String, content: ST): Unit = {
+      files = files :+ ((srcDir :+ name, regenerated(content), T, ISZ[Marker]()))
+      sources = sources :+ s"src/gumbox/$name"
+    }
+    def runtimeFile(dir: String, name: String): Option[ST] = {
+      runtime.get(s"$dir/$name") match {
+        case Some(text) => return Some(st"$text")
+        case _ =>
+          reporter.error(None(), toolName, s"The C GUMBOX runtime file $dir/$name is missing")
+          return None()
+      }
+    }
+
+    // the runtime: the header every file includes, and the codec backends' runtime sources and headers
+    var rtHeaders = ISZ[String]("hamr_gumbox_rt.h")
+    var rtSources = ISZ[String]()
+    var libraries = ISZ[String]()
+    for (c <- f.codecs) {
+      for (h <- c.deps.runtimeHeaders if !ops.ISZOps(rtHeaders).contains(h)) {
+        rtHeaders = rtHeaders :+ h
+      }
+      for (s <- c.deps.runtimeSources if !ops.ISZOps(rtSources).contains(s)) {
+        rtSources = rtSources :+ s
+      }
+      for (l <- c.deps.libraries if !ops.ISZOps(libraries).contains(l)) {
+        libraries = libraries :+ l
+      }
+    }
+    for (h <- rtHeaders) {
+      runtimeFile("gumbox-c", h) match {
+        case Some(c) => header(h, c)
+        case _ =>
+      }
+    }
+    for (s <- rtSources) {
+      runtimeFile("gumbox-c", s) match {
+        case Some(c) => source(s, c)
+        case _ =>
+      }
+    }
+    runtimeFile("gumbox-cpp", rcCompatHeader) match {
+      case Some(c) => header(rcCompatHeader, c)
+      case _ =>
+    }
+
+    // the model's files
+    header("hamr_gumbox_types.h", f.types)
+    header("hamr_gumbox.hpp", f.cppHeader)
+    f.invariantsHeader match {
+      case Some(h) => header(s"${GumboCGen.invariantsName}.h", h)
+      case _ =>
+    }
+    f.invariantsSource match {
+      case Some(s) => source(s"${GumboCGen.invariantsName}.c", s)
+      case _ =>
+    }
+    f.invariantsCppHeader match {
+      case Some(h) => header(s"${GumboCGen.invariantsName}.hpp", h)
+      case _ =>
+    }
+    for (t <- f.threads) {
+      header(s"${t.prefix}_gumbox.h", t.header)
+      source(s"${t.prefix}_gumbox.c", t.source)
+      header(s"${t.prefix}_gumbox.hpp", t.cppHeader)
+      header(s"${t.prefix}_codec.h", t.codecHeader)
+    }
+    f.descHeader match {
+      case Some(h) => header(GumboCDesc.headerName, h)
+      case _ =>
+    }
+    f.descSource match {
+      case Some(s) => source(GumboCDesc.sourceName, s)
+      case _ =>
+    }
+    // (not the schema text, hamr_gumbox_schema.txt: the descriptors' hashes are over it as it is, and a regenerated
+    // file must carry the do-not-edit comment; the hashes are compiled into the descriptors)
+    for (c <- f.codecs; cf <- c.files) {
+      if (ops.StringOps(cf._1).endsWith(".c")) {
+        source(cf._1, cf._2)
+      } else {
+        header(cf._1, cf._2)
+      }
+    }
+
+    // the nodes, and their generated property tests
+    var nodes = ISZ[Node]()
+    for (tf <- f.threads) {
+      for (t <- threads if t.path == tf.path) {
+        nodes = nodes :+ Node(nodeName = Generator.genNodeName(t), path = t.path, prefix = tf.prefix)
+      }
+    }
+    val names: ISZ[String] = for (t <- threads) yield Generator.genNodeName(t)
+    for (n <- nodes; other <- names if other == s"${n.nodeName}_gumbox") {
+      reporter.error(None(), toolName,
+        s"The node ${n.nodeName}'s property test ${n.nodeName}_gumbox_test would have the name of node ${other}'s test: rename one of them")
+    }
+    for (n <- nodes) {
+      files = files :+ ((ISZ("src", pkgName, "test", s"${n.nodeName}_gumbox_test.cpp"), genPropertyTest(pkgName, n), T,
+        ISZ[Marker]()))
+    }
+    return Pkg(files = files, sources = sources, libraries = libraries, nodes = nodes)
+  }
+
+  /** a regenerated C or C++ file: with the do-not-edit comment ResourceUtil requires (the runtime and the C
+    * GUMBOX's own files say "Do not edit: generated by HAMR codegen" in their own words) */
+  @pure def regenerated(content: ST): ST = {
+    if (ops.StringOps(content.render).contains(CommentTemplate.doNotEditComment)) {
+      return content
+    }
+    return st"""/* ${CommentTemplate.doNotEditComment} */
+               |$content"""
+  }
+
+  /** `test/<node>_gumbox_test.cpp` (regenerated): for now the build of the property test binary only -- the C
+    * GUMBOX library, RapidCheck through hamr_rc_compat.hpp, and the node's test API in one gtest -- until the
+    * harness (milestone 3, pieces 3e and 3f) generates the properties here. */
+  @pure def genPropertyTest(pkgName: String, n: Node): ST = {
+    val ns = GumboCTypes.mangle(n.path)
+    return st"""// The C GUMBOX property tests of node ${n.nodeName} (thread ${(n.path, ".")}): milestone 3 of
+               |// doc/CppPythonTestingAndMonitoring-design.md.
+               |// ${CommentTemplate.doNotEditComment}
+               |// This version checks the build: the C GUMBOX library (${pkgName}_gumbox), RapidCheck through
+               |// $rcCompatHeader and the node's test API in one test binary; the properties come with the harness.
+               |#include <gtest/gtest.h>
+               |
+               |#include <type_traits>
+               |
+               |#include "$rcCompatHeader"
+               |#include "${n.prefix}_gumbox.hpp"
+               |#include "$pkgName/test/${n.nodeName}_test_api.hpp"
+               |
+               |namespace gx = hamr::gumbox::$ns;
+               |
+               |TEST(${n.nodeName}_gumbox, Builds) {
+               |  static_assert(std::is_trivially_copyable<gx::PreState>::value, "a pre-state container is plain data");
+               |  static_assert(std::is_trivially_copyable<gx::PostState>::value, "a post-state container is plain data");
+               |  const hamr::rc_compat::Outcome o =
+               |    hamr::rc_compat::check("${n.nodeName}_gumbox.builds", hamr::rc_compat::Settings(), [] { RC_ASSERT(true); });
+               |  EXPECT_EQ(o.kind, hamr::rc_compat::Kind::Success) << o.description;
+               |}
+               |"""
+  }
+
+  /** The package CMakeLists.txt's part inside `if(BUILD_TESTING)`: the library, RapidCheck, and each node's
+    * property test (`packages`: the ROS packages a node's targets depend on, besides rclcpp). */
+  @pure def cmakeBlock(pkgName: String, p: Pkg, packages: ISZ[String]): ST = {
+    val lib = s"${pkgName}_gumbox"
+    val libs: ISZ[String] = for (l <- p.libraries) yield (if (l == "pthread") "Threads::Threads" else l)
+    val tests: ISZ[ST] = for (n <- p.nodes) yield
+      st"""ament_add_ros_isolated_gtest(${n.nodeName}_gumbox_test test/${n.nodeName}_gumbox_test.cpp)
+          |target_link_libraries(${n.nodeName}_gumbox_test ${n.nodeName}_lib $lib rapidcheck)
+          |ament_target_dependencies(${n.nodeName}_gumbox_test rclcpp ${(packages, " ")})
+          |target_compile_features(${n.nodeName}_gumbox_test PRIVATE cxx_std_17)
+          |if(DEFINED ${n.nodeName}_TEST_LIBRARIES)
+          |    target_link_libraries(${n.nodeName}_gumbox_test $${${n.nodeName}_TEST_LIBRARIES})
+          |endif()"""
+    return st"""# The C GUMBOX (include/$pkgName/gumbox and src/gumbox, regenerated) of the nodes with contracts, and
+               |# each such node's generated property test, test/<node>_gumbox_test.cpp, built as <node>_gumbox_test
+               |# (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md).
+               |find_package(Threads REQUIRED)
+               |add_library($lib STATIC
+               |    ${(p.sources, "\n")})
+               |set_target_properties($lib PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+               |    POSITION_INDEPENDENT_CODE ON)
+               |target_include_directories($lib PUBLIC include/$pkgName/gumbox)
+               |target_link_libraries($lib PUBLIC ${(libs, " ")})
+               |if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+               |    # the C GUMBOX's float semantics: no contraction of float expressions (and no -ffast-math)
+               |    target_compile_options($lib PUBLIC -ffp-contract=off)
+               |endif()
+               |# RapidCheck: the pinned commit's archive, hash-checked; for an offline build set
+               |# FETCHCONTENT_SOURCE_DIR_RAPIDCHECK to an unpacked copy of that commit.  Its tests, examples and test
+               |# framework integrations stay off (ament's googletest is the only one), and it is not installed.
+               |include(FetchContent)
+               |if(POLICY CMP0135)
+               |    cmake_policy(SET CMP0135 NEW)
+               |endif()
+               |foreach(HAMR_RC_OPTION RC_ENABLE_TESTS RC_ENABLE_EXAMPLES RC_INSTALL_ALL_EXTRAS RC_ENABLE_GTEST RC_ENABLE_GMOCK
+               |        RC_ENABLE_CATCH RC_ENABLE_DOCTEST RC_ENABLE_BOOST RC_ENABLE_BOOST_TEST)
+               |    set($${HAMR_RC_OPTION} OFF CACHE BOOL "" FORCE)
+               |endforeach()
+               |FetchContent_Declare(rapidcheck
+               |    URL https://github.com/emil-e/rapidcheck/archive/$rapidcheckPin.tar.gz
+               |    URL_HASH SHA256=$rapidcheckSha256)
+               |FetchContent_GetProperties(rapidcheck)
+               |if(NOT rapidcheck_POPULATED)
+               |    FetchContent_Populate(rapidcheck)
+               |    add_subdirectory($${rapidcheck_SOURCE_DIR} $${rapidcheck_BINARY_DIR} EXCLUDE_FROM_ALL)
+               |endif()
+               |${(tests, "\n")}"""
+  }
+}

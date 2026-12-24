@@ -276,7 +276,12 @@ static size_t sj_scalar_max(const hamr_desc *d) {
     case HAMR_K_F32: return HAMR_FMT_F32_MAX; /* (the bare tokens are shorter) */
     case HAMR_K_F64: return HAMR_FMT_F64_MAX;
     case HAMR_K_STRING: /* every byte a control: \u00XX (SIZE_MAX: does not fit size_t) */
+#if (SIZE_MAX - 2u) / 6u >= UINT32_MAX
+      /* every uint32_t capacity fits (a test that could only be false warns under -Wtype-limits) */
+      return 2u + 6u * (size_t) d->capacity;
+#else
       return (size_t) d->capacity > (SIZE_MAX - 2u) / 6u ? SIZE_MAX : 2u + 6u * (size_t) d->capacity;
+#endif
     default: return 0;
   }
 }

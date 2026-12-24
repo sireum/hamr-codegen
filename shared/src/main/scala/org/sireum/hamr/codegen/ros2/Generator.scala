@@ -695,7 +695,7 @@ object Generator {
   //  Setup file for node source package
   //    Example: https://github.com/santoslab/ros-examples/blob/main/tempControlcpp_ws/src/tc_cpp_pkg/CMakeLists.txt
   def genCppCMakeListsFile(modelName: String, threadComponents: ISZ[AadlThread], hasEnumConverter: B,
-                           nativePackages: ISZ[String]): (ISZ[String], ST, B, ISZ[Marker]) = {
+                           nativePackages: ISZ[String], gumbox: Ros2GumboxC.Pkg): (ISZ[String], ST, B, ISZ[Marker]) = {
     val top_level_package_nameT: String = genCppPackageName(modelName)
     val fileName: String = "CMakeLists.txt"
 
@@ -725,6 +725,10 @@ object Generator {
     // (No further marker block: regenerating a workspace whose file lacks a new marker is an error, so an
     // existing workspace could not be regenerated.  A user's tests and a node's extra sources and libraries
     // go in the preserved block; genCppCMakeListsEntryPointDecl says how they reach the node's targets.)
+
+    val gumboxBlock: Option[ST] =
+      if (gumbox.isEmpty) None()
+      else Some(Ros2GumboxC.cmakeBlock(top_level_package_nameT, gumbox, packages))
 
     val enumConverterLib: Option[ST] =
       if (hasEnumConverter) Some(
@@ -787,6 +791,7 @@ object Generator {
           |    # two node types).
           |    file(GLOB HAMR_NODE_TESTS CONFIGURE_DEPENDS "$${CMAKE_CURRENT_SOURCE_DIR}/test/*_test.cpp")
           |    ${(node_tests, "\n")}
+          |    $gumboxBlock
           |endif()
           |
           |ament_package()
@@ -5444,9 +5449,11 @@ object Generator {
     return (IS("src", packageName, "include", packageName, "base_headers", "hamr_ros2_support.hpp"), body, T, IS())
   }
 
+  /** The C++ node package; `gumbox`, the C GUMBOX of its strict nodes with contracts (Ros2GumboxC; empty for
+    * none), adds its files and its CMake part. */
   def genCppNodePkg(modelName: String, threadComponents: ISZ[AadlThread], connectionMap: Map[ISZ[String], ISZ[ISZ[String]]],
                     datatypeMap: Map[AadlType, Ros2Datatype], strictAADLMode: B, invertTopicBinding: B,
-                    reporter: Reporter): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
+                    gumbox: Ros2GumboxC.Pkg, reporter: Reporter): ISZ[(ISZ[String], ST, B, ISZ[Marker])] = {
     var files: ISZ[(ISZ[String], ST, B, ISZ[Marker])] = ISZ()
 
     val converterFiles: ISZ[(ISZ[String], ST, B, ISZ[Marker])] = genCppEnumConverterFiles(modelName, datatypeMap, strictAADLMode)
@@ -5463,7 +5470,9 @@ object Generator {
 
     // the packages supplying the platform-provided payload types the nodes use
     val nativePackages: ISZ[String] = getNativePackages(threadComponents, datatypeMap)
-    files = files :+ genCppCMakeListsFile(modelName, threadComponents, hasConverterFiles, nativePackages)
+    files = files :+ genCppCMakeListsFile(modelName = modelName, threadComponents = threadComponents,
+      hasEnumConverter = hasConverterFiles, nativePackages = nativePackages, gumbox = gumbox)
+    files = files ++ gumbox.files
     files = files :+ genCppPackageFile(modelName, nativePackages)
 
     return files

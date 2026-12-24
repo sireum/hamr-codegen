@@ -92,8 +92,16 @@ object Ros2Codegen {
     if (ros2Threads.nonEmpty) {
       options.ros2NodesLanguage match {
         case CodegenNodesCodeLanguage.Cpp =>
-          files = Generator.genCppNodePkg(modelName, ros2Threads, connectionMap, datatypeMap, options.strictAadlMode,
-                                          options.invertTopicBinding, reporter)
+          // the C GUMBOX and property tests of the strict nodes with contracts (milestone 3; not lax: M3-c)
+          val gumbox: Ros2GumboxC.Pkg =
+            if (options.strictAadlMode)
+              Ros2GumboxC.generate(pkgName = Generator.genCppPackageName(modelName), threads = ros2Threads,
+                symbolTable = symbolTable, aadlTypes = aadlTypes, store = store, maxStringSize = options.maxStringSize,
+                reporter = reporter)
+            else Ros2GumboxC.empty
+          files = Generator.genCppNodePkg(modelName = modelName, threadComponents = ros2Threads,
+            connectionMap = connectionMap, datatypeMap = datatypeMap, strictAADLMode = options.strictAadlMode,
+            invertTopicBinding = options.invertTopicBinding, gumbox = gumbox, reporter = reporter)
         case CodegenNodesCodeLanguage.Python =>
           files = GeneratorPy.genPyNodePkg(modelName, ros2Threads, connectionMap, datatypeMap, options.strictAadlMode,
                                            options.invertTopicBinding, reporter)
