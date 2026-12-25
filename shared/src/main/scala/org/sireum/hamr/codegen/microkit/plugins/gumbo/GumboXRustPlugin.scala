@@ -931,7 +931,7 @@ object GumboXComputeContributions {
               verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
             attributes = ISZ(), visibility = RAST.Visibility.Public,
             verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
-            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(rewrittenExp)))),
+            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(GumboXRustUtil.presenceGuarded(rewrittenExp, gg.params.elements))))),
             meta = ISZ())
         }
 
@@ -1139,7 +1139,7 @@ object GumboXComputeContributions {
               verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
             attributes = ISZ(), visibility = RAST.Visibility.Public,
             verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
-            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(rexp)))),
+            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(GumboXRustUtil.presenceGuarded(rexp, gg.params.elements))))),
             meta = ISZ())
         }
 
@@ -1187,7 +1187,7 @@ object GumboXComputeContributions {
               verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
             attributes = ISZ(), visibility = RAST.Visibility.Public,
             verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
-            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(rexp)))),
+            body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(GumboXRustUtil.presenceGuarded(rexp, gg.params.elements))))),
             meta = ISZ())
         }
 
@@ -1303,12 +1303,15 @@ object GumboXComputeContributions {
 
             caseCallsCombined = caseCallsCombined :+ st"$methodName(${(for (p <- sortedParams) yield p.name, ", ")})"
 
+            // each side reads an absent event's value as false (GumboXRustUtil.presenceGuarded): a
+            // case whose assumption reads one doesn't apply, a guarantee that reads one is violated
+            val guardedGuar = GumboXRustUtil.presenceGuarded(rGuar, ggGuar.params.elements)
             val pred: ST =
               if (rAssm.nonEmpty)
                 st"""implies!(
-                    |  $rAssm,
-                    |  $rGuar)"""
-              else rGuar
+                    |  ${GumboXRustUtil.presenceGuarded(rAssm.get, combinedAssumGuarParams.elements)},
+                    |  $guardedGuar)"""
+              else guardedGuar
             CEP_T_Case__methods = CEP_T_Case__methods :+ RAST.FnImpl(
               comments = ISZ(RAST.CommentST(
                 st"""/** guarantee ${ccase.id}

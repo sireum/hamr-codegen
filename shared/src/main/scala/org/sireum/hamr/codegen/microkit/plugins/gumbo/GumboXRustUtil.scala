@@ -292,6 +292,46 @@ object GumboXRustUtil {
   }
 
 
+  // A GUMBOX clause rendered from GUMBO reads an event port's value as `<param>.unwrap()`, which
+  // panics when the event is absent: a runtime monitor's check then faults, and the monitor stops
+  // checking for the rest of the run (a QEMU boot of temp-control's GUMBO monitor, 2026-12-25).
+  // This guards `rendered` with the presence of each optional parameter it reads that way and
+  // whose presence it never tests itself, so such an expression is false on an absent value: a
+  // guarantee on an event the component didn't send is violated, and an assumption on an event
+  // that didn't arrive doesn't hold (a case whose assumption reads one doesn't apply).  A clause
+  // that tests the parameter's presence (`is_some()`/`is_none()`, e.g. the firewall's
+  // `implies!(X.is_some(), .. X.unwrap() ..)` or `Y.is_none() || ..`) handles absence itself and
+  // is left as it is: a guard there would change what it means.
+  @pure def presenceGuarded(rendered: ST, params: ISZ[GGParam]): ST = {
+    val text = rendered.render
+    var guards: ISZ[ST] = ISZ()
+    for (p <- sortParams(params) if p.isOptional && mentions(text, s"${p.name}.unwrap()") &&
+      !mentions(text, s"${p.name}.is_some()") && !mentions(text, s"${p.name}.is_none()")) {
+      guards = guards :+ st"${p.name}.is_some()"
+    }
+    if (guards.isEmpty) {
+      return rendered
+    }
+    return st"(${(guards, " && ")} && ($rendered))"
+  }
+
+  // whether `text` has `needle` (`<name>.<method>()`), its name not being the end of a longer
+  // identifier
+  @pure def mentions(text: String, needle: String): B = {
+    val cis = conversions.String.toCis(text)
+    var i = ops.StringOps(text).stringIndexOfFrom(needle, 0)
+    while (i >= 0) {
+      if (i == 0 || !isIdentChar(cis(i - 1))) {
+        return T
+      }
+      i = ops.StringOps(text).stringIndexOfFrom(needle, i + 1)
+    }
+    return F
+  }
+
+  @strictpure def isIdentChar(c: C): B =
+    ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == '_'
+
   @pure def sortParams(params: ISZ[GGParam]): ISZ[GGParam] = {
     return (for (partition <-
                    (for (kind <- SymbolKind.elements) yield ops.ISZOps(params).filter(p => p.kind == kind))) yield
