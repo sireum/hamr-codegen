@@ -501,6 +501,7 @@ object Ros2GumboxProperties {
       return r
     }
     val n = node.nodeName
+    val prefix = node.prefix
     val trigNames: ISZ[String] = for (t <- triggers) yield t.identifier
     def valueType(field: String): AadlType = {
       for (q <- tf.pre if q.cName == field) {
@@ -607,18 +608,85 @@ object Ros2GumboxProperties {
                |  }
                |};
                |
+               |/// The vector's sergen JSON as a C++ string literal: raw, unless the text holds the raw delimiter
+               |inline std::string cppLiteral(const std::string &text) {
+               |  if (text.find(")hamr\"") == std::string::npos) {
+               |    return "R\"hamr(" + text + ")hamr\"";
+               |  }
+               |  std::string s = "\"";
+               |  for (char c : text) {
+               |    if (c == '"' || c == '\\') {
+               |      s += '\\';
+               |    }
+               |    s += c;
+               |  }
+               |  return s + "\"";
+               |}
+               |
+               |/// The containers' fingerprint: the thread and its containers' schema hashes (milestone 1's descriptors)
+               |inline std::string fingerprint() {
+               |  return std::string("thread ") + ${prefix}_PreState_desc.thread + ", pre-state schema " +
+               |         std::string(${prefix}_PreState_desc.schema).substr(0, 16) + ", post-state schema " +
+               |         std::string(${prefix}_PostState_desc.schema).substr(0, 16);
+               |}
+               |
                |/// One property's run: RapidCheck's result, the trials, the discards by clause, and the failure found (minimized)
                |struct PropertyReport {
                |  std::string property;      // <node>.<trigger>[<configuration>]
+               |  std::string trigger;
+               |  std::string configuration, profile, form;
+               |  std::uint64_t seed = 0;
                |  hamr::rc_compat::Outcome rc;
                |  long trials = 0;           // vectors run (passing, discarded and failing, shrink candidates included)
                |  long passed = 0;
+               |  long otherFailures = 0;    // cases that failed otherwise than the failure: shrink candidates refused
                |  std::map<std::string, long> discards;  // by the clause that discarded (owner kind id)
                |  bool hasFailure = false;
                |  Trial failure;             // the final (minimal) case of the failure, which keeps the first failure's identity
                |  std::string identity;      // the failure's identity
                |  std::string problem;       // the configuration's problem, if it could not run
                |  bool failOnGaveUp = false;
+               |
+               |  /// whether the failure's JSON holds every bit of its vector (sergen JSON writes every NaN as NaN)
+               |  bool exactJson() const {
+               |    PreState back{};
+               |    std::string why;
+               |    return decodePre(encodePre(failure.pre), &back, &why) && ${prefix}_PreState_equal(&failure.pre, &back);
+               |  }
+               |
+               |  /// A replay test of the failure to paste into test/$n${"_"}test.cpp: the minimal vector's JSON through the same
+               |  /// harness, asserting the same identity ("" without a failure).  A P-form vector replays as PS: its pre-state is
+               |  /// the one the trial observed.
+               |  std::string replayTest() const {
+               |    if (!hasFailure) {
+               |      return "";
+               |    }
+               |    const std::string json = encodePre(failure.pre);
+               |    std::uint32_t h = 2166136261u;
+               |    for (char c : json + identity) {
+               |      h = (h ^ static_cast<std::uint8_t>(c)) * 16777619u;
+               |    }
+               |    static const char *hex = "0123456789abcdef";
+               |    std::string tag;
+               |    for (int i = 7; i >= 0; i--) {
+               |      tag += hex[(h >> (4 * i)) & 0xF];
+               |    }
+               |    std::string s = "// The replay of " + property + ": " + identity + "\n" +
+               |                    "// (found with seed " + std::to_string(seed) + ", configuration " + configuration + ", profile " +
+               |                    profile + ", form " + form + ";\n//  RapidCheck token " + rc.token + ";\n//  " +
+               |                    fingerprint() + ")\n";
+               |    if (!exactJson()) {
+               |      s += "// The JSON does not hold every bit of the vector (a NaN's payload): this replay is not exact.\n";
+               |    }
+               |    s += "#include \"$pkgName/test/${Ros2GumboxHarness.nodeHeaderName(n)}\"\n"
+               |         "TEST(Replay, $n${"_"}" + trigger + "_" + tag + ") {\n"
+               |         "  $n${"_"}gumbox::Harness h;\n"
+               |         "  const $n${"_"}gumbox::Trial t = h.testComputeJson($n${"_"}gumbox::Trigger::" + trigger + ",\n"
+               |         "      " + cppLiteral(json) + ");\n"
+               |         "  EXPECT_EQ(t.outcome.identity(), \"" + identity + "\") << t.outcome.describe();\n"
+               |         "}\n";
+               |    return s;
+               |  }
                |
                |  bool ok() const {
                |    if (!problem.empty()) {
@@ -646,12 +714,14 @@ object Ros2GumboxProperties {
                |           (failOnGaveUp ? " (failOnUnsatPreconditions: a failure)" : " (a warning: failOnUnsatPreconditions is off)");
                |    }
                |    if (hasFailure) {
-               |      s += "\n  failure: " + failure.outcome.describe() + "\n  identity: " + identity +
+               |      s += "\n  failure (minimized): " + failure.outcome.describe() + "\n  identity: " + identity +
                |           "\n  pre-state: " + encodePre(failure.pre);
                |      if (failure.hasPost) {
                |        s += "\n  post-state: " + encodePost(failure.post);
                |      }
-               |      s += "\n  token: " + rc.token;
+               |      s += "\n  seed " + std::to_string(seed) + ", configuration " + configuration + ", profile " + profile + ", form " +
+               |           form + "\n  RapidCheck token: " + rc.token + "\n  " + fingerprint() + "\n  shrink candidates that failed " +
+               |           "otherwise (refused): " + std::to_string(otherFailures) + "\n" + replayTest();
                |    } else if (rc.kind == hamr::rc_compat::Kind::Failure || rc.kind == hamr::rc_compat::Kind::Error) {
                |      s += "\n  " + rc.description;
                |    }
@@ -664,6 +734,11 @@ object Ros2GumboxProperties {
                |inline PropertyReport runProperty(const Configuration &c, Trigger trigger, Options options = Options()) {
                |  PropertyReport r;
                |  r.property = std::string("$n.") + to_string(trigger) + "[" + c.name + "]";
+               |  r.trigger = to_string(trigger);
+               |  r.configuration = c.name;
+               |  r.profile = c.profile;
+               |  r.form = c.form;
+               |  r.seed = c.seed;
                |  r.problem = c.problem();
                |  r.failOnGaveUp = c.failOnUnsatPreconditions;
                |  if (!r.problem.empty()) {
@@ -692,6 +767,7 @@ object Ros2GumboxProperties {
                |    if (!r.hasFailure) {
                |      r.identity = id;
                |    } else if (id != r.identity) {
+               |      ++r.otherFailures;
                |      return;  // another failure: not a smaller case of this one
                |    }
                |    r.hasFailure = true;
@@ -765,6 +841,26 @@ object Ros2GumboxProperties {
                |}
                |
                |}  // namespace ${n}_gumbox_configs
+               |"""
+  }
+
+  /** `test/<node>_test.cpp`, generated once: the node's example tests, where a failing property's replay test is
+    * pasted (the C GUMBOX library links it when the property tests are built) */
+  @pure def exampleTest(pkgName: String, n: String): ST = {
+    return st"""// ${CommentTemplate.safeToEditComment}
+               |// Example tests of node $n: yours to edit (codegen writes this file once and then leaves it).  The test API
+               |// ($pkgName/test/${n}_test_api.hpp) puts inputs, calls entry points and reads outputs and state.  When a C GUMBOX
+               |// property fails (test/${n}_gumbox_test.cpp), it prints a replay test, TEST(Replay, ...), of the minimal vector:
+               |// paste it at the end of this file to keep the case (it needs the property tests' build, HAMR_PROPERTY_TESTS on).
+               |#include <gtest/gtest.h>
+               |
+               |#include "$pkgName/test/${n}_test_api.hpp"
+               |
+               |TEST($n, constructs) {
+               |  hamr::TestContext ctx;
+               |  ${n}_test_access node(ctx.get());
+               |  EXPECT_TRUE(node.failures().empty());
+               |}
                |"""
   }
 

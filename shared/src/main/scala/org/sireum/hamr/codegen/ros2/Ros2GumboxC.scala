@@ -224,6 +224,8 @@ object Ros2GumboxC {
               Ros2GumboxProperties.profilesFile(pkgName, node.nodeName, svs, ins), F, ISZ[Marker]()))
             files = files :+ ((ISZ("src", pkgName, "test", Ros2GumboxProperties.configsName(node.nodeName)),
               Ros2GumboxProperties.configsFile(node.nodeName), F, ISZ[Marker]()))
+            files = files :+ ((ISZ("src", pkgName, "test", s"${node.nodeName}_test.cpp"),
+              Ros2GumboxProperties.exampleTest(pkgName, node.nodeName), F, ISZ[Marker]()))
             propertyTests = propertyTests :+ ((node.nodeName,
               Ros2GumboxProperties.propertyTest(pkgName = pkgName, n = node.nodeName, path = node.path, trigNames = trigNames)))
           case Either.Right(why) =>
@@ -316,6 +318,10 @@ object Ros2GumboxC {
           |target_compile_features(${n.nodeName}_gumbox_test PRIVATE cxx_std_17)
           |if(DEFINED ${n.nodeName}_TEST_LIBRARIES)
           |    target_link_libraries(${n.nodeName}_gumbox_test $${${n.nodeName}_TEST_LIBRARIES})
+          |endif()
+          |# a replay test pasted into test/${n.nodeName}_test.cpp runs the C GUMBOX harness
+          |if(TARGET ${n.nodeName}_test)
+          |    target_link_libraries(${n.nodeName}_test $lib)
           |endif()"""
     return st"""# The C GUMBOX (include/$pkgName/gumbox and src/gumbox, regenerated) of the nodes with contracts, and
                |# each such node's generated property test, test/<node>_gumbox_test.cpp, built as <node>_gumbox_test
