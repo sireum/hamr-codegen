@@ -106,7 +106,7 @@ object Ros2GumboxAdapters {
       }
       if (isCharacter(ft)) {
         return Either.Left((
-          st"""static_assert(sizeof(decltype($native::$fname)) == 1, "the mirror field $fname of $owner is a Character: the native field must be a char");
+          st"""static_assert(sizeof(decltype($native::$fname)) == 1 && std::is_integral<decltype($native::$fname)>::value && !std::is_same<decltype($native::$fname), bool>::value, "the mirror field $fname of $owner is a Character: the native field must be a char (a one-byte integer, not bool)");
               |out->$cf = detail::char_from_ros(m.$fname);""",
           st"""if (!detail::char_to_ros(v.$cf, &out->$fname, e)) { e->within(".$fname"); return false; }"""))
       }

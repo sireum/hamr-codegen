@@ -380,6 +380,9 @@ object Ros2GumboxProperties {
                |  if (!(lo < hi)) {
                |    return rc::gen::just(lo);
                |  }
+               |  // an infinite end is sampled at the finite extreme (inf * t and inf - inf would make NaNs)
+               |  lo = std::isfinite(lo) ? lo : std::numeric_limits<F>::lowest();
+               |  hi = std::isfinite(hi) ? hi : std::numeric_limits<F>::max();
                |  return rc::gen::map(uniform(rc::gen::inRange<uint32_t>(0u, (1u << 24) + 1u)), [lo, hi](uint32_t k) {
                |    const F t = static_cast<F>(k) / static_cast<F>(1u << 24);
                |    const F v = std::isfinite(hi - lo) ? lo + (hi - lo) * t : lo * (F(1) - t) + hi * t;
@@ -396,6 +399,10 @@ object Ros2GumboxProperties {
                |  }
                |  const bool flo = std::isfinite(lo);
                |  const bool fhi = std::isfinite(hi);
+               |  if (!flo && !fhi) {
+               |    // no finite end: every non-NaN float, ends included
+               |    return rc::gen::weightedOneOf<F>({{6, uniformIn<F>(lo, hi)}, {1, rc::gen::element(lo, hi)}});
+               |  }
                |  // a one-sided bound: mostly within max(100, |bound|) of it (so that relations between bounded fields, such as
                |  // low <= high, often hold), sometimes anywhere beyond it
                |  const auto wide = rc::gen::map(rc::gen::arbitrary<F>(), [](F d) { return std::isnan(d) ? F(0) : std::fabs(d); });
@@ -407,11 +414,13 @@ object Ros2GumboxProperties {
                |  }
                |  if (flo) {
                |    const F span = std::fabs(lo) > F(100) ? std::fabs(lo) : F(100);
-               |    return rc::gen::weightedOneOf<F>({{6, uniformIn<F>(lo, lo + span)},
+               |    const F top = std::isfinite(lo + span) ? lo + span : std::numeric_limits<F>::max();
+               |    return rc::gen::weightedOneOf<F>({{6, uniformIn<F>(lo, top)},
                |      {1, rc::gen::map(wide, [lo](F d) { const F v = lo + d; return std::isfinite(v) ? v : lo; })}, {1, ends}});
                |  }
                |  const F span = std::fabs(hi) > F(100) ? std::fabs(hi) : F(100);
-               |  return rc::gen::weightedOneOf<F>({{6, uniformIn<F>(hi - span, hi)},
+               |  const F bottom = std::isfinite(hi - span) ? hi - span : std::numeric_limits<F>::lowest();
+               |  return rc::gen::weightedOneOf<F>({{6, uniformIn<F>(bottom, hi)},
                |    {1, rc::gen::map(wide, [hi](F d) { const F v = hi - d; return std::isfinite(v) ? v : hi; })}, {1, ends}});
                |}
                |
@@ -520,6 +529,8 @@ object Ros2GumboxProperties {
     // a non-trigger event port's presence: sporadic, absent (frozen with the trigger when present); periodic, either
     val presenceGens: ISZ[ST] = for (p <- ins if p.kind != GumboCGen.Kind.InData && !ops.ISZOps(trigNames).contains(p.name)) yield
       st"static rc::Gen<bool> ${p.field}_present() { return ${if (sporadic) "rc::gen::just(false)" else "rc::gen::arbitrary<bool>()"}; }"
+    val caseCounts: ISZ[ST] = for (k <- tf.caseCoverage) yield
+      st"""cases["$k"] += gx::compute_case_${k}_assume_Container(pre).holds() ? 1 : 0;"""
     val stateSets: ISZ[ST] = for (v <- svs) yield st"p.${v.preField} = *Profile::${v.preField}();"
     val inputSets: ISZ[ST] = for (p <- ins) yield inputSet(p, trigNames)
     return st"""// The C GUMBOX property tests' parts of node $n (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md): the
@@ -608,19 +619,38 @@ object Ros2GumboxProperties {
                |  }
                |};
                |
-               |/// The vector's sergen JSON as a C++ string literal: raw, unless the text holds the raw delimiter
-               |inline std::string cppLiteral(const std::string &text) {
-               |  if (text.find(")hamr\"") == std::string::npos) {
-               |    return "R\"hamr(" + text + ")hamr\"";
-               |  }
+               |/// A text as an escaped C++ string literal (a newline continues it on the next line)
+               |inline std::string cppEscaped(const std::string &text) {
                |  std::string s = "\"";
                |  for (char c : text) {
                |    if (c == '"' || c == '\\') {
                |      s += '\\';
+               |      s += c;
+               |    } else if (c == '\n') {
+               |      s += "\\n\"\n      \"";  // a newline: an escape, and the literal continued on the next line
+               |    } else if (c == '\r') {
+               |      s += "\\r";
+               |    } else if (c == '\t') {
+               |      s += "\\t";
+               |    } else if (static_cast<unsigned char>(c) < 0x20u) {
+               |      static const char *hex = "0123456789abcdef";
+               |      s += "\\x";
+               |      s += hex[(static_cast<unsigned char>(c) >> 4) & 0xF];
+               |      s += hex[static_cast<unsigned char>(c) & 0xF];
+               |      s += "\"\"";  // ends the hex escape
+               |    } else {
+               |      s += c;
                |    }
-               |    s += c;
                |  }
                |  return s + "\"";
+               |}
+               |
+               |/// A record or JSON as a C++ string literal: raw, unless the text holds the raw delimiter
+               |inline std::string cppLiteral(const std::string &text) {
+               |  if (text.find(")hamr\"") == std::string::npos) {
+               |    return "R\"hamr(" + text + ")hamr\"";
+               |  }
+               |  return cppEscaped(text);
                |}
                |
                |/// The fingerprint (D12): the model, the thread, the contract, the semantics, the containers' schemas (milestone 1's
@@ -630,6 +660,14 @@ object Ros2GumboxProperties {
                |         std::string(identity::kContract).substr(0, 16) + ", " + identity::kSemantics + ", pre-state schema " +
                |         std::string(${prefix}_PreState_desc.schema).substr(0, 16) + ", implementation " +
                |         std::string(identity::kImplementation).substr(0, 16);
+               |}
+               |
+               |/// Case coverage: each compute case whose assume holds in the vector (its guarantee was then tested); a map
+               |/// with every case of the thread, 0 for one no trial reached
+               |inline void countCases(const PreState &pre, std::map<std::string, long> &cases) {
+               |  (void) pre;
+               |  (void) cases;
+               |  ${(caseCounts, "\n")}
                |}
                |
                |/// One property's run: RapidCheck's result, the trials, the discards by clause, and the failure found (minimized)
@@ -643,6 +681,18 @@ object Ros2GumboxProperties {
                |  long passed = 0;
                |  long otherFailures = 0;    // cases that failed otherwise than the failure: shrink candidates refused
                |  std::map<std::string, long> discards;  // by the clause that discarded (owner kind id)
+               |  std::map<std::string, long> cases;     // the trials (not discarded) in which each compute case's assume held
+               |
+               |  /// the compute cases no trial reached (their assume never held): their guarantees went untested
+               |  std::vector<std::string> uncoveredCases() const {
+               |    std::vector<std::string> u;
+               |    for (const auto &k : cases) {
+               |      if (k.second == 0) {
+               |        u.push_back(k.first);
+               |      }
+               |    }
+               |    return u;
+               |  }
                |  bool hasFailure = false;
                |  Trial failure;             // the final (minimal) case of the failure, which keeps the first failure's identity
                |  std::string identity;      // the failure's identity (not the namespace identity: the build's replay metadata)
@@ -690,7 +740,7 @@ object Ros2GumboxProperties {
                |         "  $n${"_"}gumbox::Harness h;\n"
                |         "  const $n${"_"}gumbox::Trial t = h.testReplay($n${"_"}gumbox::Trigger::" + trigger + ",\n"
                |         "      " + cppLiteral(json) + ");\n"
-               |         "  EXPECT_EQ(t.outcome.identity(), \"" + identity + "\") << t.outcome.describe();\n"
+               |         "  EXPECT_EQ(t.outcome.identity(), " + cppEscaped(identity) + ") << t.outcome.describe();\n"
                |         "}\n";
                |    return s;
                |  }
@@ -701,7 +751,7 @@ object Ros2GumboxProperties {
                |    }
                |    switch (rc.kind) {
                |      case hamr::rc_compat::Kind::Success: return true;
-               |      case hamr::rc_compat::Kind::GaveUp: return !failOnGaveUp;
+               |      case hamr::rc_compat::Kind::GaveUp: return !failOnGaveUp && rc.numSuccess > 0;  // none passing: vacuous
                |      default: return false;
                |    }
                |  }
@@ -716,9 +766,14 @@ object Ros2GumboxProperties {
                |    for (const auto &d : discards) {
                |      s += "\n  discarded by " + d.first + ": " + std::to_string(d.second);
                |    }
+               |    for (const auto &k : cases) {
+               |      s += "\n  compute case " + k.first + ": its assume held in " + std::to_string(k.second) + " trials" +
+               |           (k.second == 0 ? " (not covered)" : "");
+               |    }
                |    if (rc.kind == hamr::rc_compat::Kind::GaveUp) {
                |      s += std::string("\n  gave up: too many vectors discarded") +
-               |           (failOnGaveUp ? " (failOnUnsatPreconditions: a failure)" : " (a warning: failOnUnsatPreconditions is off)");
+               |           (rc.numSuccess == 0 ? " and none passed: a failure (the property tested nothing)"
+               |            : failOnGaveUp ? " (failOnUnsatPreconditions: a failure)" : " (a warning: failOnUnsatPreconditions is off)");
                |    }
                |    if (hasFailure) {
                |      s += "\n  failure (minimized): " + failure.outcome.describe() + "\n  identity: " + identity +
@@ -763,8 +818,13 @@ object Ros2GumboxProperties {
                |    Trial t = p ? h.testComputeP(trigger, pre) : h.testComputePS(trigger, pre);
                |    ++r.trials;
                |    if (t.outcome.discarded()) {
-               |      ++r.discards[t.outcome.clauseOwner + " " + t.outcome.clauseKind + " " + t.outcome.clauseId];
+               |      if (!r.hasFailure) {
+               |        ++r.discards[t.outcome.clauseOwner + " " + t.outcome.clauseKind + " " + t.outcome.clauseId];
+               |      }
                |      RC_DISCARD("Pre_Condition_Unsat");
+               |    }
+               |    if (!r.hasFailure) {
+               |      countCases(t.pre, r.cases);
                |    }
                |    if (t.outcome.passed()) {
                |      ++r.passed;
@@ -875,10 +935,20 @@ object Ros2GumboxProperties {
   @pure def propertyTest(pkgName: String, n: String, path: ISZ[String], trigNames: ISZ[String]): ST = {
     val tests: ISZ[ST] = for (t <- trigNames) yield
       st"""TEST(${n}_gumbox, compute_$t) {
-          |  for (const ${n}_gumbox::Configuration &c : ${n}_gumbox_configs::configurations()) {
+          |  const std::vector<${n}_gumbox::Configuration> configurations = ${n}_gumbox_configs::configurations();
+          |  EXPECT_FALSE(configurations.empty()) << "test/${configsName(n)} gives no configuration: nothing is tested";
+          |  for (const ${n}_gumbox::Configuration &c : configurations) {
           |    const ${n}_gumbox::PropertyReport r = ${n}_gumbox::runProperty(c, ${n}_gumbox::Trigger::$t, options());
-          |    if (c.verbose || !r.ok() || r.rc.kind == hamr::rc_compat::Kind::GaveUp) {
+          |    const bool uncovered = r.ok() && !r.uncoveredCases().empty();
+          |    if (c.verbose || !r.ok() || r.rc.kind == hamr::rc_compat::Kind::GaveUp || uncovered) {
           |      std::cout << r.describe() << std::endl;
+          |    }
+          |    if (uncovered) {
+          |      std::cout << "warning: " << r.property << " reached no vector of compute case(s)";
+          |      for (const std::string &k : r.uncoveredCases()) {
+          |        std::cout << " " << k;
+          |      }
+          |      std::cout << ": a profile reaching them tests their guarantees" << std::endl;
           |    }
           |    EXPECT_TRUE(r.ok()) << r.describe();
           |  }

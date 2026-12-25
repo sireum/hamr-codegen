@@ -47,6 +47,22 @@ object Ros2GumboxNarrowing {
     }
   }
 
+  /** a decimal integer's text without leading zeros (a C++ literal 010 is octal 8, the GUMBO one decimal 10); other
+    * text (a float's: C++ reads 010.5 as decimal) as it is */
+  @pure def decimal(text: String): String = {
+    val cs = conversions.String.toCis(text)
+    for (c <- cs) {
+      if (c < '0' || c > '9') {
+        return text
+      }
+    }
+    var i: Z = 0
+    while (i < cs.size - 1 && cs(i) == '0') {
+      i = i + 1
+    }
+    return ops.StringOps(text).substring(i, text.size)
+  }
+
   /** a literal's C++ text, or a parameterless function's literal body (`functions`: by name) */
   @pure def literal(e: AST.Exp, functions: Map[String, AST.Exp]): Option[String] = {
     e match {
@@ -79,7 +95,7 @@ object Ros2GumboxNarrowing {
           ops.StringOps(text).contains("_")) {
           return None()
         }
-        return Some(text)
+        return Some(decimal(text))
       case u: AST.Exp.Unary if u.op == AST.Exp.UnaryOp.Minus =>
         literal(u.exp, functions) match {
           case Some(t) =>

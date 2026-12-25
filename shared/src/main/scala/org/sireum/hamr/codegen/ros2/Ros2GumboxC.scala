@@ -205,7 +205,12 @@ object Ros2GumboxC {
       for (t <- threads if t.path == tf.path) {
         val node = Node(nodeName = Generator.genNodeName(t), path = t.path, prefix = tf.prefix)
         nodes = nodes :+ node
-        Ros2GumboxHarness.describeNode(thread = t, tf = tf, datatypeMap = datatypeMap, interfacesPkg = s"${pkgName}_interfaces") match {
+        val unadapted: ISZ[String] = for (rt <- Ros2GumboxReplay.reached(tf) if ops.ISZOps(adapters.unsupported).exists(
+          (u: (String, String)) => u._1 == rt.name)) yield rt.name
+        val described: Either[(ISZ[Ros2GumboxHarness.Port], ISZ[Ros2GumboxHarness.Port], ISZ[Ros2GumboxHarness.StateVar]), String] =
+          if (unadapted.nonEmpty) Either.Right(st"its containers reach ${(unadapted, ", ")}, which the ROS adapters do not convert (see the warnings above)".render)
+          else Ros2GumboxHarness.describeNode(thread = t, tf = tf, datatypeMap = datatypeMap, interfacesPkg = s"${pkgName}_interfaces")
+        described match {
           case Either.Left((ins, outs, svs)) =>
             val sporadic = Generator.isSporadic(t)
             val h = Ros2GumboxHarness.nodeHeader(pkgName = pkgName, node = node, sporadic = sporadic,

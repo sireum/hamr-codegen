@@ -460,7 +460,14 @@ object Ros2GumboxHarness {
                |};
                |
                |/// A replay record's metadata checked against this build's, then its envelope read into *pre (false, with why)
-               |inline bool readRecord(const std::string &record, PreState *pre, std::string *implementation, std::string *why) {
+               |inline bool readRecord(const std::string &record0, PreState *pre, std::string *implementation, std::string *why) {
+               |  // a record pasted with CRLF line endings: as LF
+               |  std::string record;
+               |  for (std::size_t i = 0; i < record0.size(); i++) {
+               |    if (!(record0[i] == '\r' && i + 1 < record0.size() && record0[i + 1] == '\n')) {
+               |      record += record0[i];
+               |    }
+               |  }
                |  const std::size_t at = record.find("\nenvelope ");
                |  if (at == std::string::npos) {
                |    *why = "the record has no envelope";
