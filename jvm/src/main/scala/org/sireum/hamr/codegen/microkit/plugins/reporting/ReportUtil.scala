@@ -3,7 +3,6 @@ package org.sireum.hamr.codegen.microkit.plugins.reporting
 
 import org.sireum._
 import org.sireum.message.{FlatPos, Position, Reporter}
-import org.sireum.hamr.codegen.common.StringUtil
 import org.sireum.hamr.codegen.common.symbols.{AadlThread, GclAnnexClauseInfo}
 import org.sireum.hamr.codegen.microkit.plugins.reporting.MSDContainers.system
 import org.sireum.hamr.codegen.microkit.reporting._
@@ -17,15 +16,6 @@ object ReportUtil {
     } else {
       return url
     }
-  }
-
-  @pure def buildPos(beginLine: Z, endLine: Z, file: Os.Path,
-                     workspaceDir: Os.Path, reportDir: Os.Path): Position = {
-    return buildPosH(
-      beginLine = beginLine + 1, endLine = endLine + 1,
-      beginCol = 0, endCol = 0,
-      offset = 0, length = 0,
-      file = file, workspaceDir = workspaceDir, reportDir = reportDir)
   }
 
   @pure def buildPosA(portPos: Position, workspaceRoot: Os.Path, sel4OutputDir: Os.Path): Position = {
@@ -107,119 +97,26 @@ object ReportUtil {
   }
 
   /** The AADL model as the system report reads it (`doc/RobustParsers-phase5-plan.md`, step 7): its packages by name,
-    * and the names of packages declared in more than one file (`ambiguous`, not in `packages`: the robust reader only;
-    * the old scanner keeps the last one it reads). */
+    * and the names of packages declared in more than one file (`ambiguous`, not in `packages`; the old scanner, deleted
+    * in Phase 9, kept the last one it read). */
   @datatype class ModelReport(val packages: Map[String, ModelPackageReport],
                               val ambiguous: ISZ[String])
 
   /** A package: its classifiers by name as written (`T`, `T.i`), its GUMBO library's position by annex name
     * (`libraryAnnexes`), and the names of classifiers it declares more than once, in any case (`ambiguous`, not in
-    * `components`: the robust reader only). */
+    * `components`). */
   @datatype class ModelPackageReport(val components: Map[String, ModelComponentReport],
                                      val libraryAnnexes: Map[String, Position],
                                      val ambiguous: ISZ[String])
 
   /** A classifier: its position (lines only), its GUMBO subclause's position by annex name (`annexSubclauses`), whether
     * recovery from a syntax error touched it (`uncertain`) or its subclause (`uncertainAnnexes`), and the annex names
-    * it has more than one subclause for (`ambiguousAnnexes`, not in `annexSubclauses`); the last three from the robust
-    * reader only. */
+    * it has more than one subclause for (`ambiguousAnnexes`, not in `annexSubclauses`). */
   @datatype class ModelComponentReport(val pos: Position,
                                        val annexSubclauses: Map[String, Position],
                                        val uncertain: B,
                                        val uncertainAnnexes: ISZ[String],
                                        val ambiguousAnnexes: ISZ[String])
-
-  /** The old AADL scanner (`HAMR_AADL_PARSER=legacy`, the default; inventory §B.4): a line scanner of the
-    * `.aadl` files under `workspaceRoot` that reads lower-case `system`, `thread`, and `data` classifiers at the start of
-    * a line, their begin one line before the header, their end the first line containing `end <name>`, and the
-    * subclause `annex GUMBO` to the next line containing `**};`; one package per file (else it halts). */
-  @pure def parseAadl(workspaceRoot: Os.Path, reportDir: Os.Path): Map[String, ModelPackageReport] = {
-    var packages = Map.empty[String, ModelPackageReport]
-    var libraryAnnexes = Map.empty[String, Position]
-
-    val aadlFiles = Os.Path.walk(workspaceRoot, T, F, p => p.ext == "aadl")
-
-    for(f <- aadlFiles) {
-      var components = Map.empty[String, ModelComponentReport]
-      var packageName: Option[String] = None()
-
-      val content = StringUtil.split_PreserveEmptySegments(f.read, c => c == '\n')
-
-      var currentComponent: Option[(String, Z)] = None()
-      var gumbo: Option[Position] = None()
-
-      for (i <- 0 until content.size) {
-        val lineLower = ops.StringOps(ops.StringOps(ops.StringOps(content(i)).trim).toLower)
-        val line = ops.StringOps(ops.StringOps(content(i)).trim)
-
-        if (!line.startsWith("--")) {
-          if (line.contains("package ")) {
-            assert(packageName.isEmpty)
-            packageName = Some(ParsingUtil.getNameH("package", line, F, T).get)
-          }
-
-          if (currentComponent.nonEmpty) {
-            //println(s"searching for '${currentComponent.get._1}'")
-            if (lineLower.contains(s"end ${ops.StringOps(currentComponent.get._1).toLower}")) {
-              components = components + currentComponent.get._1 ~> ModelComponentReport(
-                pos = buildPos(currentComponent.get._2 - 1, i, f, workspaceRoot, reportDir),
-                annexSubclauses =
-                  if (gumbo.nonEmpty) Map.empty[String, Position] + "GUMBO" ~> gumbo.get
-                  else Map.empty,
-                uncertain = F, uncertainAnnexes = ISZ(), ambiguousAnnexes = ISZ())
-              currentComponent = None()
-              gumbo = None()
-            }
-            else if (line.contains(s"annex ")) {
-              val annexName = ParsingUtil.getNameH("annex", line, F, T).get
-              if (annexName == "GUMBO") {
-                assert(gumbo.isEmpty, s"There should only be only one gumbo subclause per component: $f")
-                gumbo = Some(buildPos(i, i, f, workspaceRoot, reportDir))
-              }
-            }
-            else if (line.contains("**};") && gumbo.nonEmpty) {
-              gumbo = Some(buildPos(gumbo.get.beginLine - 1, i, f, workspaceRoot, reportDir))
-            }
-          }
-          else if (line.startsWith("**}") && gumbo.nonEmpty) {
-            libraryAnnexes = libraryAnnexes + "GUMBO" ~> buildPos(gumbo.get.beginLine - 1, i, f, workspaceRoot, reportDir)
-            gumbo = None()
-          }
-          else {
-            if (line.startsWith("system implementation ")) {
-              currentComponent = Some((ParsingUtil.getNameH("system implementation", line, F, T).get, i))
-            }
-            else if (line.startsWith("system ")) {
-              currentComponent = Some((ParsingUtil.getNameH("system", line, F, T).get, i))
-            }
-            else if (line.startsWith("thread implementation ")) {
-              currentComponent = Some((ParsingUtil.getNameH("thread implementation", line, F, T).get, i))
-            }
-            else if (line.startsWith("thread ")) {
-              currentComponent = Some((ParsingUtil.getNameH("thread", line, F, T).get, i))
-            }
-            else if (line.startsWith("data implementation")) {
-              currentComponent = Some((ParsingUtil.getNameH("data implementation", line, F, T).get, i))
-            }
-            else if (line.startsWith("data ")) {
-              currentComponent = Some((ParsingUtil.getNameH("data", line, F, T).get, i))
-            }
-            else if (line.startsWith("annex GUMBO")) {
-              // must be a library annex
-              gumbo = Some(buildPos(i, i, f, workspaceRoot, reportDir))
-            }
-          }
-        }
-      } // line iter
-
-      if (packageName.nonEmpty) {
-        packages = packages + packageName.get ~> ModelPackageReport(components, libraryAnnexes, ISZ())
-        packageName = None()
-      }
-
-    } // file iter
-    return packages
-  }
 
   @pure def getArchDiagram(workspaceRoot: Os.Path): Option[Os.Path] = {
     val diagramDir = workspaceRoot / "diagrams"

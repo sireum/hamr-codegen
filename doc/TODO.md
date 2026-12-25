@@ -576,6 +576,9 @@ annex's end line from a following non-GUMBO annex; keeps `libraryAnnexes` in one
 *so far* in an unsorted walk, so earlier packages miss later libraries; and halts on two assertions (`package ` substring, more than one GUMBO subclause).
 The robust AADL parser (`RobustParsers-requirements.md` §7.1, §8 step 6) replaces it; fix it
 here only if the reports need to be right sooner.
+Fixed on 2026-12-25 by the Phase 9 switch-over (`RobustParsers-phase9-aadl-plan.md`): the report
+reads AADL only with the robust parser (every category and spelling, a subclause ending at its own
+`**};`, ambiguities reported, no halt); the old scanner is deleted.
 
 ### Rust reporting parser: positions drift after skipped constructs
 

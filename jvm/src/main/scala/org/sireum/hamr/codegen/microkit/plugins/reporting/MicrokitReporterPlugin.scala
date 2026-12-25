@@ -744,8 +744,7 @@ object MicrokitReporterPlugin {
       st"""|System: [$systemName]()|
           ||:--|"""
 
-    // (the AADL reader selected by HAMR_AADL_PARSER; lookups are guarded: an artifact not found gives a warning and no
-    // link)
+    // (the robust AADL reader; lookups are guarded: an artifact not found gives a warning and no link)
     val aadlModel = Parsers.parseAadlModel(workspaceRoot, sel4OutputDir, reporter)
 
     var behaviorCodeReports: ISZ[ST] = ISZ()
@@ -903,7 +902,8 @@ object MicrokitReporterPlugin {
 }
 
 @ext object Parsers {
-  // The parsers are hand-written: a parse failure is reported as warnings and yields None
+  // The robust parsers (`doc/RobustParsers-requirements.md`): syntax errors are reported as warnings and the recovered
+  // index is used; only an input that cannot be read (or a system description without a `system` root) yields None
 
   @pure def parseC(f: Os.Path, rootDir: Os.Path, reporter: Reporter): Option[CFile] = $
 
@@ -911,8 +911,7 @@ object MicrokitReporterPlugin {
 
   @pure def parseRust(f: Os.Path, rootDir: Os.Path, userModifable: B, reporter: Reporter): Option[RustReportFile] = $
 
-  /** the `.aadl` files under `workspaceRoot` read by the selected reader (`HAMR_AADL_PARSER`); positions relative to
-    * `reportDir` */
+  /** the `.aadl` files under `workspaceRoot`, read by the robust AADL reader; positions relative to `reportDir` */
   @pure def parseAadlModel(workspaceRoot: Os.Path, reportDir: Os.Path, reporter: Reporter): ReportUtil.ModelReport = $
 }
 

@@ -1,5 +1,9 @@
 # Robust parsers, Phase 5: AADL + GUMBO and the SysML adapter (plan)
 
+Since the Phase 9 switch-over (2026-12-25, `RobustParsers-phase9-aadl-plan.md`) the robust AADL reader is the only one:
+the old scanner (`ReportUtil.parseAadl`, with `ParsingUtil`), the selector (DA4), and the report's note are deleted, and
+the old scanner's results are frozen as the parity baseline.
+
 Requirements: `RobustParsers-requirements.md` §7.1 (AADL with GUMBO), §7.11 (SysML v2 adapter), §8 (integration,
 step 6 for `parseAadl`), §10 (criteria), §11 (Phase 5: criteria 1–7 and 9 for AADL; 2 (AST-based), 4, 7, and 9 for the
 SysML adapter). Inventory: `RobustParsers-phase0-gumbo-aadl-sysml-inventory.md` §B (AADL and GUMBO) and §C (SysML
@@ -56,7 +60,8 @@ What the consumer reads, and what the projection from the new index must give (q
   fixtures cover those. (b) Run OSATE headless (phantom) over the models to dump its declaration AST: complete, but a
   heavy setup this environment does not have. Recommendation: (a).
 - **DA4 (selector).** As D4 and DC3: `org.sireum.hamr.codegen.parsers.aadl` (or `HAMR_AADL_PARSER`), values `legacy`
-  (default) and `robust`; the robust path adds a report note.
+  (default) and `robust`; the robust path adds a report note. **Deleted (Phase 9, 2026-12-25)** with the old reader
+  and the note (`RobustParsers-phase9-aadl-plan.md`, DA7, DA8); a leftover setting is ignored.
 - **DA5 (SysML adapter home).** (a) The GUMBO structure parser, with its host dialect as a parameter, in
   hamr-codegen-shared (the AADL parser uses it too); the SysML adapter (span normalization, the acceptance wrapper,
   the index) and its tests in hamr/sysml's front end; the lexer-error listener as a small change to hamr/sysml's

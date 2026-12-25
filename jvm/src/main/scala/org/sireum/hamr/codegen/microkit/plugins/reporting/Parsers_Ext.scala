@@ -9,30 +9,6 @@ import org.sireum.message.{Level, Reporter}
 
 object Parsers_Ext {
 
-  // The old AADL reporting parser is hand-written and only approximates AADL,
-  // so a parse failure must not fail codegen. It runs against a local
-  // reporter; its errors (and any exception it throws) are passed on to 'reporter' as
-  // warnings and None is returned so the caller can suspend report generation.
-  def tryParse[T](f: Os.Path, reporter: Reporter, parser: Reporter => Option[T]): Option[T] = {
-    val localReporter = Reporter.create
-    System.setProperty("org.sireum.silenthalt", "true")
-    val r: Option[T] =
-      try {
-        parser(localReporter)
-      } catch {
-        case scala.util.control.NonFatal(e) =>
-          if (!localReporter.hasError) {
-            localReporter.error(None(), "Parsers", s"Exception while parsing $f: $e")
-          }
-          None()
-      } finally {
-        System.setProperty("org.sireum.silenthalt", "false")
-      }
-    reporter.reports(for (m <- localReporter.messages) yield
-      if (m.level == Level.Error) m(level = Level.Warning) else m)
-    return if (localReporter.hasError) None() else r
-  }
-
   /** The reader of the C sources (`doc/RobustParsers-phase4-plan.md`): the C index (`CSyntax`), projected onto the
     * reporting containers (`CLegacyProjection`). The recovered index is used also when the file has syntax errors,
     * which are passed on as warnings; only a file that cannot be read gives none. Since the Phase 9 switch-over
@@ -75,45 +51,17 @@ object Parsers_Ext {
     return Some(RustLegacyProjection.projectReport(idx, Some(uri), userModifable))
   }
 
-  /** The selector of the AADL reader (`doc/RobustParsers-phase5-plan.md`, DA4, as Phase 3's D4 for Rust and Phase 4's DC3 for C): the system property
-    * `org.sireum.hamr.codegen.parsers.aadl`, else the environment variable `HAMR_AADL_PARSER`, `legacy` (the default)
-    * or `robust`; an unknown value gives a warning and the old reader. */
-  val aadlParserProperty: Predef.String = "org.sireum.hamr.codegen.parsers.aadl"
-  val aadlParserEnv: Predef.String = "HAMR_AADL_PARSER"
-
-  def aadlParser(reporter: Reporter): Predef.String = {
-    val v = scala.Option(System.getProperty(aadlParserProperty)).orElse(scala.Option(System.getenv(aadlParserEnv))).getOrElse("legacy").trim
-    v match {
-      case "legacy" | "robust" => v
-      case _ =>
-        reporter.warn(None(), "Parsers", s"Unknown AADL parser '$v' ($aadlParserProperty or $aadlParserEnv: legacy or robust); using legacy")
-        "legacy"
-    }
-  }
-
-  /** the `.aadl` files under `workspaceRoot` (directories and symbolic links not followed, as the old scanner walks) */
+  /** the `.aadl` files under `workspaceRoot` (symbolic links not followed, as the old scanner walked) */
   def aadlFiles(workspaceRoot: Os.Path): ISZ[Os.Path] =
     for (p <- Os.Path.walk(workspaceRoot, F, F, p => p.ext.value == "aadl") if p.isFile) yield p
 
+  /** The reader of the AADL models (`doc/RobustParsers-phase5-plan.md`): every `.aadl` file's AADL/GUMBO index
+    * (`AadlSyntax`), projected onto the system report's model (`AadlLegacyProjection`). Each file's recovered index is
+    * used also when it has syntax errors, which are passed on as warnings; a file that cannot be read gives a warning
+    * and is left out. Since the Phase 9 switch-over (`doc/RobustParsers-phase9-aadl-plan.md`) it is the only reader:
+    * the old scanner and its selector are gone, its results frozen as the parity baseline (`aadl-baseline` in the test
+    * resources). */
   def parseAadlModel(workspaceRoot: Os.Path, reportDir: Os.Path, reporter: Reporter): ReportUtil.ModelReport = {
-    if (aadlParser(reporter) == "robust") {
-      return parseAadlModelRobust(workspaceRoot, reportDir, reporter)
-    }
-    // (the old scanner halts on a file with two packages, among others: no link then, codegen goes on)
-    return tryParse(workspaceRoot, reporter, (_: Reporter) => Some(ReportUtil.parseAadl(workspaceRoot, reportDir))) match {
-      case Some(packages) => ReportUtil.ModelReport(packages = packages, ambiguous = ISZ())
-      case _ => ReportUtil.ModelReport(packages = Map.empty, ambiguous = ISZ())
-    }
-  }
-
-  /** The robust AADL reader: every file's recovered index is used also when it has syntax errors, which are passed on
-    * as warnings; a file that cannot be read gives a warning and is left out (as `parseC`). */
-  def parseAadlModelRobust(workspaceRoot: Os.Path, reportDir: Os.Path, reporter: Reporter): ReportUtil.ModelReport = {
-    // (the report records which reader produced it: once per run)
-    val note = s"AADL models were read with the robust parser ($aadlParserProperty=robust)"
-    if (!reporter.messages.elements.exists(m => m.text.value == note)) {
-      reporter.warn(None(), "Parsers", note)
-    }
     var files = ISZ[(Os.Path, org.sireum.hamr.codegen.common.parsers.aadl.AadlIndex)]()
     for (f <- aadlFiles(workspaceRoot)) {
       val textOpt: scala.Option[String] =
