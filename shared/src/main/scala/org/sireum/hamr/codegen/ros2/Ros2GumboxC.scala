@@ -209,7 +209,8 @@ object Ros2GumboxC {
           case Either.Left((ins, outs, svs)) =>
             val sporadic = Generator.isSporadic(t)
             val h = Ros2GumboxHarness.nodeHeader(pkgName = pkgName, node = node, sporadic = sporadic,
-              triggers = if (sporadic) Generator.dispatchTriggers(t) else ISZ(), tf = tf, ins = ins, outs = outs, svs = svs)
+              triggers = if (sporadic) Generator.dispatchTriggers(t) else ISZ(), tf = tf, ins = ins, outs = outs, svs = svs,
+              model = Ros2GumboxReplay.modelName(symbolTable), contract = Ros2GumboxReplay.contractHash(t, tf, symbolTable))
             files = files :+ ((ISZ("src", pkgName, "include", pkgName, "test", Ros2GumboxHarness.nodeHeaderName(node.nodeName)),
               regenerated(h), T, ISZ[Marker]()))
             harnessed = harnessed :+ node.nodeName
@@ -322,7 +323,8 @@ object Ros2GumboxC {
           |# a replay test pasted into test/${n.nodeName}_test.cpp runs the C GUMBOX harness
           |if(TARGET ${n.nodeName}_test)
           |    target_link_libraries(${n.nodeName}_test $lib)
-          |endif()"""
+          |endif()
+          |${Ros2GumboxReplay.cmakeImplementation(pkgName, n.nodeName)}"""
     return st"""# The C GUMBOX (include/$pkgName/gumbox and src/gumbox, regenerated) of the nodes with contracts, and
                |# each such node's generated property test, test/<node>_gumbox_test.cpp, built as <node>_gumbox_test
                |# (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md).  They fetch RapidCheck: build with

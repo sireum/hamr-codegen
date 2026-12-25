@@ -309,9 +309,10 @@ object Ros2GumboxHarness {
                |}"""
   }
 
-  /** The node's harness header. */
+  /** The node's harness header (model and contract: its replay identity, Ros2GumboxReplay). */
   @pure def nodeHeader(pkgName: String, node: Ros2GumboxC.Node, sporadic: B, triggers: ISZ[AadlPort],
-                       tf: GumboCGen.ThreadFiles, ins: ISZ[Port], outs: ISZ[Port], svs: ISZ[StateVar]): ST = {
+                       tf: GumboCGen.ThreadFiles, ins: ISZ[Port], outs: ISZ[Port], svs: ISZ[StateVar],
+                       model: String, contract: String): ST = {
     val n = node.nodeName
     val access = s"${n}_test_access"
     val ns = GumboCTypes.mangle(node.path)
@@ -394,6 +395,7 @@ object Ros2GumboxHarness {
                |#include <cstdint>
                |#include <exception>
                |#include <functional>
+               |#include <map>
                |#include <memory>
                |#include <optional>
                |#include <string>
@@ -404,6 +406,7 @@ object Ros2GumboxHarness {
                |#include "$pkgName/gumbox/${prefix}_gumbox.hpp"
                |#include "$pkgName/gumbox/${prefix}_codec.h"
                |#include "$pkgName/gumbox/hamr_gumbox_sergen_json.h"
+               |#include "$pkgName/gumbox/hamr_replay.h"
                |#include "$pkgName/test/${n}_test_api.hpp"
                |
                |namespace ${n}_gumbox {
@@ -431,18 +434,123 @@ object Ros2GumboxHarness {
                |  return ts;
                |}
                |
+               |/// The replay metadata (D12) this build binds a record to: a record from another model, thread, contract, semantics
+               |/// or schedule is rejected before any component runs; another implementation only warns
+               |namespace identity {
+               |inline constexpr const char *kRecord = "${Ros2GumboxReplay.recordVersion}";
+               |inline constexpr const char *kModel = "$model";
+               |inline constexpr const char *kThread = "${(node.path, ".")}";
+               |inline constexpr const char *kContract = "$contract";
+               |inline constexpr const char *kSemantics = "${Ros2GumboxReplay.semantics}";
+               |inline constexpr const char *kSchedule = "none (unit)";
+               |#ifdef HAMR_IMPLEMENTATION_$n
+               |inline constexpr const char *kImplementation = HAMR_IMPLEMENTATION_$n;
+               |#else
+               |inline constexpr const char *kImplementation = "unknown";
+               |#endif
+               |}  // namespace identity
+               |
                |/// One trial: its outcome, the vector it ran (P form: with the pre-state it observed), and the post-state it read
                |struct Trial {
                |  Outcome outcome;
                |  PreState pre{};
                |  PostState post{};
                |  bool hasPost = false;
+               |  std::string warning;  // a replay against another implementation
                |};
+               |
+               |/// A replay record's metadata checked against this build's, then its envelope read into *pre (false, with why)
+               |inline bool readRecord(const std::string &record, PreState *pre, std::string *implementation, std::string *why) {
+               |  const std::size_t at = record.find("\nenvelope ");
+               |  if (at == std::string::npos) {
+               |    *why = "the record has no envelope";
+               |    return false;
+               |  }
+               |  std::map<std::string, std::string> fields;
+               |  std::string head = record.substr(0, at);
+               |  std::size_t start = 0;
+               |  bool first = true;
+               |  while (start <= head.size()) {
+               |    const std::size_t end = head.find('\n', start);
+               |    const std::string line = head.substr(start, end == std::string::npos ? std::string::npos : end - start);
+               |    if (first) {
+               |      if (line != identity::kRecord) {
+               |        *why = "not a " + std::string(identity::kRecord) + " record";
+               |        return false;
+               |      }
+               |      first = false;
+               |    } else {
+               |      const std::size_t sp = line.find(' ');
+               |      fields[line.substr(0, sp)] = sp == std::string::npos ? "" : line.substr(sp + 1);
+               |    }
+               |    if (end == std::string::npos) {
+               |      break;
+               |    }
+               |    start = end + 1;
+               |  }
+               |  const std::pair<const char *, const char *> checks[] = {
+               |    {"model", identity::kModel}, {"thread", identity::kThread}, {"contract", identity::kContract},
+               |    {"semantics", identity::kSemantics}, {"schedule", identity::kSchedule}};
+               |  for (const auto &k : checks) {
+               |    const auto f = fields.find(k.first);
+               |    if (f == fields.end()) {
+               |      *why = std::string("the record has no ") + k.first;
+               |      return false;
+               |    }
+               |    if (f->second != k.second) {
+               |      *why = std::string("the ") + k.first + " differs: the record's is " + f->second + ", this build's " + k.second +
+               |             (std::string(k.first) == "contract" ? " (the contracts or what they depend on changed)" : "");
+               |      return false;
+               |    }
+               |  }
+               |  const auto form = fields.find("form");
+               |  if (form == fields.end() || (form->second != "P" && form->second != "PS")) {
+               |    *why = "the record's form is not P or PS";
+               |    return false;
+               |  }
+               |  const auto impl = fields.find("implementation");
+               |  *implementation = impl == fields.end() ? "unknown" : impl->second;
+               |  const std::string env = record.substr(at + 10);
+               |  const hamr_codec c = hamr_sergen_json_codec(&hamr_gumbox_sergen_json_annotations, nullptr);
+               |  *pre = PreState{};
+               |  const hamr_replay_roots roots{&${prefix}_PreState_desc, pre, nullptr, nullptr};
+               |  std::vector<hamr_rawbits_entry> entries(hamr_rawbits_max(&${prefix}_PreState_desc) + 1);
+               |  hamr_codec_error err;
+               |  uint32_t predicate = 0;
+               |  if (hamr_envelope_read(&c, HAMR_PRED_CEP_PRE, &roots, reinterpret_cast<const uint8_t *>(env.data()), env.size(), nullptr, 0,
+               |                         entries.data(), entries.size(), &predicate, nullptr, &err) != HAMR_CODEC_OK) {
+               |    *why = std::string("its envelope does not fit this build: ") + (err.message != nullptr ? err.message : "") +
+               |           (err.path[0] != '\0' ? std::string(" at ") + err.path : std::string());
+               |    return false;
+               |  }
+               |  return true;
+               |}
                |
                |struct Options {
                |  /// run before each trial's construction: resets what the component keeps outside the node (globals, files)
                |  std::function<void()> testReset;
                |};
+               |
+               |/// A replay record of a pre-state (its header, then milestone 1's envelope of the CEP-Pre container with the rawBits
+               |/// sidecar, so that every bit replays): "" if it cannot be written
+               |inline std::string replayRecord(const PreState &pre, const std::string &form, const std::string &configuration) {
+               |  const hamr_codec c = hamr_sergen_json_codec(&hamr_gumbox_sergen_json_annotations, nullptr);
+               |  PreState v = pre;
+               |  const hamr_replay_roots roots{&${prefix}_PreState_desc, &v, nullptr, nullptr};
+               |  std::vector<uint8_t> buf(hamr_envelope_max_size(&c, HAMR_PRED_CEP_PRE, &roots) + 1);
+               |  std::vector<hamr_rawbits_entry> entries(hamr_rawbits_max(&${prefix}_PreState_desc) + 1);
+               |  hamr_buffer_writer b;
+               |  hamr_writer w = hamr_buffer_writer_init(&b, buf.data(), buf.size());
+               |  hamr_codec_error err;
+               |  if (buf.size() < 2 ||
+               |      hamr_envelope_write(&c, HAMR_PRED_CEP_PRE, &roots, entries.data(), entries.size(), &w, &err) != HAMR_CODEC_OK) {
+               |    return "";
+               |  }
+               |  return std::string(identity::kRecord) + "\nmodel " + identity::kModel + "\nthread " + identity::kThread +
+               |         "\ncontract " + identity::kContract + "\nsemantics " + identity::kSemantics + "\nform " + form +
+               |         "\nschedule " + identity::kSchedule + "\nconfiguration " + configuration + "\nimplementation " +
+               |         identity::kImplementation + "\nenvelope " + std::string(reinterpret_cast<const char *>(buf.data()), b.len);
+               |}
                |
                |/// The container's sergen JSON (milestone 1's codec): "" if it cannot be encoded
                |inline std::string encodePre(const PreState &v) {
@@ -539,6 +647,30 @@ object Ros2GumboxHarness {
                |      }
                |      compute(*a, trigger, t, o);
                |    });
+               |    return t;
+               |  }
+               |
+               |  /// A replay record (replayRecord): its metadata checked against this build's (identity) and its envelope read
+               |  /// before any component runs, then PS (a P-form vector's pre-state is the one its trial observed).  A rejected
+               |  /// record is a Harness_Error; another implementation identity is only a warning (in Trial::warning).
+               |  Trial testReplay(Trigger trigger, const std::string &record) {
+               |    Trial rejected;
+               |    rejected.outcome.form = "PS";
+               |    rejected.outcome.trigger = to_string(trigger);
+               |    std::string why;
+               |    std::string implementation;
+               |    PreState pre{};
+               |    if (!readRecord(record, &pre, &implementation, &why)) {
+               |      rejected.outcome = Outcome::harnessError(Phase::None, "replay rejected: " + why);
+               |      rejected.outcome.form = "PS";
+               |      rejected.outcome.trigger = to_string(trigger);
+               |      return rejected;
+               |    }
+               |    Trial t = testComputePS(trigger, pre);
+               |    if (implementation != identity::kImplementation) {
+               |      t.warning = "the record was made against implementation " + implementation + ", this build is " +
+               |                  identity::kImplementation + " (the node's user code changed)";
+               |    }
                |    return t;
                |  }
                |
