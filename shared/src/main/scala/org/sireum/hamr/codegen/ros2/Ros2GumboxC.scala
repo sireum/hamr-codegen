@@ -5,7 +5,7 @@ import org.sireum._
 import org.sireum.hamr.codegen.common.CommonUtil.{IdPath, MapValue, Store}
 import org.sireum.hamr.codegen.common.containers.Marker
 import org.sireum.hamr.codegen.common.gumboc.{GumboCDesc, GumboCGen, GumboCTypes}
-import org.sireum.hamr.codegen.common.symbols.{AadlThread, SymbolTable}
+import org.sireum.hamr.codegen.common.symbols.{AadlPort, AadlThread, SymbolTable}
 import org.sireum.hamr.codegen.common.templates.CommentTemplate
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes}
 import org.sireum.message.Reporter
@@ -200,6 +200,7 @@ object Ros2GumboxC {
     header(Ros2GumboxHarness.commonHeaderName, Ros2GumboxHarness.commonHeader)
     var nodes = ISZ[Node]()
     var harnessed = ISZ[String]()
+    var propertyTests = ISZ[(String, ST)]()
     for (tf <- f.threads) {
       for (t <- threads if t.path == tf.path) {
         val node = Node(nodeName = Generator.genNodeName(t), path = t.path, prefix = tf.prefix)
@@ -212,6 +213,19 @@ object Ros2GumboxC {
             files = files :+ ((ISZ("src", pkgName, "include", pkgName, "test", Ros2GumboxHarness.nodeHeaderName(node.nodeName)),
               regenerated(h), T, ISZ[Marker]()))
             harnessed = harnessed :+ node.nodeName
+            // the properties (milestone 3, piece 3f): regenerated parts, the user's profiles and configurations
+            val triggers: ISZ[AadlPort] = if (sporadic) Generator.dispatchTriggers(t) else ISZ[AadlPort]()
+            val trigNames: ISZ[String] = if (sporadic) for (p <- triggers) yield p.identifier else ISZ("timeTriggered")
+            val ph = Ros2GumboxProperties.propertiesHeader(pkgName = pkgName, node = node, thread = t,
+              symbolTable = symbolTable, sporadic = sporadic, triggers = triggers, tf = tf, ins = ins, svs = svs)
+            files = files :+ ((ISZ("src", pkgName, "include", pkgName, "test", Ros2GumboxProperties.propertiesHeaderName(node.nodeName)),
+              regenerated(ph), T, ISZ[Marker]()))
+            files = files :+ ((ISZ("src", pkgName, "test", Ros2GumboxProperties.profilesName(node.nodeName)),
+              Ros2GumboxProperties.profilesFile(pkgName, node.nodeName, svs, ins), F, ISZ[Marker]()))
+            files = files :+ ((ISZ("src", pkgName, "test", Ros2GumboxProperties.configsName(node.nodeName)),
+              Ros2GumboxProperties.configsFile(node.nodeName), F, ISZ[Marker]()))
+            propertyTests = propertyTests :+ ((node.nodeName,
+              Ros2GumboxProperties.propertyTest(pkgName = pkgName, n = node.nodeName, path = node.path, trigNames = trigNames)))
           case Either.Right(why) =>
             reporter.warn(None(), toolName, s"The node ${node.nodeName} gets no C GUMBOX harness: $why")
         }
@@ -222,11 +236,25 @@ object Ros2GumboxC {
       reporter.error(None(), toolName,
         s"The node ${n.nodeName}'s property test ${n.nodeName}_gumbox_test would have the name of node ${other}'s test: rename one of them")
     }
+    if (propertyTests.nonEmpty) {
+      files = files :+ ((ISZ("src", pkgName, "include", pkgName, "test", Ros2GumboxProperties.generatorsHeaderName),
+        regenerated(Ros2GumboxProperties.generatorsHeader(f.threads, symbolTable)), T, ISZ[Marker]()))
+    }
     for (n <- nodes) {
-      files = files :+ ((ISZ("src", pkgName, "test", s"${n.nodeName}_gumbox_test.cpp"), genPropertyTest(pkgName, n, ops.ISZOps(harnessed).contains(n.nodeName)), T,
-        ISZ[Marker]()))
+      val test: ST = propertyTestOf(propertyTests, n.nodeName) match {
+        case Some(p) => p
+        case _ => genPropertyTest(pkgName, n, ops.ISZOps(harnessed).contains(n.nodeName))
+      }
+      files = files :+ ((ISZ("src", pkgName, "test", s"${n.nodeName}_gumbox_test.cpp"), regenerated(test), T, ISZ[Marker]()))
     }
     return Pkg(files = files, sources = sources, libraries = libraries, nodes = nodes)
+  }
+
+  @pure def propertyTestOf(tests: ISZ[(String, ST)], nodeName: String): Option[ST] = {
+    for (t <- tests if t._1 == nodeName) {
+      return Some(t._2)
+    }
+    return None()
   }
 
   /** a regenerated C or C++ file: with the do-not-edit comment ResourceUtil requires (the runtime and the C
