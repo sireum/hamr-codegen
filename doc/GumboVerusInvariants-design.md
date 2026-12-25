@@ -1395,7 +1395,12 @@ Part A design:
      syntax (`verus!` or `#[verus_spec]`, whatever `verusAttributeSyntax` is now), reusing a
      `requires`/`ensures` keyword the file has (a deleted placeholder leaves it), before any
      handwritten clauses. The fn must occur once, be Verus code (a plain-Rust component falls
-     back with a message to move it to a Verus template), have balanced generics and no `where`,
+     back with a message to move it to a Verus template; since 2026-12-25, a file with no Verus
+     code at all, no `verus!`, `#[verus_verify]` or `#[verus_spec]`, whose missing regions are
+     all such contract clauses, is left as it is with a warning naming them instead: nothing
+     verifies it, so they would constrain nothing; `MarkerMigration.plainRustSkippable`.
+     isolate-ethernet's ArduPilot and LowLevelEthernetDriver regenerate again), have balanced
+     generics and no `where`,
      and a contract with only requires/ensures, each keyword on its own line; comments,
      literals and the existing marker blocks are masked before scanning. The result must
      collect with every expected region exactly once. A warning names the regions and lines

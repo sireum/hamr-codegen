@@ -87,6 +87,43 @@ object MarkerMigration {
     return None()
   }
 
+  // Whether a Rust file is plain Rust: no `verus!` block, `#[verus_verify]` or `#[verus_spec]`
+  // outside comments and literals, i.e. a component written from a template older than the Verus
+  // one, which nothing verifies (e.g. isolate-ethernet's ArduPilot)
+  @pure def isPlainRust(existing: String): B = {
+    val code = codeMask(conversions.String.toCis(existing))
+    for (v <- wordsAt(code = code, w = "verus", from = 0, until = code.size)) {
+      val bang = skipWs(code, v + 5)
+      if (bang < code.size && code(bang) == '!') {
+        return F
+      }
+    }
+    return !containsWord(code = code, w = "verus_verify", from = 0, until = code.size) &&
+      !containsWord(code = code, w = "verus_spec", from = 0, until = code.size)
+  }
+
+  // The ids of the regions `missing` a plain-Rust file can do without, if it can do without all
+  // of them: Verus contract clauses (`slotKind` RustClause, e.g. the D-Inv `requires` that a model
+  // with data invariants gives compute), which would constrain nothing in code no one verifies.
+  // The writer then leaves them out with a warning instead of a _fixme and an error.
+  @pure def plainRustSkippable(fileName: String, existing: String, missing: ISZ[Marker]): Option[ISZ[String]] = {
+    if (!ops.StringOps(fileName).endsWith(".rs") || !isPlainRust(existing)) {
+      return None()
+    }
+    var ids: ISZ[String] = ISZ()
+    for (m <- missing) {
+      m match {
+        case b: BlockMarker =>
+          slotKind(b.id) match {
+            case Some((kind, _)) if kind == SlotKind.RustClause => ids = ids :+ b.id
+            case _ => return None()
+          }
+        case _ =>
+      }
+    }
+    return if (ids.isEmpty) None() else Some(ids)
+  }
+
   // Regions codegen emits only in models with data invariants (G5): a model that drops its last
   // invariant no longer mentions them, so the section collector, which only knows the current
   // markers, would keep their blocks without a word.  The writer looks for them itself.

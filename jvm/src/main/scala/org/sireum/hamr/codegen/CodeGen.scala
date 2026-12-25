@@ -700,7 +700,7 @@ object CodeGen {
         return Some("its marker regions don't match the generated ones")
       }
       val missing = missingSectionMarkers(i.markers, existingSections)
-      if (missing.nonEmpty) {
+      if (missing.nonEmpty && MarkerMigration.plainRustSkippable(Os.path(i.dstPath).name, existingText, missing).isEmpty) {
         val mig = MarkerMigration.migrate(fileName = Os.path(i.dstPath).name, existing = existingText, generated = newText,
           markers = i.markers, missing = missing)
         if (mig.textOpt.isEmpty) {
@@ -833,10 +833,23 @@ object CodeGen {
                 // note we allow the user to delete placeholder markers after they are generated
                 var missingMarkers = missingSectionMarkers(i.markers, existingSections)
 
-                // the regions the existing file lacks: add them where that is certain to be right
-                // (MarkerMigration), else the user copies them from a _fixme
+                // the regions the existing file lacks: none, with a warning, for Verus contract clauses in
+                // a plain-Rust file (no Verus verifies it, so they would constrain nothing); else add
+                // them where that is certain to be right (MarkerMigration), else the user copies them
+                // from a _fixme
                 var migrationReason: Option[String] = None()
                 var migrationFatal: B = F
+                if (reporter.errors.size == numErrors && unmatched.isEmpty && missingMarkers.nonEmpty && !i.invertMarkers) {
+                  MarkerMigration.plainRustSkippable(p.name, existingText, missingMarkers) match {
+                    case Some(ids) =>
+                      reporter.warn(None(), toolName,
+                        st"""${p.toUri} is plain Rust (no verus! block, #[verus_verify] or #[verus_spec]), so nothing verifies
+                            |it: its Verus contract clauses ${(ids, ", ")} are left out. Port the component to a Verus
+                            |template to have them checked.""".render)
+                      missingMarkers = ISZ()
+                    case _ =>
+                  }
+                }
                 if (reporter.errors.size == numErrors && unmatched.isEmpty && missingMarkers.nonEmpty && !i.invertMarkers) {
                   val mig = MarkerMigration.migrate(
                     fileName = p.name, existing = existingText, generated = conversions.String.fromCis(newContent),
