@@ -76,31 +76,8 @@ object AttestationUtil {
     assert (p.endLine != -1)
     assert (p.beginLine <= p.endLine)
 
-    val file = Os.path(p.uriOpt.get)
-
-    val f: Os.Path =
-      if (file.exists) {
-        file
-      } else {
-
-        val nameo = ops.StringOps(ReportUtil.deWin(file.value))
-        val isAadl = nameo.endsWith(".aadl")
-
-        if (nameo.startsWith("file")) {
-          // probably from sysml
-          Os.Path.fromUri(nameo.s)
-        } else if (!isAadl) {
-          // must be a microkit artifact
-          workspaceDir / nameo.s
-        }
-        else {
-          // probably from osate so drop the aadl project prefix
-          // e.g. /isolette-artifacts-sel4/aadl/packages/Regulate.aadl
-          assert(nameo.startsWith("/"), nameo.s)
-          val sub = nameo.substring(nameo.indexOfFrom('/', 1) + 1, nameo.size)
-          workspaceDir / sub
-        }
-      }
+    // resolved as the Microkit report does
+    val f: Os.Path = ReportUtil.resolveModelFile(Os.path(p.uriOpt.get), workspaceDir)
 
     assert(f.exists, f.value)
     val rel = ops.StringOps(reportDir.relativize(f).value).replaceAllLiterally("/", "\\/")

@@ -18,6 +18,35 @@ object ReportUtil {
     }
   }
 
+  // The model source file a position names, for the Microkit and attestation reports alike:
+  // - the path itself, if it exists;
+  // - a file: URI's file (SysML through the CLI);
+  // - else a path relative to the workspace root: as given (checked-in SysML AIR, e.g.
+  //   /Devices.sysml or /sysml-stubs/Stubs.sysml, and microkit artifacts), or, when that doesn't
+  //   exist, without its first segment (OSATE's project prefix, e.g.
+  //   /isolette-artifacts-sel4/aadl/packages/Regulate.aadl).
+  // The two reports used to disagree on the last case (one always dropped the first segment, the
+  // other only for .aadl files), so no workspace root suited a two-segment SysML path.
+  @pure def resolveModelFile(file: Os.Path, workspaceDir: Os.Path): Os.Path = {
+    if (file.exists) {
+      return file
+    }
+    val nameo = ops.StringOps(deWin(file.value))
+    if (nameo.startsWith("file")) {
+      return Os.Path.fromUri(nameo.s)
+    }
+    val path: String = if (nameo.startsWith("/")) nameo.substring(1, nameo.size) else nameo.s
+    val asGiven = workspaceDir / path
+    if (asGiven.exists) {
+      return asGiven
+    }
+    val i = ops.StringOps(path).indexOfFrom('/', 0)
+    if (i < 0) {
+      return asGiven
+    }
+    return workspaceDir / ops.StringOps(path).substring(i + 1, path.size)
+  }
+
   @pure def buildPosA(portPos: Position, workspaceRoot: Os.Path, sel4OutputDir: Os.Path): Position = {
     return buildPosH(beginLine = portPos.beginLine, endLine = portPos.endLine,
       beginCol = portPos.beginColumn, endCol = portPos.endColumn,
@@ -31,23 +60,7 @@ object ReportUtil {
     assert (endLine != -1)
     assert (beginLine <= endLine)
 
-    val f: Os.Path =
-      if (file.exists) {
-        file
-      } else {
-
-        val nameo = ops.StringOps(deWin(file.value))
-        if (nameo.startsWith("file")) {
-          // probably from sysml
-          Os.Path.fromUri(nameo.s)
-        } else {
-          // probably from osate so drop the aadl project prefix
-          // e.g. /isolette-artifacts-sel4/aadl/packages/Regulate.aadl
-          assert(nameo.startsWith("/"), nameo.s)
-          val sub = nameo.substring(nameo.indexOfFrom('/', 1) + 1, nameo.size)
-          workspaceDir / sub
-        }
-      }
+    val f: Os.Path = resolveModelFile(file, workspaceDir)
 
     assert(f.exists, f.value)
     val rel = reportDir.relativize(f)
