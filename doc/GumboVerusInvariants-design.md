@@ -348,6 +348,37 @@ Notes
   invariants (e.g. a 263-value window over `i32`) are high. Optionally reuse the "assume-derived
   ranges" machinery (Rust proptest strategies work) to derive field ranges from simple D-Inv
   clauses.
+- **Absent event values (fixed 2026-12-25; the bug predates this design).**
+  - *The bug.* An event (data) port is an `Option` parameter of the GUMBOX functions (both
+    the Rust components' test harnesses and the runtime observers use them). GUMBO's `.get`
+    on the port renders as `.unwrap()` (`SlangExpUtil.convertSlangMethodsToRust`). So a clause
+    that read an event the component didn't send, or one that didn't arrive, panicked instead
+    of evaluating to false.
+  - *Effect in a monitor.* The panic faults the monitor's protection domain, and checking
+    stops for the rest of the run.
+  - *Found* in QEMU boots of temp-control's `gumbo_monitor.mk` and `sys_nominal_monitor.mk`
+    builds, while checking O3's startup barrier. tsp_tst's C stub sends nothing, so
+    `initialize_initializes` panicked on `api_currentTemp.unwrap().degrees == 72i32`.
+  - *The fix: `GumboXRustUtil.presenceGuarded`.* It guards these clauses:
+    - initialize guarantees;
+    - compute assumes and guarantees;
+    - each side of a compute case.
+
+    For each optional parameter that a clause reads with `.unwrap()` and whose presence it
+    doesn't test itself, the clause gets a `<p>.is_some()` guard, e.g.
+    `(api_currentTemp.is_some() && (api_currentTemp.unwrap().degrees == 72i32))`. The result:
+    - a guarantee on an event that wasn't sent is violated;
+    - an assumption on an event that didn't arrive doesn't hold, so a case whose assumption
+      reads one doesn't apply.
+  - *Clauses left as they are.* A clause that tests the parameter's presence (`is_some()` or
+    `is_none()`, e.g. the firewall's `implies!(RxIn.is_some(), .. RxIn.unwrap() ..)`) handles
+    absence itself. A first version guarded every unwrapped parameter, which made such vacuous
+    implications false when there was no input.
+  - *Matching* is on whole names (`GumboXRustUtil.mentions`, with a unit test in
+    GumboExpRenderingTests).
+  - *Results.* After the fix, both monitors report "tsp_tst IEP_Post not satisfied" and keep
+    checking (45 s, no panic). The only golden change is temp-control's observer
+    `tsp_tst_GUMBOX.rs`, in its 3 MicrokitTests variants.
 
 ### 4.5 sys-VC / system verification
 
