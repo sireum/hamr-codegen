@@ -970,8 +970,8 @@ tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
   with a `static_assert`, and codegen refuses state-variable names that collide with generated ones.
   State-only types get their messages.
 - **Generators** as designed, with **sound interval narrowing** from integration constraints and
-  assumes (a decimal literal's leading zeros stripped: C++ reads `010` as octal), float generators that
-  never produce NaN, and per compute case the trials in which its assume held: a property that reaches
+  assumes (a decimal literal's leading zeros stripped: C++ reads `010` as octal), bounded float
+  generators that never produce NaN (an unconstrained float may be NaN, as Slang's may), and per compute case the trials in which its assume held: a property that reaches
   no vector of a case passes with a warning naming it. Giving up with no passing trial, and an empty
   configuration list, fail whatever `failOnUnsatPreconditions` says. Discards and case counts are
   counted only while searching, not while shrinking.
@@ -1017,7 +1017,15 @@ tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
   Jazzy, with no report, each sanitizer with a deliberate fault it reports. Not covered by any pilot: an `Evaluation_Error` (no pilot clause
   can fail to evaluate) and a failure recorded during a call other than an exception; the supervisor's
   handling of a child that cannot be started is checked only as a child that ends before writing.
-  Cross-language replay against the arsit JVM build is milestone 3's last piece (3i).
+  **Cross-language replay** (outside the repository, on the arsit JVM builds of the three pilots with
+  Slang fixtures, for the controller, the thermostat and the type model's consumer): vectors C++
+  executed replay through arsit's Slang component and GumboX, and the JVM's own vectors through the
+  C++ harness; every pair agrees on the pre-state each side read, the verdict, the clause of each
+  discard or failure (arsit's first failing constituent) and the executed post-state (about 1,400
+  pairs). Vectors with a NaN are classified inexact (sergen's JSON loses NaN bits); JVM values ROS
+  cannot hold (a Character above 255, a String with a lone surrogate) are refused by C++ and counted
+  apart. Deliberate mismatches (a Slang mutant, a C++ fault, each against the correct other side) fail
+  the comparison, and a fault and a mutant breaking the same guarantee agree, clause included.
 - **Existing workspaces**: `Ros2CppTestMode-migration.md`, section "Property tests (milestone 3)".
 
 ### 4. System testing
@@ -2007,10 +2015,11 @@ the checks that read it.
    **Status (2026-12-26).** Built for strict C++ nodes (section 3, "As built for C++"), in pieces:
    the pilot models and their JVM baseline; the RapidCheck spike; the C GUMBOX in the workspace;
    state variables; the fixtures; the adapters; the harness; generators, profiles, configurations,
-   properties and replay; the crash supervisor; the close (readme, migration notes, the checks above).
+   properties and replay; the crash supervisor; the close (readme, migration notes, the checks above);
+   cross-language replay.
    Claude reviewed the pieces in two rounds (Codex was out of credits) and Codex the plan; all findings
-   are fixed or assigned. Cross-language replay against the arsit JVM build (3i) and the Codex review
-   of the milestone remain. Committed locally, unpushed.
+   are fixed or assigned. Cross-language replay against the arsit JVM builds (3i) agrees on every
+   vector. The Codex review of the milestone remains. Committed locally, unpushed.
 4. **C++ system testing.** Acceptance includes: an initialization phase where an earlier node's
    initialization output reaches a later node and survives its default seeding; a cyclic pair of
    lax sporadic nodes under slot-scheduled callbacks and a lax periodic node with data and event
