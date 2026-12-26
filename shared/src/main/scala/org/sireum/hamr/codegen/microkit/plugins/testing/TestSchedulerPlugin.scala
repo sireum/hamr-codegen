@@ -3428,14 +3428,16 @@ object StaticContent {
     val dInvSinkArmsOpt: Option[ST] =
       if (info.witnessRustTypes.nonEmpty)
         Some(
-          st"""Event::StateDInvViolation { thread, pre } => {
+          st"""Event::StateDInvViolation { thread, pre, why } => {
               |  let v = new_violation(Kind::CepPost, thread_named(thread), "", "");
               |  if violation(v, format_args!("State D-Inv {} {}", thread, Position)) {
+              |    explanation(thread, &why);
               |    harness::line(format_args!("TEST | INFO  {} pre: {:?}", thread, pre));
               |  }
               |}
-              |Event::CepPreSkippedInvalidPre { thread } => {
+              |Event::CepPreSkippedInvalidPre { thread, why } => {
               |  harness::line(format_args!("TEST | INFO  {} CEP_Pre not checked: its inputs or state broke their data invariants", thread));
+              |  explanation(thread, &why);
               |}
               |Event::CepPostSkippedInvalidPre { thread } => {
               |  harness::line(format_args!("TEST | INFO  {} CEP_Post not checked: its inputs or state broke their data invariants", thread));
@@ -4403,6 +4405,37 @@ object StaticContent {
           |  }
           |}
           |
+          |/// How many violations of each thread's check have come with their explanation in this
+          |/// test (before the first test: at initialization), of EXPLAIN_BUDGET; one past it once
+          |/// that has been said
+          |static mut EXPLAINED: [u8; $crate::NUM_THREADS * $crate::NUM_CHECKS] = [0; $crate::NUM_THREADS * $crate::NUM_CHECKS];
+          |const EXPLAIN_BUDGET: u8 = 3;
+          |
+          |/// Whether a violation of `kind` by `thread` meets an expectation of the running test, as
+          |/// `violation` decides it (any matching expectation, met or not; none at initialization).
+          |fn is_expected(kind: Kind, thread: Thread) -> bool {
+          |  unsafe {
+          |    if REC.phase != Phase::InTest {
+          |      return false;
+          |    }
+          |    let v = new_violation(kind, Some(thread), "", "");
+          |    for k in 0..MAX_EXPECTED {
+          |      if let Some((x, _)) = REC.expected[k] {
+          |        if x.matches(&v) {
+          |          return true;
+          |        }
+          |      }
+          |    }
+          |  }
+          |  false
+          |}
+          |
+          |/// Prints why a violation (or a skipped check) happened, one line per value or part
+          |/// ($crate::Why::lines): empty unless TestSink::explain asked for it.
+          |fn explanation(thread: &'static str, why: &$crate::Why) {
+          |  why.lines(|l| harness::line(format_args!("TEST | INFO  {}: {}", thread, l)));
+          |}
+          |
           |/// Reports what the checks find as test output.  IEP_Post, CEP_Pre, CEP_Post and system
           |/// assertions are violations.  A failed CEP_Pre means the sender did not meet the
           |/// thread's contract; that dispatch is rejected (on_dispatch), so it owes no guarantee
@@ -4415,21 +4448,24 @@ object StaticContent {
           |      return;
           |    }
           |    match e {
-          |      Event::IepPostViolation { thread, post } => {
+          |      Event::IepPostViolation { thread, post, why } => {
           |        let v = new_violation(Kind::IepPost, thread_named(thread), "", "");
           |        if violation(v, format_args!("IEP_Post {} {}", thread, Position)) {
+          |          explanation(thread, &why);
           |          harness::line(format_args!("TEST | INFO  {} post: {:?}", thread, post));
           |        }
           |      }
-          |      Event::CepPreViolation { thread, pre } => {
+          |      Event::CepPreViolation { thread, pre, why } => {
           |        let v = new_violation(Kind::CepPre, thread_named(thread), "", "");
           |        if violation(v, format_args!("CEP_Pre {} {}", thread, Position)) {
+          |          explanation(thread, &why);
           |          harness::line(format_args!("TEST | INFO  {} pre: {:?}", thread, pre));
           |        }
           |      }
-          |      Event::CepPostViolation { thread, pre, post } => {
+          |      Event::CepPostViolation { thread, pre, post, why } => {
           |        let v = new_violation(Kind::CepPost, thread_named(thread), "", "");
           |        if violation(v, format_args!("CEP_Post {} {}", thread, Position)) {
+          |          explanation(thread, &why);
           |          harness::line(format_args!("TEST | INFO  {} pre: {:?}", thread, pre));
           |          harness::line(format_args!("TEST | INFO  {} post: {:?}", thread, post));
           |        }
@@ -4454,6 +4490,42 @@ object StaticContent {
           |      Event::ScheduleConformance { .. } => {}
           |      $dInvSinkArmsOpt
           |    }
+          |  }
+          |
+          |  /// Decided before the GUMBOX companions run, so that what isn't shown isn't worked out:
+          |  /// only while a window records, only for a violation no expectation takes (it is not
+          |  /// explained, like its pre/post values), and the first EXPLAIN_BUDGET times in a test
+          |  /// for each thread's check.  The violation itself is reported and counted either way.
+          |  fn explain(&mut self, thread: Thread, check: $crate::Check) -> bool {
+          |    if !in_window() {
+          |      return false;
+          |    }
+          |    let kind = match check {
+          |      $crate::Check::IepPost => Some(Kind::IepPost),
+          |      $crate::Check::CepPre => Some(Kind::CepPre),
+          |      // a thread's own state breaking its data invariants is a CEP_Post-kind violation
+          |      $crate::Check::CepPost | $crate::Check::StateDInv => Some(Kind::CepPost),
+          |      // not a violation: what made a CEP_Pre check be skipped
+          |      $crate::Check::InputsDInv => None,
+          |    };
+          |    if let Some(k) = kind {
+          |      if is_expected(k, thread) {
+          |        return false;
+          |      }
+          |    }
+          |    let i = thread as usize * $crate::NUM_CHECKS + check as usize;
+          |    unsafe {
+          |      let n = EXPLAINED[i];
+          |      if n < EXPLAIN_BUDGET {
+          |        EXPLAINED[i] = n + 1;
+          |        return true;
+          |      }
+          |      if n == EXPLAIN_BUDGET {
+          |        EXPLAINED[i] = n + 1;
+          |        harness::line(format_args!("TEST | INFO  {:?} {}: its further violations in this test are reported without explanation", thread, check.name()));
+          |      }
+          |    }
+          |    false
           |  }
           |}
           |
@@ -4785,6 +4857,7 @@ object StaticContent {
           |    REC.n_recorded = 0;
           |    REC.unhandled = 0;
           |    REC.expected = [None; MAX_EXPECTED];
+          |    EXPLAINED = [0; $crate::NUM_THREADS * $crate::NUM_CHECKS];
           |  }
           |}
           |

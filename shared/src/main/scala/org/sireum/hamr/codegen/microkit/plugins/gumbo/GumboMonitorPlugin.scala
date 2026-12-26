@@ -233,11 +233,39 @@ object GumboMonitorPlugin {
         |  pub quiet: bool,
         |}
         |
+        |/// How many violations of each thread's check have come with their explanation, of
+        |/// EXPLAIN_BUDGET, for the whole run (one past it once that has been said)
+        |static mut EXPLAINED: [u8; ${ContractObserverPlugin.crateName}::NUM_THREADS * ${ContractObserverPlugin.crateName}::NUM_CHECKS] =
+        |  [0; ${ContractObserverPlugin.crateName}::NUM_THREADS * ${ContractObserverPlugin.crateName}::NUM_CHECKS];
+        |const EXPLAIN_BUDGET: u8 = 3;
+        |
         |impl ${ContractObserverPlugin.crateName}::ViolationSink for RunSink {
         |  fn report(&mut self, e: ${ContractObserverPlugin.crateName}::Event) {
         |    if !self.quiet {
         |      ${ContractObserverPlugin.crateName}::ViolationSink::report(&mut LogSink, e);
         |    }
+        |  }
+        |
+        |  /// The first EXPLAIN_BUDGET violations of each thread's check come with their
+        |  /// explanation; later ones are reported without it, and without working it out, so a
+        |  /// violation that recurs every hyperperiod costs the slot no more than it did before.
+        |  fn explain(&mut self, thread: ${ContractObserverPlugin.crateName}::Thread, check: ${ContractObserverPlugin.crateName}::Check) -> bool {
+        |    if self.quiet {
+        |      return false;
+        |    }
+        |    let i = thread as usize * ${ContractObserverPlugin.crateName}::NUM_CHECKS + check as usize;
+        |    unsafe {
+        |      let n = EXPLAINED[i];
+        |      if n < EXPLAIN_BUDGET {
+        |        EXPLAINED[i] = n + 1;
+        |        return true;
+        |      }
+        |      if n == EXPLAIN_BUDGET {
+        |        EXPLAINED[i] = n + 1;
+        |        log::warn!("{:?} {}: its further violations are reported without explanation", thread, check.name());
+        |      }
+        |    }
+        |    false
         |  }
         |}"""
 

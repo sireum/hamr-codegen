@@ -380,6 +380,61 @@ Notes
     checking (45 s, no panic). The only golden change is temp-control's observer
     `tsp_tst_GUMBOX.rs`, in its 3 MicrokitTests variants.
 
+- **Messages that say what failed (2026-12-26; plan `13/plan-observer-messages.md`, revised after
+  Codex's plan review, R1-R6).**
+  - *Before.* A runtime monitor printed the thread, the check and the checked state
+    (`*** CONTRACT VIOLATION: tcp_tct CEP_Post not satisfied ***`), as did the test controller.
+    The unit-test harness named a value that broke its data invariant, but otherwise said
+    "incorrect output behavior" or "invalid input combination".
+  - *The companion `<contract>_failing`* (`GumboXRustPlugin.failingFn`), for IEP-Post, CEP-Pre and
+    CEP-Post, with the contract's parameters. It returns the names of the contract's false parts as
+    `([&'static str; N], usize)` (N its number of parts: no allocation, no_std): `guarantee <id>`,
+    `assume <id>`, `case <id>`, `integration assume|guarantee <id> on <port>`.
+    - It evaluates exactly the parts the contract evaluates, in its order, and stops where the
+      contract stops (R1). IEP-Post evaluates every integration guarantee (`&`) and then the
+      initialize guarantees as an `&&` chain, so the companion names the first false initialize
+      guarantee and goes no further: a later one may rely on an earlier one (`x != 0`, then
+      `100 / x > 0`). CEP-Pre and CEP-Post bind every part with `let`, so every false one is named.
+    - A data invariant that fails stops it before any part, as it stops the contract; the
+      `_DInv_failure` companion names the value. So the companion names nothing exactly when the
+      contract holds or a data invariant broke.
+    - Its locals are names none of its parameters has (`failing_names`, `failing_n`, with underscores
+      appended as needed): a first version's `n` shadowed a state variable `n`, and the SysML
+      frontend accepts names like `__n` as well (Codex's implementation review). The harness calls
+      its message helper as `self::failing_message`, since it keeps each state variable in a local
+      of the variable's name.
+  - *Observers* (`ContractObserverPlugin`): `IepPostViolation`, `CepPreViolation`, `CepPostViolation`,
+    `StateDInvViolation` and `CepPreSkippedInvalidPre` carry a `Why { dinv, failing }` (R2: an input
+    that broke its data invariant is named on the skipped CEP-Pre; a broken state variable is named
+    by its own `StateDInvViolation` just before, which an expectation may take, and not again). `components.rs` evaluates the
+    companions only when the sink's `explain(thread, check)` says so, so a sink that bounds its
+    output also bounds that work (R4). `Why::lines` gives one line per value or part, at most 8
+    parts and then `.. and N more` (R5: the test controller's lines are cut at 256 bytes).
+    - The monitors print `<thread>: guarantee TC_Req_01 is false` between the headline and the
+      state, for the first 3 violations of each thread's check in a run; then once that later ones
+      are reported without explanation (`RunSink::explain`).
+    - The test controller prints them as `TEST | INFO` lines, for unexpected violations only (like
+      their pre/post values), the first 3 per thread and check in a test. `TestSink::explain`
+      decides this before the companions run, from the same expectation match `violation` makes,
+      so an explanation that isn't shown isn't worked out either.
+  - *Harness* (R3): `RejectedPrecondition(String)` carries CEP-Pre's false parts as proptest's
+    rejection reason (`Precondition failed: assume a1 is false`); a failed postcondition names
+    them (`Postcondition failed: guarantee TC_Req_01, guarantee X are false`); a broken data
+    invariant is named as before.
+  - *Tests.* Model `DataInvariants/sysml-failing` (guarded initialize guarantees, integration
+    constraints on event ports, an absent event read, pre/post state, cases, a contract with no
+    named parts, ten guarantees, an integration-only contract, state variables named like the
+    companion's locals and the harness's helper, a state variable with a data invariant);
+    DataInvariantTests: the generated text, cargo tests that the companions agree with their
+    contracts and name the parts in order (and never divide by zero), the harness's messages, and
+    the observers' `Why` through `on_init`, `on_dispatch` and `on_complete` with a recording sink
+    (explained and declined, pre- and post-state at completion, a broken input, a broken state
+    named once, the 8-line cap). SystemTestingTests checks that the test controller's `explain`
+    decides on the window, the expectations and the budget. SystemTestingTests' QEMU test: the
+    unexpected violations name `echo` and `nonNegative`, the expected ones nothing. QEMU:
+    temp-control's monitors explain the first 3 violations of each check and keep checking with no
+    overrun; the test scheduler's verdicts are unchanged.
+
 ### 4.5 sys-VC / system verification
 
 - If every producer of a port is Verus-verified, D-Inv on the consumer side follows from the
@@ -950,7 +1005,7 @@ Part A design:
   | Library parameter `requires` (O10) | one recursive combined `Inv` per parameter |
   | Library result `ensures Inv(res)` (O10) | split plus combined summary; keep `res == f_spec(..)` |
   | Checker calls to checked library fns | prove the call's preconditions from facts already established on that path; a failure is a checker-generation bug |
-  | GUMBOX / runtime checks (O6) | per-clause evaluation, reporting type, clause, field path and array index (step 5: per-clause checkers; step 7: `D_Inv_Failure_<T>` and the GUMBOX companions name the value, clause, field and first 4 indices in the harness messages; the runtime observers don't yet) |
+  | GUMBOX / runtime checks (O6) | per-clause evaluation, reporting type, clause, field path and array index (step 5: per-clause checkers; step 7: `D_Inv_Failure_<T>` and the GUMBOX companions name the value, clause, field and first 4 indices in the harness messages; since 2026-12-26 the `_failing` companions name a contract's false parts, in the harness's, the runtime observers' and the test controller's messages, §4.4) |
 
   Why:
   - **Plain errors name the clause.** A combined `requires` reports only

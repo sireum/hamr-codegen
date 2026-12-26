@@ -177,12 +177,14 @@ object ContractObserverPlugin {
     val dInvLogArmsOpt: Option[ST] =
       if (info.witnessRustTypes.nonEmpty)
         Some(
-          st"""$crateName::Event::StateDInvViolation { thread, pre } => {
+          st"""$crateName::Event::StateDInvViolation { thread, pre, why } => {
               |  log::warn!("*** CONTRACT VIOLATION: {} state variables do not satisfy their data invariants ***", thread);
+              |  why.lines(|l| log::warn!("{}: {}", thread, l));
               |  log::warn!("{} pre: {:?}", thread, pre);
               |}
-              |$crateName::Event::CepPreSkippedInvalidPre { thread } => {
+              |$crateName::Event::CepPreSkippedInvalidPre { thread, why } => {
               |  log::warn!("{} pre check skipped: its inputs or state broke their data invariants", thread);
+              |  why.lines(|l| log::warn!("{}: {}", thread, l));
               |}
               |$crateName::Event::CepPostSkippedInvalidPre { thread } => {
               |  log::warn!("{} post check skipped: its inputs or state broke their data invariants", thread);
@@ -501,16 +503,19 @@ object ContractObserverPlugin {
           |impl $crateName::ViolationSink for LogSink {
           |  fn report(&mut self, e: $crateName::Event) {
           |    match e {
-          |      $crateName::Event::IepPostViolation { thread, post } => {
+          |      $crateName::Event::IepPostViolation { thread, post, why } => {
           |        log::warn!("*** CONTRACT VIOLATION: {} IEP_Post not satisfied ***", thread);
+          |        why.lines(|l| log::warn!("{}: {}", thread, l));
           |        log::warn!("{} post: {:?}", thread, post);
           |      }
-          |      $crateName::Event::CepPreViolation { thread, pre } => {
+          |      $crateName::Event::CepPreViolation { thread, pre, why } => {
           |        log::warn!("*** CONTRACT VIOLATION: {} CEP_Pre not satisfied ***", thread);
+          |        why.lines(|l| log::warn!("{}: {}", thread, l));
           |        log::warn!("{} pre: {:?}", thread, pre);
           |      }
-          |      $crateName::Event::CepPostViolation { thread, pre, post } => {
+          |      $crateName::Event::CepPostViolation { thread, pre, post, why } => {
           |        log::warn!("*** CONTRACT VIOLATION: {} CEP_Post not satisfied ***", thread);
+          |        why.lines(|l| log::warn!("{}: {}", thread, l));
           |        log::warn!("{} pre: {:?}", thread, pre);
           |        log::warn!("{} post: {:?}", thread, post);
           |      }
@@ -731,6 +736,47 @@ object ContractObserverPlugin {
           return st"${p.name}: s.$g(),"
         }
 
+        // A violation's Why (plan 13, R1-R4): its statements, which evaluate the GUMBOX companions only
+        // if the sink asks for an explanation (ViolationSink::explain), and the expression for the
+        // event's field.  `dInvFns`: `_DInv_failure` companions, the first that finds a value wins;
+        // `argOf`: the argument for each companion parameter, by name.
+        def why(check: String, dInvFns: ISZ[RAST.Fn], failingOpt: Option[RAST.Fn], argOf: Map[String, ST]): (ST, ST) = {
+          def call(fn: RAST.Fn): ST = {
+            val args: ISZ[ST] = for (i <- fn.sig.fnDecl.inputs) yield argOf.get(i.ident.prettyST.render).get
+            return st"crate::gumbox::${threadId}_GUMBOX::${fn.sig.ident.prettyST}(${(args, ", ")})"
+          }
+          if (dInvFns.isEmpty && failingOpt.isEmpty) {
+            // nothing to work out: the sink isn't asked (it would count an explanation it never shows)
+            return (st"", st"crate::Why { dinv: None, failing: &[] }")
+          }
+          var stmts: ISZ[ST] = ISZ(st"let explain = out.explain(crate::Thread::$threadId, crate::Check::$check);")
+          var dinvField: ST = st"None"
+          var failingField: ST = st"&[]"
+          if (dInvFns.nonEmpty) {
+            var finder: ST = call(dInvFns(0))
+            for (i <- 1 until dInvFns.size) {
+              finder = st"$finder.or_else(|| ${call(dInvFns(i))})"
+            }
+            stmts = stmts :+ st"let dinv = if explain { $finder } else { None };"
+            dinvField = st"crate::dinv_of(&dinv)"
+          }
+          failingOpt match {
+            case Some(fn) =>
+              stmts = stmts :+ st"let failing = if explain { Some(${call(fn)}) } else { None };"
+              failingField = st"crate::failing_of(&failing)"
+            case _ =>
+          }
+          return (st"${(stmts, "\n")}", st"crate::Why { dinv: $dinvField, failing: $failingField }")
+        }
+        // the argument of every parameter, each `<prefix>.<name>`
+        def argsWith(params: ISZ[GumboXRustUtil.GGParam], prefixOf: GumboXRustUtil.GGParam => String): Map[String, ST] = {
+          var ret: Map[String, ST] = Map.empty
+          for (p <- params) {
+            ret = ret + p.name ~> st"${prefixOf(p)}.${p.name}"
+          }
+          return ret
+        }
+
         // the post check references the saved pre-state, so either contract needs one
         val hasCepPre: B = contribs.computeContributions.CEP_Pre.nonEmpty
         val hasPreOrPost: B = hasCepPre || contribs.computeContributions.CEP_Post.nonEmpty
@@ -755,6 +801,8 @@ object ContractObserverPlugin {
           val iepPostParams = GumboXRustUtil.sortParams(contribs.initializeContributions.IEP_Post_Params)
           val postFieldInits: ISZ[ST] = for (p <- iepPostParams) yield fieldInit(p)
           val postArgs: ISZ[ST] = for (p <- iepPostParams) yield st"post_$threadId.${p.name}"
+          val (whyStmts, whyExp) = why("IepPost", contribs.initializeContributions.IEP_Post_DInvFailure.toIS,
+            contribs.initializeContributions.IEP_Post_Failing, argsWith(iepPostParams, (_: GumboXRustUtil.GGParam) => s"post_$threadId"))
           initChecks = initChecks :+
             st"""{
                 |  s.focus(Some(crate::Thread::$threadId));
@@ -765,7 +813,8 @@ object ContractObserverPlugin {
                 |    out.report(crate::Event::CheckSkipped { thread: "$threadId", check: "IEP_Post" });
                 |  } else if !crate::gumbox::${threadId}_GUMBOX::${GumboXRustUtil.getInitialize_IEP_Post_MethodName}(
                 |    ${(postArgs, ", ")}) {
-                |    out.report(crate::Event::IepPostViolation { thread: "$threadId", post: &post_$threadId });
+                |    $whyStmts
+                |    out.report(crate::Event::IepPostViolation { thread: "$threadId", post: &post_$threadId, why: $whyExp });
                 |  }
                 |}"""
         }
@@ -776,8 +825,11 @@ object ContractObserverPlugin {
           val postOnlyParams = cepPostParams.filter(p =>
             p.kind == GumboXRustUtil.SymbolKind.StateVar || p.isOutPort)
           val postFieldInits: ISZ[ST] = for (p <- postOnlyParams) yield fieldInit(p)
-          val cepPostArgs: ISZ[ST] = for (p <- cepPostParams) yield
-            st"${if (p.kind == GumboXRustUtil.SymbolKind.StateVarPre || p.isInPort) "pre" else "post"}.${p.name}"
+          @strictpure def prePost(p: GumboXRustUtil.GGParam): String =
+            if (p.kind == GumboXRustUtil.SymbolKind.StateVarPre || p.isInPort) "pre" else "post"
+          val cepPostArgs: ISZ[ST] = for (p <- cepPostParams) yield st"${prePost(p)}.${p.name}"
+          val (postWhyStmts, postWhyExp) = why("CepPost", contribs.computeContributions.CEP_Post_DInvFailure.toIS,
+            contribs.computeContributions.CEP_Post_Failing, argsWith(cepPostParams, (p: GumboXRustUtil.GGParam) => prePost(p)))
           // inputs or state that broke their data invariants: CEP_Post's other parts may rely on
           // them (plan step 5 implementation review), so it isn't evaluated
           val invalidPreOpt: Option[ST] =
@@ -803,7 +855,8 @@ object ContractObserverPlugin {
                 |    $invalidPreOpt
                 |    if !crate::gumbox::${threadId}_GUMBOX::${GumboXRustUtil.getCompute_CEP_Post_MethodName}(
                 |      ${(cepPostArgs, ", ")}) {
-                |      out.report(crate::Event::CepPostViolation { thread: "$threadId", pre: pre, post: &post });
+                |      $postWhyStmts
+                |      out.report(crate::Event::CepPostViolation { thread: "$threadId", pre: pre, post: &post, why: $postWhyExp });
                 |    }
                 |    $invalidPreEndOpt
                 |  } else {
@@ -822,9 +875,12 @@ object ContractObserverPlugin {
           val preCheck: ST =
             if (hasCepPre) {
               val preArgs: ISZ[ST] = for (p <- preParams) yield st"pre.${p.name}"
+              val (preWhyStmts, preWhyExp) = why("CepPre", contribs.computeContributions.CEP_Pre_DInvFailure.toIS,
+                contribs.computeContributions.CEP_Pre_Failing, argsWith(preParams, (_: GumboXRustUtil.GGParam) => "pre"))
               st"""if !crate::gumbox::${threadId}_GUMBOX::${GumboXRustUtil.getCompute_CEP_Pre_MethodName}(
                   |  ${(preArgs, ", ")}) {
-                  |  out.report(crate::Event::CepPreViolation { thread: "$threadId", pre: &pre });
+                  |  $preWhyStmts
+                  |  out.report(crate::Event::CepPreViolation { thread: "$threadId", pre: &pre, why: $preWhyExp });
                   |  self.pre_ok_$threadId = false;
                   |} else {
                   |  self.pre_ok_$threadId = true;
@@ -837,10 +893,13 @@ object ContractObserverPlugin {
             stateDInvOpt match {
               case Some(fn) =>
                 val args: ISZ[ST] = for (i <- fn.sig.fnDecl.inputs) yield st"pre.${i.ident.prettyST}"
+                val (stateWhyStmts, stateWhyExp) = why("StateDInv", contribs.computeContributions.CEP_Pre_State_DInvFailure.toIS,
+                  None(), argsWith(preParams, (_: GumboXRustUtil.GGParam) => "pre"))
                 items = items :+
                   st"""// the thread's own state broke its data invariants: its fault, not a sender's
                       |if !crate::gumbox::${threadId}_GUMBOX::${fn.sig.ident.prettyST}(${(args, ", ")}) {
-                      |  out.report(crate::Event::StateDInvViolation { thread: "$threadId", pre: &pre });
+                      |  $stateWhyStmts
+                      |  out.report(crate::Event::StateDInvViolation { thread: "$threadId", pre: &pre, why: $stateWhyExp });
                       |}"""
               case _ =>
             }
@@ -854,12 +913,18 @@ object ContractObserverPlugin {
           }
           // the D-Inv checks come first: CEP_Pre may call a GUMBO library function, whose
           // executable version requires its arguments' invariants (plan step 8b, §5 R10)
+          // the in port that broke its data invariant (R2); a state variable that did was reported, and
+          // explained, as a StateDInvViolation just before (one an expectation may have taken)
+          val (inputsWhyStmts, inputsWhyExp) = why("InputsDInv",
+            contribs.computeContributions.CEP_Pre_DInvFailure.toIS,
+            None(), argsWith(preParams, (_: GumboXRustUtil.GGParam) => "pre"))
           val guardedPreCheck: ST =
             if (inputsDInvOpt.nonEmpty)
               st"""if self.inv_ok_$threadId {
                   |  $preCheck
                   |} else {
-                  |  out.report(crate::Event::CepPreSkippedInvalidPre { thread: "$threadId" });
+                  |  $inputsWhyStmts
+                  |  out.report(crate::Event::CepPreSkippedInvalidPre { thread: "$threadId", why: $inputsWhyExp });
                   |  self.pre_ok_$threadId = true;
                   |}"""
             else preCheck
@@ -1464,10 +1529,10 @@ object ContractObserverPlugin {
         Some(
           st"""/// A thread's pre-state state variables break their data invariants: the thread's own
               |/// fault (its previous dispatch, or something between dispatches), not a sender's.
-              |StateDInvViolation { thread: &'static str, pre: &'a dyn core::fmt::Debug },
+              |StateDInvViolation { thread: &'static str, pre: &'a dyn core::fmt::Debug, why: Why<'a> },
               |/// The dispatch's inputs or state broke their data invariants, so its CEP_Pre, whose
               |/// library calls require them, wasn't evaluated.
-              |CepPreSkippedInvalidPre { thread: &'static str },
+              |CepPreSkippedInvalidPre { thread: &'static str, why: Why<'a> },
               |/// The dispatch's inputs or state broke their data invariants, so its CEP_Post, whose
               |/// other parts may rely on them, wasn't evaluated.
               |CepPostSkippedInvalidPre { thread: &'static str },""")
@@ -1512,6 +1577,81 @@ object ContractObserverPlugin {
           |  ${(threadVariants, "\n")}
           |}
           |
+          |pub const NUM_THREADS: usize = ${threads.size};
+          |
+          |/// The check a violation is about, for `ViolationSink::explain`.
+          |#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+          |pub enum Check {
+          |  IepPost,
+          |  CepPre,
+          |  CepPost,
+          |  /// the data invariants of a thread's pre-state state variables
+          |  StateDInv,
+          |  /// the data invariants of a dispatch's inputs and state, checked before CEP_Pre
+          |  InputsDInv,
+          |}
+          |
+          |pub const NUM_CHECKS: usize = 5;
+          |
+          |impl Check {
+          |  pub fn name(self) -> &'static str {
+          |    match self {
+          |      Check::IepPost => "IEP_Post",
+          |      Check::CepPre => "CEP_Pre",
+          |      Check::CepPost => "CEP_Post",
+          |      Check::StateDInv => "state data invariants",
+          |      Check::InputsDInv => "input data invariants",
+          |    }
+          |  }
+          |}
+          |
+          |/// The most false parts of a contract an explanation lists; the rest are counted.
+          |pub const MAX_FAILING_SHOWN: usize = 8;
+          |
+          |/// Why a check failed, from its GUMBOX companions: the first value that breaks its data
+          |/// invariant (`<contract>_DInv_failure`), and the contract's parts that are false
+          |/// (`<contract>_failing`).  Empty when the sink declined the explanation (`explain`).
+          |pub struct Why<'a> {
+          |  pub dinv: Option<(&'static str, &'a dyn core::fmt::Display)>,
+          |  pub failing: &'a [&'static str],
+          |}
+          |
+          |impl<'a> Why<'a> {
+          |  pub const NONE: Why<'static> = Why { dinv: None, failing: &[] };
+          |
+          |  /// The explanation as lines (`f` gets each): one per value or part, at most
+          |  /// MAX_FAILING_SHOWN parts and then a count of the rest, so that no line's length
+          |  /// depends on how many parts fail.
+          |  pub fn lines(&self, mut f: impl FnMut(core::fmt::Arguments)) {
+          |    if let Some((what, how)) = self.dinv {
+          |      f(format_args!("{} breaks {}", what, how));
+          |    }
+          |    let shown = if self.failing.len() < MAX_FAILING_SHOWN { self.failing.len() } else { MAX_FAILING_SHOWN };
+          |    for name in &self.failing[..shown] {
+          |      f(format_args!("{} is false", name));
+          |    }
+          |    if self.failing.len() > shown {
+          |      f(format_args!(".. and {} more", self.failing.len() - shown));
+          |    }
+          |  }
+          |}
+          |
+          |/// `Why::dinv` from a `_DInv_failure` companion's result
+          |pub fn dinv_of<'a, F: core::fmt::Display>(d: &'a Option<(&'static str, F)>) -> Option<(&'static str, &'a dyn core::fmt::Display)> {
+          |  match d {
+          |    Some((what, f)) => Some((*what, f)),
+          |    None => None,
+          |  }
+          |}
+          |
+          |/// `Why::failing` from a `_failing` companion's result
+          |pub fn failing_of<'a, const N: usize>(f: &'a Option<([&'static str; N], usize)>) -> &'a [&'static str] {
+          |  match f {
+          |    Some((names, n)) => &names[..*n],
+          |    None => &[],
+          |  }
+          |}
+          |
           |/// How the checks read ports and state variables.  Each getter returns what the
           |/// monitors' API getter of the same name returns (a `get_recv_` alias: what the getter it
           |/// latches returns), except for a pure event port: its getter is `Option` of the empty
@@ -1541,9 +1681,9 @@ object ContractObserverPlugin {
           |
           |/// A check's outcome worth reporting.
           |pub enum Event<'a> {
-          |  IepPostViolation { thread: &'static str, post: &'a dyn core::fmt::Debug },
-          |  CepPreViolation { thread: &'static str, pre: &'a dyn core::fmt::Debug },
-          |  CepPostViolation { thread: &'static str, pre: &'a dyn core::fmt::Debug, post: &'a dyn core::fmt::Debug },
+          |  IepPostViolation { thread: &'static str, post: &'a dyn core::fmt::Debug, why: Why<'a> },
+          |  CepPreViolation { thread: &'static str, pre: &'a dyn core::fmt::Debug, why: Why<'a> },
+          |  CepPostViolation { thread: &'static str, pre: &'a dyn core::fmt::Debug, post: &'a dyn core::fmt::Debug, why: Why<'a> },
           |  /// No pre-state was saved for the completing dispatch.
           |  CepPostSkipped { thread: &'static str },
           |  /// A value the check reads was never written (`SystemView::missing`).
@@ -1557,6 +1697,11 @@ object ContractObserverPlugin {
           |
           |pub trait ViolationSink {
           |  fn report(&mut self, e: Event);
+          |
+          |  /// Whether a violation of `thread`'s `check`, about to be reported, should come with
+          |  /// its `Why`.  Asked before the companions are evaluated, so a sink that bounds its
+          |  /// output (the monitors') also bounds that work; every violation is reported either way.
+          |  fn explain(&mut self, _thread: Thread, _check: Check) -> bool { true }
           |}
           |""")
 
