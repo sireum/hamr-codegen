@@ -15,8 +15,9 @@ import org.sireum.message.Reporter
   * `src/gumbox/` (regenerated), built as the static library `<pkg>_gumbox` inside `if(BUILD_TESTING)`, and per
   * such node the generated property test `test/<node>_gumbox_test.cpp`, built as `<node>_gumbox_test` with
   * RapidCheck (the pinned commit's archive, hash-checked; `FETCHCONTENT_SOURCE_DIR_RAPIDCHECK` for an offline
-  * build) and the C++ support header `hamr_rc_compat.hpp`; the ROS adapters of the containers' types,
-  * `hamr_gumbox_ros_adapters.hpp` (Ros2GumboxAdapters).
+  * build) and the C++ support header `hamr_rc_compat.hpp`, under the crash supervisor (`hamr_gumbox_supervisor.hpp`
+  * and its gtest main, `hamr_gumbox_supervisor_gtest.hpp`: the test binary runs itself as its child, piece 3g); the
+  * ROS adapters of the containers' types, `hamr_gumbox_ros_adapters.hpp` (Ros2GumboxAdapters).
   *
   * P and PS forms: the C containers are the PS form (milestone 1). A P-form trial runs on a freshly
   * initialized node, so its vector is recorded as a PS container whose pre-state is the state the trial
@@ -33,6 +34,10 @@ object Ros2GumboxC {
   val rapidcheckSha256: String = "d7c87d2a728b9cd7adec09aed44f34938cd1b0928b373f9b490c5b2f6d5ab9dc"
 
   val rcCompatHeader: String = "hamr_rc_compat.hpp"
+
+  /** the crash supervisor (milestone 3, piece 3g): its runtime, and its gtest main for the property tests */
+  val supervisorHeader: String = "hamr_gumbox_supervisor.hpp"
+  val supervisorGtestHeader: String = "hamr_gumbox_supervisor_gtest.hpp"
 
   /** the runtime files the JVM side supplies, by "gumbox-c/<name>" and "gumbox-cpp/<name>" */
   @strictpure def getRuntime(store: Store): Map[String, String] =
@@ -144,9 +149,11 @@ object Ros2GumboxC {
         case _ =>
       }
     }
-    runtimeFile("gumbox-cpp", rcCompatHeader) match {
-      case Some(c) => header(rcCompatHeader, c)
-      case _ =>
+    for (h <- ISZ(rcCompatHeader, supervisorHeader, supervisorGtestHeader)) {
+      runtimeFile("gumbox-cpp", h) match {
+        case Some(c) => header(h, c)
+        case _ =>
+      }
     }
 
     // the model's files
@@ -275,9 +282,9 @@ object Ros2GumboxC {
                |$content"""
   }
 
-  /** `test/<node>_gumbox_test.cpp` (regenerated): for now the build of the property test binary only -- the C
-    * GUMBOX library, RapidCheck through hamr_rc_compat.hpp, the ROS adapters, the node's harness (when it has one) and
-    * test API in one gtest -- until the properties (milestone 3, piece 3f) are generated here. */
+  /** `test/<node>_gumbox_test.cpp` (regenerated) of a node without a harness: the build of the property test binary
+    * only -- the C GUMBOX library, RapidCheck through hamr_rc_compat.hpp, the ROS adapters, the node's test API in one
+    * gtest, under the crash supervisor's main (the properties, Ros2GumboxProperties.propertyTest, need a harness). */
   @pure def genPropertyTest(pkgName: String, n: Node, hasHarness: B): ST = {
     val ns = GumboCTypes.mangle(n.path)
     val harnessInclude: Option[ST] =
@@ -294,6 +301,7 @@ object Ros2GumboxC {
                |#include <type_traits>
                |
                |#include "$rcCompatHeader"
+               |#include "$supervisorGtestHeader"
                |#include "${n.prefix}_gumbox.hpp"
                |#include "${Ros2GumboxAdapters.headerName}"
                |#include "$pkgName/test/${n.nodeName}_test_api.hpp"
@@ -309,6 +317,10 @@ object Ros2GumboxC {
                |  EXPECT_EQ(o.kind, hamr::rc_compat::Kind::Success) << o.description;
                |  $harnessCheck
                |}
+               |
+               |int main(int argc, char **argv) {
+               |  return hamr::gumbox::supervisor::gtestMain(argc, argv);
+               |}
                |"""
   }
 
@@ -318,7 +330,8 @@ object Ros2GumboxC {
     val lib = s"${pkgName}_gumbox"
     val libs: ISZ[String] = for (l <- p.libraries) yield (if (l == "pthread") "Threads::Threads" else l)
     val tests: ISZ[ST] = for (n <- p.nodes) yield
-      st"""ament_add_ros_isolated_gtest(${n.nodeName}_gumbox_test test/${n.nodeName}_gumbox_test.cpp)
+      st"""# its own main: the crash supervisor's (${supervisorGtestHeader})
+          |ament_add_ros_isolated_gtest(${n.nodeName}_gumbox_test test/${n.nodeName}_gumbox_test.cpp SKIP_LINKING_MAIN_LIBRARIES)
           |target_link_libraries(${n.nodeName}_gumbox_test ${n.nodeName}_lib $lib rapidcheck)
           |ament_target_dependencies(${n.nodeName}_gumbox_test rclcpp ${(packages, " ")})
           |target_compile_features(${n.nodeName}_gumbox_test PRIVATE cxx_std_17)

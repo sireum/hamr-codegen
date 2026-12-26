@@ -24,7 +24,8 @@ import org.sireum.hamr.codegen.common.types.{AadlType, ArrayType, BaseType, Enum
   * - `test/<node>_gumbox_profiles.hpp` and `test/<node>_gumbox_configs.hpp` (generated once: the user's): a profile
   *   deriving from DefaultProfile, and the configurations to run;
   * - `test/<node>_gumbox_test.cpp` (regenerated): the initialization's property and one test per trigger, each running
-  *   every configuration. */
+  *   every configuration, and the crash supervisor's main (piece 3g: runProperty gives the harness each case's
+  *   context for the supervisor's records). */
 object Ros2GumboxProperties {
 
   val generatorsHeaderName: String = "hamr_gumbox_generators.hpp"
@@ -813,8 +814,18 @@ object Ros2GumboxProperties {
                |  s.maxSuccess = c.numTests;
                |  s.maxDiscardRatio = c.numTestVectorGenRetries;
                |  const bool p = c.form == "P";
+               |  // the crash supervisor's record of each case: the property, the case, a shrink candidate once it failed
+               |  Context ctx;
+               |  ctx.property = r.property;
+               |  ctx.configuration = c.name;
+               |  ctx.profile = c.profile;
+               |  ctx.seed = c.seed;
+               |  ctx.fingerprint = fingerprint();
                |  r.rc = hamr::rc_compat::check(r.property, s, [&] {
                |    const PreState pre = *vectors;
+               |    ctx.shrinking = r.hasFailure;
+               |    ctx.ordinal = r.trials + 1;
+               |    h.setContext(ctx);
                |    Trial t = p ? h.testComputeP(trigger, pre) : h.testComputePS(trigger, pre);
                |    ++r.trials;
                |    if (t.outcome.discarded()) {
@@ -847,6 +858,10 @@ object Ros2GumboxProperties {
                |/// The initialization's property: one trial (the initialization has no inputs)
                |inline Trial runInitialize(Options options = Options()) {
                |  Harness h(options);
+               |  Context ctx;
+               |  ctx.property = "$n.initialize";
+               |  ctx.fingerprint = fingerprint();
+               |  h.setContext(ctx);
                |  return h.testInitialize();
                |}
                |
@@ -958,11 +973,13 @@ object Ros2GumboxProperties {
                |// ${CommentTemplate.doNotEditComment}
                |// One test per entry point (the initialization, each dispatch trigger or the periodic entry point), each running
                |// every configuration of test/${configsName(n)} (your profiles: test/${profilesName(n)}).  Each trial runs on a
-               |// fresh node; what your code keeps outside the node is reset by test_reset() there.
+               |// fresh node; what your code keeps outside the node is reset by test_reset() there.  The binary runs under the
+               |// crash supervisor (${Ros2GumboxC.supervisorHeader}): a crash is reported with its vector as a replay test.
                |#include <gtest/gtest.h>
                |
                |#include <iostream>
                |
+               |#include "${Ros2GumboxC.supervisorGtestHeader}"
                |#include "${configsName(n)}"
                |
                |static ${n}_gumbox::Options options() {
@@ -977,6 +994,10 @@ object Ros2GumboxProperties {
                |}
                |
                |${(tests, "\n\n")}
+               |
+               |int main(int argc, char **argv) {
+               |  return hamr::gumbox::supervisor::gtestMain(argc, argv);
+               |}
                |"""
   }
 }
