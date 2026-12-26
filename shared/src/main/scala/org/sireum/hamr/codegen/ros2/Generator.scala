@@ -8402,14 +8402,18 @@ object Generator {
           |  guarantees.
           |- **Isolation.**  Every trial constructs a fresh node.  What your code keeps outside the node
           |  (globals, files, threads) is yours to reset, in `test_reset()`, which runs before each
-          |  construction.  In the `"PS"` form a data output that the entry point does not write keeps
-          |  the value `initialize()` gave it (the vector holds no output state), so a contract over it
-          |  can fail spuriously, though it never passes falsely.
+          |  construction.  Every call starts from the outputs `initialize()` left: a data output the
+          |  entry point does not write keeps that value (the vector holds no output state).  A contract
+          |  over it can then fail spuriously, and a fault that only a sequence of calls shows (a call
+          |  that should write the output and does not) can go unnoticed; system tests cover sequences.
           |- **Failures and replay.**  A property prints its report when it fails, gives up or misses a
           |  compute case, and always when the configuration sets `verbose`: trials, discards, case
           |  coverage, and for a failure the clause, the minimal pre-state, the seed and a replay test,
           |  `TEST(Replay, ...)`.  Paste the replay test at the end of `<node>_test.cpp` to keep the case:
-          |  it runs the recorded vector through the same harness and fails until the bug is fixed.
+          |  it runs the recorded vector through the same harness, after the configuration's
+          |  `test_reset()`, and asserts the same failure, so it passes while the failure reproduces;
+          |  once the bug is fixed, change its expectation (to `EXPECT_TRUE(t.outcome.passed())`) to keep
+          |  the case as a regression test.  A failing initialization prints one too.
           |  The record names the model, the contracts (with the library functions and invariants they
           |  use), the codec and the configuration, and a replay against changed contracts is refused.
           |  A changed implementation only warns, and it is detected only in the node's user source and
@@ -8418,8 +8422,8 @@ object Generator {
           |  dies by a signal, exits during an entry point or stops before its tests finish, the parent
           |  reports the test, the property, the trial (or the shrink candidate), the phase
           |  (construction, call, post-check, teardown) and the vector, unminimized, prints a replay test
-          |  of the crash, which fails while the crash reproduces, writes the JUnit result CTest reads,
-          |  and fails.  Set `HAMR_GUMBOX_NO_SUPERVISOR` (to anything) to run the tests in one process,
+          |  of the crash, which (unlike a failure's) fails while the crash reproduces and passes once
+          |  the vector runs and meets its contract, writes the JUnit result CTest reads, and fails.  Set `HAMR_GUMBOX_NO_SUPERVISOR` (to anything) to run the tests in one process,
           |  under a debugger for instance.
           |- **Building.**  The property tests fetch RapidCheck (a pinned commit, hash-checked) when CMake
           |  configures the package with tests.  To build them offline, pass

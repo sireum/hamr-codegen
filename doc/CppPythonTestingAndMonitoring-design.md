@@ -943,8 +943,9 @@ tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
     supervisor (`hamr_gumbox_supervisor.hpp`, `hamr_gumbox_supervisor_gtest.hpp`);
   - **no separate containers header**: the PS containers are milestone 1's, in the thread's C GUMBOX
     header; a P-form trial runs on a freshly initialized node, so its vector is recorded as the PS
-    container holding the pre-state the trial observed, with the form in the replay metadata (replaying
-    it as PS reproduces the trial);
+    container holding the pre-state the trial observed, with the form in the replay metadata (a P record
+    replays through the P path: construction and initialization first, then the recorded inputs, so a
+    failure before the state was observed replays as that failure);
   - per node, regenerated: `include/<pkg>/test/<node>_gumbox_harness.hpp` (`Harness::testInitialize`,
     `testComputePS`, `testComputeP`, `testComputeJson`, `testReplay`), `<node>_gumbox_properties.hpp`
     (`DefaultProfile`, `Configuration`, `runProperty`, `runInitialize`, the report and the replay test),
@@ -961,9 +962,12 @@ tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
   kind, id), the recorded failure or the adapted value's path; a failure's identity is its kind, phase,
   trigger and clause (handlers reuse clause ids). The PS form checks CEP-Pre before constructing the
   node, so a discarded vector costs no construction. Data outputs keep their last values per trial,
-  seeded by the initialization's release; in the PS form a data output the call does not write keeps
-  the initialization's value (the vector holds no output state), which can fail a contract spuriously
-  but never pass one falsely.
+  seeded by the initialization's release; a data output the call does not write keeps the
+  initialization's value (the vector holds no output state). That can fail a contract spuriously, and
+  it can also hide a fault that only a sequence shows: a component that writes 1 for input 1 and
+  nothing for input 0 passes every trial (input 0 sees the initialization's 0) though the sequence
+  1, 0 breaks `out == input`. Unit properties check each call from the initialization's outputs;
+  sequences are milestone 4's (that counterexample is in its acceptance), as in arsit's GumboX.
 - **State variables (D4, M3-d option 1)** are protected members of the regenerated base class with
   their message types, `get_<sv>`/`put_<sv>` in the test API; a member of the node's class with a state
   variable's name would hide it (it compiles silently), so the regenerated constructor file refuses it
@@ -982,6 +986,10 @@ tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
   thread, contracts, semantics or schema differ is refused before any component runs; the
   configuration is recorded, not checked; another implementation only warns, and that identity
   covers only the node's user source and header (CMake hashes them), not extra sources or libraries.
+  A P-form record replays through the P path. Every printed replay test (a failure's, a failing
+  initialization's, a crash's) runs the configuration's `test_reset()` before its trial, as the
+  property did; a failure's replay asserts the failure's identity, so it passes while the failure
+  reproduces (the user turns it into a regression test once it is fixed), a crash's the opposite.
 - **Supervisor** as designed, POSIX only (elsewhere the tests run unsupervised): the property test
   re-executes itself as its child, with the pipe's descriptor and the supervisor's pid in the
   environment (a process writes only while its parent is the supervisor, so gtest's death-test children
@@ -989,9 +997,10 @@ tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
   shrink flag, fingerprint, form, trigger, the vector's replay record), its phase changes (construction,
   call, post, teardown) and its end, and the tests' start and end. A crash is the child dying by a
   signal, exiting during an invocation, exiting before its tests finished, or writing a record the
-  supervisor cannot read; the report names the test, the property, the case (a shrink candidate or
-  not), the phase and the unminimized vector, and prints a replay test; the supervisor writes the
-  JUnit result gtest was asked for and exits with 1. **The crash's replay test fails while the crash
+  supervisor cannot read (a stream that ends inside a record included); the report names the test, the
+  property, the case (a shrink candidate or not), the phase and the unminimized vector, and prints a
+  replay test; the supervisor writes the JUnit result gtest was asked for (after the tests finished,
+  gtest's own file with the crash appended) and exits with 1. **The crash's replay test fails while the crash
   reproduces** and passes once it is fixed (a death test that expects the trial to exit normally and
   pass: owner decision, 2026-12-26), rather than asserting the reproduction. `HAMR_GUMBOX_NO_SUPERVISOR`
   runs the tests in one process. Shrinking a crash in fresh children remains later work.
@@ -1001,14 +1010,19 @@ tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
   tests out. Jazzy and Humble.
 - **Checked by** the expected trees; fixture suites in `resources/ros2-tools/cpp-tests` for the three
   pilots, run by Ros2Tests in compile mode, which also requires every property to have run its
-  configuration's passing trials (`check_property_trials.py`): correct fixtures, one broken variant per
+  configuration's passing trials and every property its generated test declares
+  (`check_property_trials.py`): correct fixtures, one broken variant per
   fault kind (a guarantee broken at a boundary, a missed state update, a wrong output, NoSend broken, a
   general guarantee broken by one handler), a two-fault fixture whose shrinking keeps the first
-  identity, the printed replay tests pasted verbatim and replayed in a fresh process, P against PS,
-  adapters against independent mappings, generator bounds and singletons, narrowing on and off,
-  both gave-up policies, the supervisor on a crash in construction, in a trial, in a P-form trial, in a
-  shrink candidate and in teardown, an exit during an invocation, a crash after the tests finished, and
-  malformed, truncated and oversized records; a regeneration case (a thread gains contracts, then a
+  identity, the printed replay tests pasted verbatim and replayed in a fresh process, a replay that
+  needs the configuration's reset, a P-form construction failure replayed as itself, P against PS,
+  adapters against independent mappings, generator bounds and singletons, every shrink candidate
+  within its narrowed domain, a fixed-seed distribution (every enum literal, both ends of a range,
+  exactly the trigger's event), narrowing on and off (signed literals included), both gave-up
+  policies, the supervisor on a crash in construction, in a trial, in a P-form trial, in a
+  shrink candidate and in teardown, an exit during an invocation, a crash after the tests finished (its
+  gtest result kept), and malformed, truncated and oversized records, a record cut short after the tests
+  finished and a non-numeric result; a regeneration case (a thread gains contracts, then a
   guarantee, after the user wrote files); harness mutants (pre not checked, post read before the call,
   data last values dropped, recorded failures ignored, outputs not captured, trigger unchecked, shrinking
   accepting any failure, a supervisor record dropped), each failing a named test; and, outside the
@@ -1021,11 +1035,19 @@ tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
   Slang fixtures, for the controller, the thermostat and the type model's consumer): vectors C++
   executed replay through arsit's Slang component and GumboX, and the JVM's own vectors through the
   C++ harness; every pair agrees on the pre-state each side read, the verdict, the clause of each
-  discard or failure (arsit's first failing constituent) and the executed post-state (about 1,400
-  pairs). Vectors with a NaN are classified inexact (sergen's JSON loses NaN bits); JVM values ROS
-  cannot hold (a Character above 255, a String with a lone surrogate) are refused by C++ and counted
-  apart. Deliberate mismatches (a Slang mutant, a C++ fault, each against the correct other side) fail
-  the comparison, and a fault and a mutant breaking the same guarantee agree, clause included.
+  discard or failure (arsit's first failing constituent, by id, kind and owner) and the executed
+  post-state (about 1,400 pairs), each value compared by its declared type (integers exactly, floats
+  by their bit patterns). A NaN makes only its value inexact (sergen's JSON loses NaN bits); JVM
+  values ROS cannot hold (a Character above 255, a String with a lone surrogate) are refused by C++
+  and, once the JVM value is checked, counted apart. Deliberate mismatches (a Slang mutant, a C++
+  fault, each against the correct other side; and, for the comparison itself, integers equal only as
+  doubles, doubles equal only as floats, signed zeros, a NaN beside a real difference, a wrong clause
+  kind, a false "unrepresentable") fail the comparison, and a fault and a mutant breaking the same
+  guarantee agree, clause included.
+- **Cost** (Jazzy, the pilots' default configurations, 100 passing trials, each on a fresh node): a
+  property takes 170-380 ms (about 2 ms a trial, the construction included; a PS discard costs no
+  construction), 3-9 times that under AddressSanitizer with UndefinedBehaviorSanitizer and about 4
+  times under ThreadSanitizer; the initialization's test about 12 ms (30 ms under either).
 - **Existing workspaces**: `Ros2CppTestMode-migration.md`, section "Property tests (milestone 3)".
 
 ### 4. System testing
@@ -2020,7 +2042,10 @@ the checks that read it.
    Claude reviewed the pieces in two rounds (Codex was out of credits) and Codex the plan; all findings
    are fixed or assigned. Cross-language replay against the arsit JVM builds (3i) agrees on every
    vector. The Codex review of the milestone remains. Committed locally, unpushed.
-4. **C++ system testing.** Acceptance includes: an initialization phase where an earlier node's
+4. **C++ system testing.** Acceptance includes: a data output that a dispatch should write and does
+   not, which unit properties cannot see (milestone 3's review: a component writing 1 for input 1 and
+   nothing for input 0 passes every unit trial; the sequence 1, 0 must fail `out == input`); an
+   initialization phase where an earlier node's
    initialization output reaches a later node and survives its default seeding; a cyclic pair of
    lax sporadic nodes under slot-scheduled callbacks and a lax periodic node with data and event
    inputs (latching, hand-over, consumption); a composition `A then B` with sporadic A skipping

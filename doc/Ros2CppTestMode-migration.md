@@ -106,7 +106,8 @@ micro-ROS packages regenerate with no change from it.
   (the configurations and `test_reset()`), `test/<node>_gumbox_profiles.hpp` (the profiles), and, for a
   node with property tests that has no unit test yet, an example `test/<node>_test.cpp`. An existing
   `test/<node>_test.cpp` is kept; when the property tests are built, the generated `CMakeLists.txt` also
-  links it with `<pkg>_gumbox`, so the replay tests the property tests print can be pasted into it.
+  links it with `<pkg>_gumbox` and RapidCheck, so the replay tests the property tests print (which include
+  `test/<node>_gumbox_configs.hpp` for its `test_reset()`) can be pasted into it.
 
 ### What needs a manual change
 

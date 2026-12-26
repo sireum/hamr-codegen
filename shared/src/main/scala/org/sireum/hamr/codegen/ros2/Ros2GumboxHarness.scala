@@ -465,8 +465,10 @@ object Ros2GumboxHarness {
                |  std::string warning;  // a replay against another implementation
                |};
                |
-               |/// A replay record's metadata checked against this build's, then its envelope read into *pre (false, with why)
-               |inline bool readRecord(const std::string &record0, PreState *pre, std::string *implementation, std::string *why) {
+               |/// A replay record's metadata checked against this build's, then its envelope read into *pre and its form into *form
+               |/// (false, with why)
+               |inline bool readRecord(const std::string &record0, PreState *pre, std::string *form, std::string *implementation,
+               |                       std::string *why) {
                |  // a record pasted with CRLF line endings: as LF
                |  std::string record;
                |  for (std::size_t i = 0; i < record0.size(); i++) {
@@ -516,11 +518,12 @@ object Ros2GumboxHarness {
                |      return false;
                |    }
                |  }
-               |  const auto form = fields.find("form");
-               |  if (form == fields.end() || (form->second != "P" && form->second != "PS")) {
+               |  const auto f = fields.find("form");
+               |  if (f == fields.end() || (f->second != "P" && f->second != "PS")) {
                |    *why = "the record's form is not P or PS";
                |    return false;
                |  }
+               |  *form = f->second;
                |  const auto impl = fields.find("implementation");
                |  *implementation = impl == fields.end() ? "unknown" : impl->second;
                |  const std::string env = record.substr(at + 10);
@@ -686,22 +689,25 @@ object Ros2GumboxHarness {
                |  }
                |
                |  /// A replay record (replayRecord): its metadata checked against this build's (identity) and its envelope read
-               |  /// before any component runs, then PS (a P-form vector's pre-state is the one its trial observed).  A rejected
-               |  /// record is a Harness_Error; another implementation identity is only a warning (in Trial::warning).
+               |  /// before any component runs, then the trial in the record's form: PS installs the recorded state; P constructs
+               |  /// and initializes the node first, as the recorded trial did, and takes its inputs from the record (so a failure
+               |  /// before the state was observed, in the construction or the initialization, replays as that failure).  A
+               |  /// rejected record is a Harness_Error; another implementation identity is only a warning (in Trial::warning).
                |  Trial testReplay(Trigger trigger, const std::string &record) {
                |    Trial rejected;
                |    rejected.outcome.form = "PS";
                |    rejected.outcome.trigger = to_string(trigger);
                |    std::string why;
+               |    std::string form;
                |    std::string implementation;
                |    PreState pre{};
-               |    if (!readRecord(record, &pre, &implementation, &why)) {
+               |    if (!readRecord(record, &pre, &form, &implementation, &why)) {
                |      rejected.outcome = Outcome::harnessError(Phase::None, "replay rejected: " + why);
                |      rejected.outcome.form = "PS";
                |      rejected.outcome.trigger = to_string(trigger);
                |      return rejected;
                |    }
-               |    Trial t = testComputePS(trigger, pre);
+               |    Trial t = form == "P" ? testComputeP(trigger, pre) : testComputePS(trigger, pre);
                |    if (implementation != identity::kImplementation) {
                |      t.warning = "the record was made against implementation " + implementation + ", this build is " +
                |                  identity::kImplementation + " (the node's user code changed)";

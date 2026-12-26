@@ -21,8 +21,9 @@ import org.sireum.message.Reporter
   *
   * P and PS forms: the C containers are the PS form (milestone 1). A P-form trial runs on a freshly
   * initialized node, so its vector is recorded as a PS container whose pre-state is the state the trial
-  * observed, with the form named in the replay metadata (3f): replaying it as PS reproduces the trial, and
-  * the descriptors, codec tags and schema hashes stay those of milestone 1. */
+  * observed (its inputs, and the state once observed), with the form named in the replay metadata (3f): a P
+  * record replays through the P path (construction, initialization, the inputs from the record), and the
+  * descriptors, codec tags and schema hashes stay those of milestone 1. */
 object Ros2GumboxC {
 
   val toolName: String = "Ros2GumboxC"
@@ -338,9 +339,10 @@ object Ros2GumboxC {
           |if(DEFINED ${n.nodeName}_TEST_LIBRARIES)
           |    target_link_libraries(${n.nodeName}_gumbox_test $${${n.nodeName}_TEST_LIBRARIES})
           |endif()
-          |# a replay test pasted into test/${n.nodeName}_test.cpp runs the C GUMBOX harness
+          |# a replay test pasted into test/${n.nodeName}_test.cpp runs the C GUMBOX harness, with the configurations' reset
+          |# (test/${n.nodeName}_gumbox_configs.hpp, which includes the properties and RapidCheck)
           |if(TARGET ${n.nodeName}_test)
-          |    target_link_libraries(${n.nodeName}_test $lib)
+          |    target_link_libraries(${n.nodeName}_test $lib rapidcheck)
           |endif()
           |${Ros2GumboxReplay.cmakeImplementation(pkgName, n.nodeName)}"""
     return st"""# The C GUMBOX (include/$pkgName/gumbox and src/gumbox, regenerated) of the nodes with contracts, and

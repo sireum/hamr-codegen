@@ -716,8 +716,9 @@ object Ros2GumboxProperties {
                |  }
                |
                |  /// A replay test of the failure to paste into test/$n${"_"}test.cpp: its replay record through the same harness,
-               |  /// asserting the same identity ("" without a failure).  A P-form vector replays as PS: its pre-state is the one the
-               |  /// trial observed.  The record's envelope carries the bits the JSON cannot (rawBits), so the replay is exact.
+               |  /// asserting the same identity ("" without a failure), with the configuration's test_reset() before the trial as
+               |  /// the property ran it.  A P-form record replays through the P path.  The record's envelope carries the bits the
+               |  /// JSON cannot (rawBits), so the replay is exact.
                |  std::string replayTest() const {
                |    if (!hasFailure) {
                |      return "";
@@ -737,8 +738,11 @@ object Ros2GumboxProperties {
                |                    profile + ", form " + form + ";\n//  RapidCheck token " + rc.token + ";\n//  " +
                |                    fingerprint() + ")\n";
     s += "#include \"$pkgName/test/${Ros2GumboxHarness.nodeHeaderName(n)}\"\n"
+               |         "#include \"${configsName(n)}\"\n"
                |         "TEST(Replay, $n${"_"}" + trigger + "_" + tag + ") {\n"
-               |         "  $n${"_"}gumbox::Harness h;\n"
+               |         "  $n${"_"}gumbox::Options o;\n"
+               |         "  o.testReset = $n${"_"}gumbox_configs::test_reset;\n"
+               |         "  $n${"_"}gumbox::Harness h(o);\n"
                |         "  const $n${"_"}gumbox::Trial t = h.testReplay($n${"_"}gumbox::Trigger::" + trigger + ",\n"
                |         "      " + cppLiteral(json) + ");\n"
                |         "  EXPECT_EQ(t.outcome.identity(), " + cppEscaped(identity) + ") << t.outcome.describe();\n"
@@ -863,6 +867,34 @@ object Ros2GumboxProperties {
                |  ctx.fingerprint = fingerprint();
                |  h.setContext(ctx);
                |  return h.testInitialize();
+               |}
+               |
+               |/// A replay test of a failing initialization (runInitialize) to paste into test/$n${"_"}test.cpp: the initialization
+               |/// again, with the configuration's test_reset() before it, asserting the same identity ("" if it passed)
+               |inline std::string initializeReplayTest(const Trial &t) {
+               |  if (t.outcome.passed()) {
+               |    return "";
+               |  }
+               |  const std::string identity = t.outcome.identity();
+               |  std::uint32_t h = 2166136261u;
+               |  for (char c : identity) {
+               |    h = (h ^ static_cast<std::uint8_t>(c)) * 16777619u;
+               |  }
+               |  static const char *hex = "0123456789abcdef";
+               |  std::string tag;
+               |  for (int i = 7; i >= 0; i--) {
+               |    tag += hex[(h >> (4 * i)) & 0xF];
+               |  }
+               |  return "// The replay of $n.initialize: " + identity + "\n// (" + fingerprint() + ")\n" +
+               |         "#include \"$pkgName/test/${Ros2GumboxHarness.nodeHeaderName(n)}\"\n"
+               |         "#include \"${configsName(n)}\"\n"
+               |         "TEST(Replay, $n${"_"}initialize_" + tag + ") {\n"
+               |         "  $n${"_"}gumbox::Options o;\n"
+               |         "  o.testReset = $n${"_"}gumbox_configs::test_reset;\n"
+               |         "  $n${"_"}gumbox::Harness h(o);\n"
+               |         "  const $n${"_"}gumbox::Trial t = h.testInitialize();\n"
+               |         "  EXPECT_EQ(t.outcome.identity(), " + cppEscaped(identity) + ") << t.outcome.describe();\n"
+               |         "}\n";
                |}
                |
                |}  // namespace ${n}_gumbox
@@ -1003,6 +1035,9 @@ object Ros2GumboxProperties {
                |
                |TEST(${n}_gumbox, initialize) {
                |  const ${n}_gumbox::Trial t = ${n}_gumbox::runInitialize(options());
+               |  if (!t.outcome.passed()) {
+               |    std::cout << ${n}_gumbox::initializeReplayTest(t) << std::endl;
+               |  }
                |  EXPECT_TRUE(t.outcome.passed()) << t.outcome.describe() << "\n  post-state: " << ${n}_gumbox::encodePost(t.post);
                |}
                |

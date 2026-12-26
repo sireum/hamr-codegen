@@ -17,7 +17,7 @@ import org.sireum.hamr.codegen.common.types.{AadlType, ArrayType, RecordType}
   *   library function the thread does not call changes it too), each pretty-printed (no positions, so moving text in
   *   the model does not change it);
   * - the semantics version of the C GUMBOX and its schema version;
-  * - the form (P or PS: either replays as PS, the P form's pre-state being the one the trial observed), the schedule
+  * - the form (P or PS: a P record replays through the P path, constructing and initializing first), the schedule
   *   (none: a unit trial), and the configuration (recorded, for the report: the vector fully determines a unit trial);
   * - the implementation identity: SHA-256 of the node's user source and header, computed by CMake when it configures;
   *   a mismatch only warns (replaying against changed code is the point of a regression test).

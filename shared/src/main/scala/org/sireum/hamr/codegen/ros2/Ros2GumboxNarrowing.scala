@@ -47,20 +47,26 @@ object Ros2GumboxNarrowing {
     }
   }
 
-  /** a decimal integer's text without leading zeros (a C++ literal 010 is octal 8, the GUMBO one decimal 10); other
-    * text (a float's: C++ reads 010.5 as decimal) as it is */
+  /** a decimal integer's text, with its sign if any (`-010`, `+7`), without leading zeros (a C++ literal 010 is octal
+    * 8, the GUMBO one decimal 10; `-08` would not compile) and without a `+`; other text (a float's: C++ reads 010.5
+    * as decimal) as it is */
   @pure def decimal(text: String): String = {
     val cs = conversions.String.toCis(text)
-    for (c <- cs) {
-      if (c < '0' || c > '9') {
+    val start: Z = if (cs.size > 1 && (cs(0) == '-' || cs(0) == '+')) 1 else 0
+    if (start == cs.size) {
+      return text
+    }
+    for (k <- start until cs.size) {
+      if (cs(k) < '0' || cs(k) > '9') {
         return text
       }
     }
-    var i: Z = 0
+    var i: Z = start
     while (i < cs.size - 1 && cs(i) == '0') {
       i = i + 1
     }
-    return ops.StringOps(text).substring(i, text.size)
+    val digits = ops.StringOps(text).substring(i, text.size)
+    return if (start == 1 && cs(0) == '-') st"-$digits".render else digits
   }
 
   /** a literal's C++ text, or a parameterless function's literal body (`functions`: by name) */

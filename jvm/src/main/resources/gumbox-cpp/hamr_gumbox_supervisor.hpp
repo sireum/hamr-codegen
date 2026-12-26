@@ -13,7 +13,8 @@
 //   - the supervisor drains the pipe while the child runs; if the child dies (a signal, an exit during an
 //     invocation or before its tests finished, a signal after they finished) it prints a report with the last
 //     uncompleted record (or the last completed one) as an unminimized replay test, writes a JUnit result file
-//     where gtest was asked to write one (the tests the child completed and the crash), and exits with 1;
+//     where gtest was asked to write one (the tests the child completed and the crash; after the tests finished,
+//     gtest's own file with the crash appended), and exits with 1;
 //     otherwise it exits with the child's status (and the child's own result file stands); it exits without the
 //     program's static destructors, which belong to the child.
 // Frames: a 4-byte little-endian length, then a type byte and fields, each a 4-byte little-endian length and its
@@ -31,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <sstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -298,8 +300,9 @@ struct Watch {
           return;
         }
         break;
-      case 'X':
-        if (f.size() == 1) {
+      case 'X':  // RUN_ALL_TESTS's result: a decimal integer
+        if (f.size() == 1 && !f[0].empty() && f[0].size() <= 9 &&
+            f[0].find_first_not_of("0123456789") == std::string::npos) {
           finished = true;
           result = std::atoi(f[0].c_str());
           return;
@@ -418,11 +421,16 @@ inline std::string replayTest(const Invocation &v, const std::string &how) {
                   v.fingerprint + ")\n" +
                   "// The trial runs in a child process (a gtest death test): this test fails while the crash "
                   "reproduces and passes\n// once the vector runs and meets its contract.\n";
+  // the configuration's test_reset() before the trial, as the property ran it (test/<node>_gumbox_configs.hpp, beside
+  // the test file the replay is pasted into)
   s += "#include \"" + v.include + "\"\n";
+  s += "#include \"" + v.harness + "_configs.hpp\"\n";
   s += "TEST(Replay, " + name + ") {\n";
   s += "  ::testing::FLAGS_gtest_death_test_style = \"threadsafe\";\n";
   s += "  const auto replay = [] {\n";
-  s += "    " + v.harness + "::Harness h;\n";
+  s += "    " + v.harness + "::Options o;\n";
+  s += "    o.testReset = " + v.harness + "_configs::test_reset;\n";
+  s += "    " + v.harness + "::Harness h(o);\n";
   if (init) {
     s += "    const " + v.harness + "::Trial t = h.testInitialize();\n";
   } else {
@@ -473,9 +481,66 @@ inline std::string xmlOutput(int argc, char **argv, const std::string &self) {
   return path;
 }
 
-/// a JUnit result file in gtest's form: the tests the child completed, and the crash as a failing case of the test it
-/// happened in (or of a case of its own when it happened outside a test)
+/// a testsuite of one failing test case, the crash
+inline std::string crashSuite(const std::string &crashed, const std::string &report) {
+  const std::size_t dot = crashed.find('.');
+  const std::string suite = dot == std::string::npos ? crashed : crashed.substr(0, dot);
+  const std::string test = dot == std::string::npos ? crashed : crashed.substr(dot + 1);
+  return "  <testsuite name=\"" + xmlEscaped(suite) + "\" tests=\"1\" failures=\"1\" disabled=\"0\" errors=\"0\">\n" +
+         "    <testcase name=\"" + xmlEscaped(test) + "\" status=\"run\" result=\"completed\" time=\"0\" classname=\"" +
+         xmlEscaped(suite) + "\">\n      <failure message=\"" + xmlEscaped(report.substr(0, report.find('\n'))) +
+         "\" type=\"\">" + xmlEscaped(report) + "</failure>\n    </testcase>\n  </testsuite>\n";
+}
+
+/// the document's root element's attribute name="<n>" incremented by one (false if it has none)
+inline bool bumpRoot(std::string &doc, const std::string &name) {
+  const std::size_t root = doc.find("<testsuites");
+  const std::size_t close = root == std::string::npos ? root : doc.find('>', root);
+  const std::string key = " " + name + "=\"";
+  const std::size_t at = close == std::string::npos ? close : doc.find(key, root);
+  if (at == std::string::npos || at > close) {
+    return false;
+  }
+  const std::size_t from = at + key.size();
+  const std::size_t to = doc.find('"', from);
+  if (to == std::string::npos || to == from || doc.find_first_not_of("0123456789", from) < to) {
+    return false;
+  }
+  doc.replace(from, to - from, std::to_string(std::atol(doc.substr(from, to - from).c_str()) + 1));
+  return true;
+}
+
+/// The child finished its tests, so gtest wrote its XML: the crash appended to it as a test suite of its own, the
+/// root's counts updated, gtest's own content (failure messages, properties, timings) kept.  False (nothing
+/// written) when the file is not gtest's complete document.
+inline bool appendCrash(const std::string &path, const std::string &report) {
+  std::ifstream in(path);
+  if (!in) {
+    return false;
+  }
+  std::stringstream ss;
+  ss << in.rdbuf();
+  std::string doc = ss.str();
+  const std::size_t end = doc.rfind("</testsuites>");
+  if (doc.find("<testsuites") == std::string::npos || end == std::string::npos) {
+    return false;
+  }
+  doc.insert(end, crashSuite("hamr_supervisor.the_test_process", report));
+  if (!bumpRoot(doc, "tests") || !bumpRoot(doc, "failures")) {
+    return false;
+  }
+  std::ofstream out(path, std::ios::out | std::ios::trunc);
+  out << doc;
+  return static_cast<bool>(out);
+}
+
+/// The JUnit result file: after the child finished its tests (a crash in its exit), gtest's own file with the crash
+/// appended; otherwise one in gtest's form: the tests the child completed, and the crash as a failing case of the test
+/// it happened in (or of a case of its own when it happened outside a test)
 inline void writeXml(const std::string &path, const Watch &w, const std::string &crashedTest, const std::string &report) {
+  if (w.finished && !w.open && crashedTest.empty() && appendCrash(path, report)) {
+    return;
+  }
   std::vector<TestRecord> cases = w.tests;
   const std::string crashed = crashedTest.empty() ? std::string("hamr_supervisor.the_test_process") : crashedTest;
   cases.push_back(TestRecord{crashed, "crashed", 0});
@@ -556,10 +621,12 @@ inline std::string howItEnded(int status) {
 }
 
 /// The child's end judged: its status when it ran to the end, else the crash reported (and written where gtest was
-/// asked to write its XML) and 1
+/// asked to write its XML) and 1; a stream that ends inside a record is malformed
 inline int judge(const Watch &w, int status, const std::string &xml) {
   const bool signaled = WIFSIGNALED(status);
-  if (!signaled && w.finished && !w.open && !w.malformed) {
+  // bytes left over at the end of the stream: a record cut short, even after the tests finished
+  const bool residue = !w.buffer.empty();
+  if (!signaled && w.finished && !w.open && !w.malformed && !residue) {
     return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
   }
   const std::string how = howItEnded(status);
@@ -567,7 +634,9 @@ inline int judge(const Watch &w, int status, const std::string &xml) {
   if (w.malformed) {
     what = "the test process " + how + " after writing a record the supervisor could not read";
   } else if (w.open) {
-    what = "the test process " + how + " during an invocation";
+    what = "the test process " + how + " during an invocation" + (residue ? " (its last record cut short)" : "");
+  } else if (residue) {
+    what = "the test process " + how + " after writing a record the supervisor could not read (one cut short at its end)";
   } else if (w.finished) {
     what = "the test process " + how + " after its tests finished (in its exit: static destructors, atexit handlers)";
   } else {
