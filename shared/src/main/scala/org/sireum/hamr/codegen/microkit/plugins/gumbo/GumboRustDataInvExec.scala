@@ -555,7 +555,12 @@ object GumboRustDataInvExec {
                     else None()
                   val b: RV = localTypeOpt match {
                     case Some(lt) =>
-                      val local = s"arg__$argLocals"
+                      // fresh against the quantified variables in scope, which a later argument may
+                      // read (name audit F2: a quantified variable `arg__0` read as this local)
+                      var local = s"arg__$argLocals"
+                      while (ops.ISZOps(for (q <- qvars) yield q._1).contains(local)) {
+                        local = s"${local}_"
+                      }
                       argLocals = argLocals + 1
                       lets = lets :+ st"let $local: $lt = ${b0.text};"
                       b0(text = st"$local")

@@ -708,4 +708,41 @@ object GumboXRustUtil {
   val getCompute_CEP_Pre_MethodName: String = "compute_CEP_Pre"
 
   val getCompute_CEP_Post_MethodName: String = "compute_CEP_Post"
+
+  @strictpure def getComputeAssumeMethodName(id: String): String = s"compute_spec_${id}_assume"
+
+  @strictpure def getComputeGuaranteeMethodName(id: String): String = s"compute_spec_${id}_guarantee"
+
+  @strictpure def getComputeCaseMethodName(id: String): String = s"compute_case_${id}"
+
+  /** The names of the functions a thread's GUMBOX module may define: its GUMBO functions, one per
+    * clause and integration constraint, and the combinations and companions.  Its contracts call them
+    * with the thread's state variables as parameters of their bare names, so a state variable with one
+    * of these names shadows the function (name audit F5, MicrokitLinterPlugin). */
+  @pure def gumboxFunctionNames(subclause: GclSubclause, integrationPorts: ISZ[AadlPort]): Set[String] = {
+    var ret: Set[String] = Set.empty[String] ++ (for (m <- subclause.methods) yield m.id)
+    subclause.initializes match {
+      case Some(i) => ret = ret ++ (for (g <- i.guarantees) yield getInitializeGuaranteeMethodName(g.id))
+      case _ =>
+    }
+    subclause.compute match {
+      case Some(c) =>
+        ret = ret ++ (for (a <- c.assumes) yield getComputeAssumeMethodName(a.id)) ++
+          (for (g <- c.guarantees) yield getComputeGuaranteeMethodName(g.id)) ++
+          (for (k <- c.cases) yield getComputeCaseMethodName(k.id))
+      case _ =>
+    }
+    for (p <- integrationPorts) {
+      val (n, g) = createIntegrationMethodName(p)
+      ret = ret + n + g
+    }
+    val iepPost = getInitialize_IEP_Post_MethodName
+    val cepPre = getCompute_CEP_Pre_MethodName
+    val cepPost = getCompute_CEP_Post_MethodName
+    ret = ret ++ ISZ[String](getInitialize_IEP_Guar_MethodName, iepPost, s"${iepPost}_DInv_failure", s"${iepPost}_failing",
+      getCompute_CEP_T_Assm_MethodName, getCompute_CEP_T_Guar_MethodName, getCompute_CEP_T_Case_MethodName,
+      cepPre, cepPost, s"${cepPre}_DInv_failure", s"${cepPost}_DInv_failure", s"${cepPre}_failing", s"${cepPost}_failing",
+      "compute_CEP_Pre_State_DInv", "compute_CEP_Pre_State_DInv_failure", "compute_CEP_Pre_Inputs_DInv")
+    return ret
+  }
 }

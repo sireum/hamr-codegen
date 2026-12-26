@@ -5,15 +5,17 @@ import org.sireum._
 import org.sireum.hamr.codegen.common.CommonUtil
 import org.sireum.hamr.codegen.common.CommonUtil.{Store, StoreValue}
 import org.sireum.hamr.codegen.common.symbols._
-import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes}
+import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, RecordType}
 import org.sireum.hamr.codegen.common.util.HamrCli
 import org.sireum.hamr.codegen.microkit.MicrokitCodegen
 import org.sireum.hamr.codegen.microkit.plugins.{MicrokitLintPlugin, StoreUtil}
+import org.sireum.hamr.codegen.microkit.plugins.gumbo.{GumboRustPlugin, GumboRustUtil, GumboXRustUtil}
 import org.sireum.hamr.codegen.microkit.plugins.rust.apis.CRustApiUtil
 import org.sireum.hamr.codegen.microkit.types.MicrokitTypeUtil
 import org.sireum.hamr.codegen.microkit.util.MicrokitUtil
+import org.sireum.hamr.ir
 import org.sireum.hamr.ir.{Aadl, ConnectionInstance, Direction}
-import org.sireum.message.Reporter
+import org.sireum.message.{Position, Reporter}
 
 object MicrokitLinterPlugin {
   val KEY_MicrokitLinter: String = "KEY_MicrokitLinter"
@@ -21,6 +23,18 @@ object MicrokitLinterPlugin {
   @strictpure def getTouchedTypesOpt(store: Store): Option[TouchedTypes] = store.get(KEY_MicrokitLinter).asInstanceOf[Option[TouchedTypes]]
 
   @strictpure def getTouchedTypes(store: Store): TouchedTypes = getTouchedTypesOpt(store).get
+
+  /** Rust's keywords, strict and reserved (edition 2021): no generated identifier may be one */
+  val rustKeywords: Set[String] = Set.empty[String] ++ ISZ[String](
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
+    "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become",
+    "box", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield")
+
+  /** Names a Rust component's generated code has in the scope of its ports' names, and what it uses them for */
+  val reservedRustPortNames: Map[String, String] = Map.empty[String, String] ++ ISZ[(String, String)](
+    ("api", "the API its entry points take and the API's field for the C bridge"),
+    ("r2u2_monitor", "the R2U2 monitor in a monitored component's handler"))
 }
 
 @datatype class TouchedTypes(val orderedDependencies: ISZ[String],
@@ -204,7 +218,88 @@ object MicrokitLinterPlugin {
       }
     }
 
+    checkNames(options, types, symbolTable, touchedTypes._1, reporter)
+
     return (localStore, !reporter.hasError)
+  }
+
+  /** Model names the generated Rust can't use as given (name audit, 2026-12-26), as errors at the name:
+    * Rust keywords (ports of Rust components, GUMBO state variables, functions and their parameters,
+    * fields of the data types), names a Rust component's code needs beside its ports'
+    * (reservedRustPortNames), and GUMBO state variables named like a function of their thread's
+    * GUMBOX module (GumboXRustUtil.gumboxFunctionNames). Only when Rust is generated. */
+  @pure def checkNames(options: HamrCli.CodegenOption, types: AadlTypes, symbolTable: SymbolTable,
+                       touchedTypes: ISZ[String], reporter: Reporter): Unit = {
+    val threads = symbolTable.getThreads()
+    val gumboThreads: ISZ[AadlThread] =
+      for (t <- threads if GumboRustUtil.getGumboSubclauseOpt(t.path, symbolTable).nonEmpty) yield t
+    val rust: B = ops.ISZOps(threads).exists(t => MicrokitUtil.isRusty(t)) || gumboThreads.nonEmpty ||
+      options.runtimeMonitoring || options.systemTesting
+    if (!rust) {
+      return
+    }
+    def keyword(name: String, posOpt: Option[Position], what: String): Unit = {
+      if (MicrokitLinterPlugin.rustKeywords.contains(name)) {
+        reporter.error(posOpt, MicrokitCodegen.toolName,
+          s"'$name' is a Rust keyword, so it can't name $what: the generated Rust uses it as an identifier. Rename it.")
+      }
+    }
+    def methods(ms: ISZ[ir.GclMethod], owner: String): Unit = {
+      for (m <- ms) {
+        keyword(m.id, m.posOpt, s"a GUMBO function of $owner")
+        for (prm <- m.sig.params) {
+          keyword(prm.id.value, prm.id.attr.posOpt, s"a parameter of the GUMBO function ${m.id}")
+        }
+      }
+    }
+    for (t <- threads if MicrokitUtil.isRusty(t); p <- t.getPorts()) {
+      keyword(p.identifier, p.posOpt, s"a port of the Rust component ${t.identifier}")
+      MicrokitLinterPlugin.reservedRustPortNames.get(p.identifier) match {
+        case Some(why) =>
+          reporter.error(p.posOpt, MicrokitCodegen.toolName,
+            s"A port of the Rust component ${t.identifier} can't be named '${p.identifier}': the generated component code uses that name for $why. Rename the port.")
+        case _ =>
+      }
+    }
+    for (t <- gumboThreads) {
+      GumboRustUtil.getGumboSubclauseOpt(t.path, symbolTable) match {
+        case Some(info) =>
+          val gumboxNames = GumboXRustUtil.gumboxFunctionNames(info.annex, info.gclSymbolTable.integrationMap.keys)
+          for (sv <- info.annex.state) {
+            keyword(sv.name, sv.posOpt, s"a GUMBO state variable of ${t.identifier}")
+            if (gumboxNames.contains(sv.name)) {
+              reporter.error(sv.posOpt, MicrokitCodegen.toolName,
+                s"The GUMBO state variable '${sv.name}' of ${t.identifier} has the name of a function of its GUMBOX module, which the contracts call with the state variables as arguments of their names. Rename it.")
+            }
+          }
+          methods(info.annex.methods, t.identifier)
+        case _ =>
+      }
+    }
+    for (lib <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) {
+      methods(lib.annex.methods, st"the GUMBO library ${(lib.name, "::")}".render)
+    }
+    for (tn <- touchedTypes) {
+      types.typeMap.get(tn) match {
+        case Some(r: RecordType) =>
+          for (f <- r.fields.keys) {
+            keyword(f, fieldPos(r.container, f), s"a field of the data type $tn")
+          }
+        case _ =>
+      }
+    }
+  }
+
+  /** Where field `f` of a data component is declared, else the component */
+  @pure def fieldPos(containerOpt: Option[ir.Component], f: String): Option[Position] = {
+    containerOpt match {
+      case Some(c) =>
+        for (sc <- c.subComponents if sc.identifier.name.nonEmpty && sc.identifier.name(sc.identifier.name.lastIndex) == f) {
+          return sc.identifier.pos
+        }
+        return c.identifier.pos
+      case _ => return None()
+    }
   }
 
   @pure def checkConnection(connection: ConnectionInstance, symbolTable: SymbolTable, reporter: Reporter): Unit = {

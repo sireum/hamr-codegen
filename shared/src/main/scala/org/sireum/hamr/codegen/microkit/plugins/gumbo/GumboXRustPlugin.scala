@@ -1299,7 +1299,7 @@ object GumboXComputeContributions {
             store = store,
             reporter = reporter)
 
-          val methodName = s"compute_spec_${g.id}_assume"
+          val methodName = GumboXRustUtil.getComputeAssumeMethodName(g.id)
 
           CEP_T_Assum_Params = CEP_T_Assum_Params ++ gg.params.elements
 
@@ -1347,7 +1347,7 @@ object GumboXComputeContributions {
             store = store,
             reporter = reporter)
 
-          val methodName = s"compute_spec_${g.id}_guarantee"
+          val methodName = GumboXRustUtil.getComputeGuaranteeMethodName(g.id)
 
           CEP_T_Guar_Params = CEP_T_Guar_Params ++ gg.params.elements
 
@@ -1482,7 +1482,7 @@ object GumboXComputeContributions {
               store = store,
               reporter = reporter)
 
-            val methodName = s"compute_case_${ccase.id}"
+            val methodName = GumboXRustUtil.getComputeCaseMethodName(ccase.id)
 
             val combinedAssmGuarParams = combinedAssumGuarParams ++ ggGuar.params.elements
             CEP_T_Case_Params = CEP_T_Case_Params ++ combinedAssmGuarParams.elements
@@ -1903,6 +1903,14 @@ object GumboXComputeContributions {
           |  }
           |}""")
 
+    // The harness fetches each post-state state variable into a local of its own name (`let x = get_x();`):
+    // one named like a helper (a state variable `get_o` beside an out port `o`) would shadow it for the
+    // calls after it, so then every helper is called through the module (`self::get_o()`; name audit F1)
+    val helper: String =
+      if (ops.ISZOps(initializeContributions.IEP_Post_Params ++ computeContributions.CEP_Post_Params).exists(p =>
+        p.kind == SymbolKind.StateVar && (ops.StringOps(p.name).startsWith("get_") || ops.StringOps(p.name).startsWith("put_")))) "self::"
+      else ""
+
     val testInitializeCB = "testInitializeCB"
     val testComputeCB = "testComputeCB"
     val testComputeCBwGSV = "testComputeCBwGSV"
@@ -1914,7 +1922,7 @@ object GumboXComputeContributions {
         if (initializeContributions.IEP_Guarantee.nonEmpty)
           Some(
             st"""// [RetrieveOutState]: retrieve values of the output ports via get operations and GUMBO declared local state variable
-                |${(for (p <- sorted_iep_post_param) yield st"let ${p.name} = get_${p.originName}();", "\n")}
+                |${(for (p <- sorted_iep_post_param) yield st"let ${p.name} = ${helper}get_${p.originName}();", "\n")}
                 |""")
         else None()
 
@@ -2106,7 +2114,7 @@ object GumboXComputeContributions {
       if (inPorts.nonEmpty)
         Some(
           st"""// [PutInPorts]: Set values on the input ports
-              |${(for (p <- inPorts) yield st"put_${p.originName}(${p.name});", "\n")}
+              |${(for (p <- inPorts) yield st"${helper}put_${p.originName}(${p.name});", "\n")}
               |""")
       else None()
 
@@ -2114,7 +2122,7 @@ object GumboXComputeContributions {
     val postStateFetchOpt: Option[ST] =
       if (computeContributions.CEP_Post.nonEmpty) Some(
         st"""// [RetrieveOutState]: retrieve values of the output ports via get operations and GUMBO declared local state variable
-            |${(for (p <- onlyOutState) yield st"let ${p.name} = get_${p.originName}();", "\n")}
+            |${(for (p <- onlyOutState) yield st"let ${p.name} = ${helper}get_${p.originName}();", "\n")}
             |""")
       else None()
 
@@ -2134,7 +2142,7 @@ object GumboXComputeContributions {
       val state_vars = sorted_Pre_State_Params.filter(p => p.isStateVar)
       var svs: ISZ[ST] = ISZ()
       for (s <- state_vars) {
-        svs = svs :+ st"let ${s.name}: ${s.typeNameProvider.qualifiedRustName} = get_${s.originName}();"
+        svs = svs :+ st"let ${s.name}: ${s.typeNameProvider.qualifiedRustName} = ${helper}get_${s.originName}();"
       }
       val saveInLocalOpt: Option[ST] =
         if (state_vars.nonEmpty)
@@ -2294,7 +2302,7 @@ object GumboXComputeContributions {
         if (stateVars.nonEmpty)
           Some(
             st"""// [SetInStateVars]: set the pre-state values of state variables
-                |${(for (p <- stateVars) yield st"put_${p.originName}(${p.name});", "\n")}
+                |${(for (p <- stateVars) yield st"${helper}put_${p.originName}(${p.name});", "\n")}
                 |""")
         else None()
 

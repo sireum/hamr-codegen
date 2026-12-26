@@ -409,6 +409,19 @@ Notes
       silently wrong verdict for a Boolean one. Their prefix is now one no parameter's name extends
       with digits (`freshPrefix`; `r_0`, .. for model `sysml-failing`'s Shadow); other models'
       output is unchanged.
+    - An audit of the other places where generated locals and helpers meet model names
+      (2026-12-26, `13/name-audit.md`): the observers, monitors and system assertions reach model
+      values only through fields and getters, and the checkers' quantifier helpers already take
+      fresh names. Fixed: the unit-test harness calls its getters and putters as `self::get_..()`
+      when a state variable is named `get_..`/`put_..` (it would shadow one); an inlined library
+      call's argument locals in the data-invariant checkers are fresh against the quantified
+      variables (an outer one, a parameter of a nested helper, named `arg__0` was read as the
+      local). Rejected with an error at the name (`MicrokitLinterPlugin.checkNames`, when Rust is
+      generated): a Rust keyword naming a port of a Rust component, a GUMBO state variable,
+      function or parameter, or a field of a data type; a Rust component's port named `api` or
+      `r2u2_monitor`, which its generated code uses; a state variable named like a function of
+      its thread's GUMBOX module (`GumboXRustUtil.gumboxFunctionNames`). Models `sysml-failing`
+      (Getter, Paired) and `sysml-badnames`.
   - *Observers* (`ContractObserverPlugin`): `IepPostViolation`, `CepPreViolation`, `CepPostViolation`,
     `StateDInvViolation` and `CepPreSkippedInvalidPre` carry a `Why { dinv, failing }` (R2: an input
     that broke its data invariant is named on the skipped CEP-Pre; a broken state variable is named
