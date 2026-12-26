@@ -983,6 +983,36 @@ object GumboXComputeContributions {
     return name
   }
 
+  /** `base`, with underscores appended until no parameter's name is it followed by digits: the prefix of
+    * the combining contracts' `let <prefix>0: bool = ..` locals, which their later parts' arguments must
+    * not see in place of a parameter (a state variable `r0` did) */
+  @pure def freshPrefix(base: String, params: ISZ[GGParam]): String = {
+    var prefix = base
+    var clash = T
+    while (clash) {
+      clash = F
+      val pre = conversions.String.toCis(prefix)
+      for (p <- params) {
+        val cis = conversions.String.toCis(p.name)
+        if (cis.size > pre.size && ops.StringOps(p.name).startsWith(prefix)) {
+          var digits = T
+          for (i <- pre.size until cis.size) {
+            if (!('0' <= cis(i) && cis(i) <= '9')) {
+              digits = F
+            }
+          }
+          if (digits) {
+            clash = T
+          }
+        }
+      }
+      if (clash) {
+        prefix = s"${prefix}_"
+      }
+    }
+    return prefix
+  }
+
   /** A harness message naming the false parts a `_failing` companion found, through cb_apis's
     * failing_message (as `self::failing_message`: the harness keeps each state variable in a local of
     * its name; the block binds `names` and `n` only after its arguments, which may name them, are
@@ -1353,6 +1383,7 @@ object GumboXComputeContributions {
 
           val sorted_CEP_T_Assm_Params = sortParams(CEP_T_Assum_Params.elements)
           val CEP_T_Assm_MethodName = GumboXRustUtil.getCompute_CEP_T_Assm_MethodName
+          val rp = freshPrefix("r", sorted_CEP_T_Assm_Params)
           CEP_T_Assm__methods = CEP_T_Assm__methods :+ RAST.FnImpl(
             comments = ISZ(RAST.CommentST(
               st"""/** CEP-T-Assm: Top-level assume contracts for ${thread.identifier}'s compute entrypoint
@@ -1368,15 +1399,16 @@ object GumboXComputeContributions {
             attributes = ISZ(), visibility = RAST.Visibility.Public,
             verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
             body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
-              st"""${(for (i <- 0 until topLevelAssumeCallsCombined.size) yield st"let r$i: bool = ${topLevelAssumeCallsCombined(i)};", "\n")}
+              st"""${(for (i <- 0 until topLevelAssumeCallsCombined.size) yield st"let $rp$i: bool = ${topLevelAssumeCallsCombined(i)};", "\n")}
                   |
-                  |return ${(for (i <- 0 until topLevelAssumeCallsCombined.size) yield s"r$i", " && ")};""")))),
+                  |return ${(for (i <- 0 until topLevelAssumeCallsCombined.size) yield s"$rp$i", " && ")};""")))),
             meta = ISZ())
         }
 
         if (CEP_T_Guar__methods.nonEmpty) {
           val sorted_CEP_T_Guar_Params = sortParams(CEP_T_Guar_Params.elements)
           val CEP_T_Guar_MethodName = GumboXRustUtil.getCompute_CEP_T_Guar_MethodName
+          val rp = freshPrefix("r", sorted_CEP_T_Guar_Params)
           CEP_T_Guar__methods = CEP_T_Guar__methods :+ RAST.FnImpl(
             comments = ISZ(RAST.CommentST(
               st"""/** CEP-T-Guar: Top-level guarantee contracts for ${thread.identifier}'s compute entrypoint
@@ -1393,9 +1425,9 @@ object GumboXComputeContributions {
             attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
             verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
             body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
-              st"""${(for (i <- 0 until topLevelGuaranteesCombined.size) yield st"let r$i: bool = ${topLevelGuaranteesCombined(i)};", "\n")}
+              st"""${(for (i <- 0 until topLevelGuaranteesCombined.size) yield st"let $rp$i: bool = ${topLevelGuaranteesCombined(i)};", "\n")}
                   |
-                  |return ${(for (i <- 0 until topLevelGuaranteesCombined.size) yield s"r$i", " && ")};"""))))
+                  |return ${(for (i <- 0 until topLevelGuaranteesCombined.size) yield s"$rp$i", " && ")};"""))))
           )
         }
       }
@@ -1490,6 +1522,7 @@ object GumboXComputeContributions {
 
           val sorted_CEP_T_Case_Params = sortParams(CEP_T_Case_Params.elements)
           val CEP_T_Case_MethodName = GumboXRustUtil.getCompute_CEP_T_Case_MethodName
+          val rp = freshPrefix("r", sorted_CEP_T_Case_Params)
           CEP_T_Case__methods = CEP_T_Case__methods :+ RAST.FnImpl(
             comments = ISZ(RAST.CommentST(
               st"""/** CEP-T-Case: Top-Level case contracts for ${thread.identifier}'s compute entrypoint
@@ -1506,9 +1539,9 @@ object GumboXComputeContributions {
             attributes = ISZ(), visibility = RAST.Visibility.Public,
             verusAttributeSyntax = options.verusAttributeSyntax, contract = None(),
             body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
-              st"""${(for (i <- 0 until caseCallsCombined.size) yield st"let r$i: bool = ${caseCallsCombined(i)};", "\n")}
+              st"""${(for (i <- 0 until caseCallsCombined.size) yield st"let $rp$i: bool = ${caseCallsCombined(i)};", "\n")}
                   |
-                  |return ${(for (i <- 0 until caseCallsCombined.size) yield s"r$i", " && ")};""")))),
+                  |return ${(for (i <- 0 until caseCallsCombined.size) yield s"$rp$i", " && ")};""")))),
             meta = ISZ())
         } // end processing general cases
 
@@ -1612,10 +1645,11 @@ object GumboXComputeContributions {
         //   - call CEP-Assm
 
         var count = 0
+        val rp = freshPrefix("r", sortParams(CEP_Pre_Params.elements))
 
         def opt(sts: ISZ[ST], desc: String): ST = {
           val ret = (st"""// $desc
-                         |${(for (i <- 0 until sts.size) yield st"let r${i + count}: bool = ${sts(i)};", "\n")}""")
+                         |${(for (i <- 0 until sts.size) yield st"let $rp${i + count}: bool = ${sts(i)};", "\n")}""")
           count = count + sts.size
           return ret
         }
@@ -1651,7 +1685,7 @@ object GumboXComputeContributions {
           body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
             st"""${(bodySegments, "\n\n")}
                 |
-                |return ${if (count == 0) "true" else st"${(for (i <- 0 until count) yield s"r$i", " && ")}".render};"""))))))
+                |return ${if (count == 0) "true" else st"${(for (i <- 0 until count) yield s"$rp$i", " && ")}".render};"""))))))
         CEP_Pre_Failing = Some(failingFn(name = s"${GumboXRustUtil.getCompute_CEP_Pre_MethodName}_failing", site = "CEP-Pre",
           params = sorted_Cep_Pre_Params, dInvChecks = D_Inv_Guards,
           groups = ISZ(GumboXPartGroup(iAssmParts ++ assumeParts, F)), options = options))
@@ -1721,10 +1755,11 @@ object GumboXComputeContributions {
         //  - calls CEP-T-Handlers
 
         var count = 0
+        val rp = freshPrefix("r", GumboXRustUtil.sortParams(CEP_Post_Params.elements))
 
         def opts(sts: ISZ[ST], desc: String): ST = {
           val ret = (st"""// $desc
-                         |${(for (i <- 0 until sts.size) yield st"let r${i + count}: bool = ${sts(i)};", "\n")}""")
+                         |${(for (i <- 0 until sts.size) yield st"let $rp${i + count}: bool = ${sts(i)};", "\n")}""")
           count = count + sts.size
           return ret
         }
@@ -1765,7 +1800,7 @@ object GumboXComputeContributions {
           body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
             st"""${(segments, "\n\n")}
                 |
-                |return ${if (count == 0) "true" else st"${(for (i <- 0 until count) yield s"r$i", " && ")}".render};"""))))))
+                |return ${if (count == 0) "true" else st"${(for (i <- 0 until count) yield s"$rp$i", " && ")}".render};"""))))))
         CEP_Post_Failing = Some(failingFn(name = s"${GumboXRustUtil.getCompute_CEP_Post_MethodName}_failing", site = "CEP-Post",
           params = sorted_Cep_Post_Params, dInvChecks = D_Inv_Guards,
           groups = ISZ(GumboXPartGroup(iGuarParts ++ guaranteeParts ++ caseParts, F)), options = options))

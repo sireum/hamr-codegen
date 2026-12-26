@@ -403,6 +403,12 @@ Notes
       frontend accepts names like `__n` as well (Codex's implementation review). The harness calls
       its message helper as `self::failing_message`, since it keeps each state variable in a local
       of the variable's name.
+    - The same held for the combining contracts' own locals (`let r0: bool = ..` in CEP-T-Assm,
+      CEP-T-Guar, CEP-T-Case, CEP-Pre and CEP-Post), from before this work: a state variable named
+      `r0` was shadowed by the first part's result, which the later parts then read in its place, a
+      silently wrong verdict for a Boolean one. Their prefix is now one no parameter's name extends
+      with digits (`freshPrefix`; `r_0`, .. for model `sysml-failing`'s Shadow); other models'
+      output is unchanged.
   - *Observers* (`ContractObserverPlugin`): `IepPostViolation`, `CepPreViolation`, `CepPostViolation`,
     `StateDInvViolation` and `CepPreSkippedInvalidPre` carry a `Why { dinv, failing }` (R2: an input
     that broke its data invariant is named on the skipped CEP-Pre; a broken state variable is named
