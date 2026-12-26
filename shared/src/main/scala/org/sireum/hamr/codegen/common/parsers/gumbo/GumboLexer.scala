@@ -37,9 +37,9 @@ import org.sireum.message.Reporter
 /** The GUMBO lexer over the annex body `body` of `source` (spans are the file's): identifiers, numbers, strings `"…"`
   * (they may span lines and are scanned before comments), the dialect's comments and names, and punctuation (`:=`,
   * `::`, `:>`, and single characters; expression operators stay single characters, since expressions are kept as
-  * opaque spans). The SysML dialect follows the pinned SysML grammar's lexer (hamr-sysml-parser `6320233`): its
+  * opaque spans). The SysML dialect follows the pinned SysML grammar's lexer (hamr-sysml-parser `b6b9667`): its
   * identifiers (`RULE_ID`, ASCII, `_` anywhere), its unrestricted names (which may span lines), and its `//` note (the
-  * character after `//` is part of it, so `//` before a line feed takes the next line). Unknown characters, a plain
+  * rest of the line and its line break, so `//` before a line break takes no more than that line). Unknown characters, a plain
   * `/* … */` in the SysML dialect, and unterminated strings or comments are reported (kind `GumboLexer`). Never halts;
   * linear. */
 object GumboLexer {
@@ -116,9 +116,9 @@ object GumboLexer {
         }
         trivia.append(Trivia(TriviaKind.BlockComment, Span(b, i - b)))
       } else if (dialect == GumboDialect.Sysml && c == '/' && i + 1 < n && cs(i + 1) == '/') {
-        // `RULE_SL_NOTE: '//' ~'*' (~('\n' | '\r') ~('\n' | '\r')*)? ('\r'? '\n')?`: the character after `//` is taken
-        // whatever it is, so `//` right before a line feed takes the next line too (`//` before `\r\n` does not)
-        i = if (i + 2 < n) i + 3 else i + 2
+        // `RULE_SL_NOTE: '//' (~('\n' | '\r' | '*') ~('\n' | '\r')*)? ('\r'? '\n')?`: the rest of the line and its line
+        // break (`//*` is the branch above)
+        i = i + 2
         while (i < n && cs(i) != '\n' && cs(i) != '\r') {
           i = i + 1
         }
