@@ -31,6 +31,15 @@ object MicrokitLinterPlugin {
     "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become",
     "box", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield")
 
+  /** Verus's words that break `verus!` code when used as a field, parameter or variable name (probed with the
+    * pinned Verus, 2026-12-26: a struct field, a fn parameter, `old(s).x`/`final(s).x` in a contract, `s.x` in a
+    * spec fn); `requires`, `spec`, `proof`, `old`, `forall`, `view` and the like are fine.  The generated
+    * components, data types, data_inv crates and the observers' containers are Verus code. */
+  val verusKeywords: Set[String] = Set.empty[String] ++ ISZ[String](
+    "assert", "assume", "decreases", "default_ensures", "ensures", "exec", "ghost", "hide", "int", "invariant",
+    "invariant_ensures", "invariant_except_break", "nat", "no_unwind", "opens_invariants", "proof_fn", "returns",
+    "reveal", "tracked", "via", "when")
+
   /** Names a Rust component's generated code has in the scope of its ports' names, and what it uses them for */
   val reservedRustPortNames: Map[String, String] = Map.empty[String, String] ++ ISZ[(String, String)](
     ("api", "the API its entry points take and the API's field for the C bridge"),
@@ -224,7 +233,7 @@ object MicrokitLinterPlugin {
   }
 
   /** Model names the generated Rust can't use as given (name audit, 2026-12-26), as errors at the name:
-    * Rust keywords (ports of Rust components, GUMBO state variables, functions and their parameters,
+    * Rust and Verus keywords (ports of Rust components, GUMBO state variables, functions and their parameters,
     * fields of the data types), names a Rust component's code needs beside its ports'
     * (reservedRustPortNames), and GUMBO state variables named like a function of their thread's
     * GUMBOX module (GumboXRustUtil.gumboxFunctionNames). Only when Rust is generated. */
@@ -242,6 +251,9 @@ object MicrokitLinterPlugin {
       if (MicrokitLinterPlugin.rustKeywords.contains(name)) {
         reporter.error(posOpt, MicrokitCodegen.toolName,
           s"'$name' is a Rust keyword, so it can't name $what: the generated Rust uses it as an identifier. Rename it.")
+      } else if (MicrokitLinterPlugin.verusKeywords.contains(name)) {
+        reporter.error(posOpt, MicrokitCodegen.toolName,
+          s"'$name' is a Verus keyword, so it can't name $what: the generated Verus code uses it as an identifier. Rename it.")
       }
     }
     def methods(ms: ISZ[ir.GclMethod], owner: String): Unit = {

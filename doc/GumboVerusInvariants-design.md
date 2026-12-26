@@ -417,8 +417,10 @@ Notes
       call's argument locals in the data-invariant checkers are fresh against the quantified
       variables (an outer one, a parameter of a nested helper, named `arg__0` was read as the
       local). Rejected with an error at the name (`MicrokitLinterPlugin.checkNames`, when Rust is
-      generated): a Rust keyword naming a port of a Rust component, a GUMBO state variable,
-      function or parameter, or a field of a data type; a Rust component's port named `api` or
+      generated): a Rust keyword, or one of the Verus words that break `verus!` code as a name
+      (`ensures`, `invariant`, `ghost`, `tracked`, `int`, `nat`, `assert`, `when`, ..; probed with the
+      pinned Verus; `requires`, `spec`, `proof`, `old`, `forall` are fine), naming a port of a Rust
+      component, a GUMBO state variable, function or parameter, or a field of a data type; a Rust component's port named `api` or
       `r2u2_monitor`, which its generated code uses; a state variable named like a function of
       its thread's GUMBOX module (`GumboXRustUtil.gumboxFunctionNames`). Models `sysml-failing`
       (Getter, Paired) and `sysml-badnames`.
