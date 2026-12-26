@@ -7,9 +7,10 @@ import org.sireum.hamr.codegen.common.symbols._
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes}
 import org.sireum.hamr.codegen.microkit.plugins.StoreUtil
 import org.sireum.hamr.codegen.microkit.plugins.gumbo.GumboRustDataInv.TypeInv
-import org.sireum.hamr.codegen.microkit.plugins.rust.apis.ComponentApiContributions
+import org.sireum.hamr.codegen.microkit.plugins.rust.apis.{ComponentApiContributions, CRustApiUtil}
 import org.sireum.hamr.codegen.microkit.plugins.rust.types.CRustTypeProvider
 import org.sireum.hamr.codegen.microkit.types.MicrokitTypeUtil
+import org.sireum.hamr.codegen.microkit.util.MicrokitUtil
 import org.sireum.hamr.codegen.microkit.{rust => RAST}
 import org.sireum.hamr.ir.{Direction, GclStateVar}
 
@@ -37,6 +38,15 @@ object GumboRustDInvContracts {
   // - state variables: initialize ensures it; compute, notify and the R2U2 verdict handler
   //   assume it at entry and ensure it at exit.
   // Synthetic ports (state-variable observers) are not application ports and get nothing.
+  /** An in data or event data port of a type with a data invariant: when the crates are built with
+    * DINV_CHECKS=on (rustc `--cfg hamr_dinv_checks`), its bridge getter counts and logs the received values
+    * that break the invariant and still delivers them (design §4.6) */
+  @datatype class ReceiveCheck(val threadId: String,
+                               val portId: String,
+                               val isEventData: B,
+                               val rustType: String,
+                               val failurePath: String)
+
   @datatype class ThreadDInv(// keyed by the API function's name: get_p, unverified_get_p, peek_p, unverified_peek_p
                              val getterEnsures: Map[String, RAST.Expr],
                              // keyed by put_p
@@ -53,7 +63,9 @@ object GumboRustDInvContracts {
                              // combined, on old(api).p
                              val outDataRequires: ISZ[RAST.Expr],
                              // split + summary, on final(api).p
-                             val outDataEnsures: ISZ[RAST.Expr]) {
+                             val outDataEnsures: ISZ[RAST.Expr],
+                             // the in ports whose getters check what they receive (design §4.6)
+                             val receiveChecks: ISZ[ReceiveCheck]) {
 
     @strictpure def initializeEnsures: ISZ[RAST.Expr] = stateEnsures ++ outDataEnsures
 
@@ -79,6 +91,7 @@ object GumboRustDInvContracts {
     var inPortEnsures: ISZ[RAST.Expr] = ISZ()
     var outDataRequires: ISZ[RAST.Expr] = ISZ()
     var outDataEnsures: ISZ[RAST.Expr] = ISZ()
+    var receiveChecks: ISZ[ReceiveCheck] = ISZ()
 
     for (p <- thread.getPorts() if !StoreUtil.isSynthetic(p.path, store)) {
       val isData: B = p.isInstanceOf[AadlDataPort]
@@ -100,6 +113,10 @@ object GumboRustDInvContracts {
               inPortEnsures = inPortEnsures :+ (
                 if (isEventData) guarded(info, s"final(api).$id", s"in port $id")
                 else combined(info, s"final(api).$id", s"in port $id"))
+              receiveChecks = receiveChecks :+ ReceiveCheck(
+                threadId = MicrokitUtil.getComponentIdPath(thread), portId = id, isEventData = isEventData,
+                rustType = tp.getTypeNameProvider(MicrokitTypeUtil.getPortType(p)).qualifiedRustName,
+                failurePath = GumboRustDataInvExec.failurePath(info))
             } else {
               putterRequires = putterRequires + s"put_$id" ~> split(info, "value", "", F, store)
               if (isData) {
@@ -133,7 +150,8 @@ object GumboRustDInvContracts {
       inPortRequires = inPortRequires,
       inPortEnsures = inPortEnsures,
       outDataRequires = outDataRequires,
-      outDataEnsures = outDataEnsures)
+      outDataEnsures = outDataEnsures,
+      receiveChecks = receiveChecks)
   }
 
   // whether a thread has a port (any, including synthetic ones, which the GUMBOX harness and the
@@ -156,7 +174,7 @@ object GumboRustDInvContracts {
 
   val emptyThreadDInv: ThreadDInv = ThreadDInv(
     getterEnsures = Map.empty, putterRequires = Map.empty, stateRequires = ISZ(), stateEnsures = ISZ(),
-    inPortRequires = ISZ(), inPortEnsures = ISZ(), outDataRequires = ISZ(), outDataEnsures = ISZ())
+    inPortRequires = ISZ(), inPortEnsures = ISZ(), outDataRequires = ISZ(), outDataEnsures = ISZ(), receiveChecks = ISZ())
 
   // The bridge API's getters, input peeks and setters with their D-Inv clauses, after any
   // integration-constraint clause.  Run after the R2U2 peek contributions are in.
@@ -182,10 +200,121 @@ object GumboRustDInvContracts {
         case _ => putters = putters :+ i
       }
     }
+    // design §4.6: each checked getter notes what it returns (a no-op unless built with DINV_CHECKS=on)
+    var unverifiedGetters: ISZ[RAST.Item] = ISZ()
+    for (i <- addEnsures(c.unverifiedGetApis)) {
+      var item: RAST.Item = i
+      for (rc <- d.receiveChecks) {
+        i match {
+          case fn: RAST.FnImpl if fn.ident.string == s"unverified_get_${rc.portId}" =>
+            item = fn(body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(
+              st"""let received = extern_api::unsafe_get_${rc.portId}();
+                  |// counted and logged if it breaks its data invariant when built with DINV_CHECKS=on;
+                  |// delivered either way (GumboVerusInvariants-design.md §4.6)
+                  |extern_api::${noteName(rc)}(&received);
+                  |return received;""")))))
+          case _ =>
+        }
+      }
+      unverifiedGetters = unverifiedGetters :+ item
+    }
     return c(
-      unverifiedGetApis = addEnsures(c.unverifiedGetApis),
-      appApiDefaultGetters = addEnsures(c.appApiDefaultGetters),
-      appApiDefaultPutters = putters)
+      unverifiedGetApis = unverifiedGetters ++ (for (rc <- d.receiveChecks) yield unverifiedFailuresFn(rc)),
+      appApiDefaultGetters = addEnsures(c.appApiDefaultGetters) ++ (for (rc <- d.receiveChecks) yield failuresAccessor(rc)),
+      appApiDefaultPutters = putters,
+      unsafeExternCApiWrappers = c.unsafeExternCApiWrappers ++ (for (rc <- d.receiveChecks) yield receiveCheckItems(rc)))
+  }
+
+  @strictpure def noteName(rc: ReceiveCheck): String = s"note_dinv_${rc.portId}"
+
+  @strictpure def failuresName(rc: ReceiveCheck): String = s"get_${rc.portId}_num_dinv_failures"
+
+  /** The check of in port rc.portId, in the bridge's plain-Rust extern_c_api module: built with DINV_CHECKS=on
+    * (`--cfg hamr_dinv_checks`), a received value that breaks its data invariant is counted, and the first
+    * 3 are logged with the clause and field data_inv_exec's failure finder names; otherwise a no-op. */
+  @pure def receiveCheckItems(rc: ReceiveCheck): RAST.Item = {
+    val counter = s"DINV_FAILURES_${rc.portId}"
+    val param: String = if (rc.isEventData) s"&Option<${rc.rustType}>" else s"&${rc.rustType}"
+    val failure: ST =
+      if (rc.isEventData)
+        st"""if let Some(v) = received {
+            |  if let Some(f) = ${rc.failurePath}(*v) {
+            |    noted_dinv_failure_${rc.portId}(f);
+            |  }
+            |}"""
+      else
+        st"""if let Some(f) = ${rc.failurePath}(*received) {
+            |  noted_dinv_failure_${rc.portId}(f);
+            |}"""
+    // an atomic counter (Codex's implementation review: a `static mut` behind safe functions would race when
+    // host tests call them from several threads), the helpers visible to the bridge only
+    return RAST.ItemST(
+      st"""/// Values received on in port ${rc.portId} that broke their data invariant, when built with DINV_CHECKS=on
+          |/// (GumboVerusInvariants-design.md §4.6)
+          |#[cfg(hamr_dinv_checks)]
+          |#[allow(unexpected_cfgs, non_upper_case_globals)]
+          |static $counter: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+          |
+          |#[cfg(hamr_dinv_checks)]
+          |#[allow(unexpected_cfgs)]
+          |fn noted_dinv_failure_${rc.portId}(f: data_inv_exec::DInvFailure) {
+          |  let n = $counter.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+          |  if n <= 3 {
+          |    log::warn!("${rc.threadId}: in port ${rc.portId} received a value that breaks {}", f);
+          |  } else if n == 4 {
+          |    log::warn!("${rc.threadId}: in port ${rc.portId}: further values that break their data invariant are counted, not logged");
+          |  }
+          |}
+          |
+          |/// Notes a value received on in port ${rc.portId}: built with DINV_CHECKS=on, one that breaks its data
+          |/// invariant is counted and, the first 3 times, logged; the value is delivered either way
+          |#[cfg(hamr_dinv_checks)]
+          |#[allow(unexpected_cfgs)]
+          |pub(crate) fn ${noteName(rc)}(received: $param) {
+          |  $failure
+          |}
+          |
+          |#[cfg(not(hamr_dinv_checks))]
+          |#[allow(unexpected_cfgs)]
+          |pub(crate) fn ${noteName(rc)}(_received: $param) {}
+          |
+          |/// How many values received on in port ${rc.portId} broke their data invariant (0 unless built with DINV_CHECKS=on)
+          |#[allow(unexpected_cfgs)]
+          |pub(crate) fn dinv_failures_${rc.portId}() -> u64 {
+          |  #[cfg(hamr_dinv_checks)]
+          |  return $counter.load(core::sync::atomic::Ordering::Relaxed);
+          |  #[cfg(not(hamr_dinv_checks))]
+          |  return 0;
+          |}""")
+  }
+
+  // A module-private free function of the bridge API module, like the other low-level ones (O1)
+  @pure def unverifiedFailuresFn(rc: ReceiveCheck): RAST.Item = {
+    return RAST.FnImpl(
+      attributes = ISZ(RAST.AttributeST(F, st"verifier::external_body")),
+      sig = RAST.FnSig(
+        ident = RAST.IdentString(s"unverified_${failuresName(rc)}"),
+        fnDecl = RAST.FnDecl(inputs = ISZ(), outputs = RAST.FnRetTyImpl(RAST.TyPath(ISZ(ISZ("u64")), None()))),
+        verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
+      verusAttributeSyntax = CRustApiUtil.WRAPPED_IN_VERUS_MACRO, contract = None(),
+      comments = ISZ(), visibility = RAST.Visibility.Private, meta = ISZ(),
+      body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(st"return extern_api::dinv_failures_${rc.portId}();")))))
+  }
+
+  @pure def failuresAccessor(rc: ReceiveCheck): RAST.Item = {
+    return RAST.FnImpl(
+      sig = RAST.FnSig(
+        ident = RAST.IdentString(failuresName(rc)),
+        fnDecl = RAST.FnDecl(
+          inputs = ISZ(RAST.ParamFixMe(st"&self")),
+          outputs = RAST.FnRetTyImpl(RAST.TyPath(ISZ(ISZ("u64")), None()))),
+        verusHeader = None(), fnHeader = RAST.FnHeader(F), generics = None()),
+      verusAttributeSyntax = CRustApiUtil.WRAPPED_IN_VERUS_MACRO, contract = None(),
+      comments = ISZ(RAST.CommentRustDoc(ISZ(
+        st"The number of values received on ${rc.portId} that broke their data invariant, counted when the",
+        st"crates are built with DINV_CHECKS=on (0 otherwise); such values are delivered all the same"))),
+      attributes = ISZ(), visibility = RAST.Visibility.Public, meta = ISZ(),
+      body = Some(RAST.MethodBody(ISZ(RAST.BodyItemST(st"unverified_${failuresName(rc)}()")))))
   }
 
   @pure def simpleName(info: TypeInv): String = {

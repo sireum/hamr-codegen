@@ -468,9 +468,11 @@ Notes
     first received value).
   - Until then, the sys-VC must not list out-port D-Inv as a component guarantee.
 - If a producer is C/C++ or otherwise unverified, the consumer's D-Inv assumption is a trust
-  assumption. It is discharged at most by testing (C GUMBOX D-Inv already exists) or by a
-  runtime check (§4.6). The sys-VC report should mark these connections, analogous to how
-  integration VCs name the sender guarantee or `true`.
+  assumption. Testing can only support it (C GUMBOX D-Inv already exists); the opt-in receive
+  diagnostics of §4.6 detect and count violations at Rust readers but deliver the value, so they
+  do not discharge it either (corrected 2026-12-26: this said a runtime check would). The sys-VC
+  report marks these connections, analogous to how integration VCs name the sender guarantee or
+  `true`.
 - **As implemented (step 6, §7).** D-Inv enters the system VCs only where the integration
   constraints do; there is no global system invariant. A component's D-Inv guarantees hold only
   when its preconditions held, and the VCs prove those (its Pre-Assert) only for components the
@@ -510,12 +512,54 @@ Notes
     environment. The system proof is about nominal executions: injected components (the test
     controller's direct enqueues) are not in its model.
 
-### 4.6 Runtime check on receive (follow-up, not in the first cut)
+### 4.6 Runtime check on receive (implemented 2026-12-26, opt-in: receive diagnostics)
 
-The getters already count invalid bit patterns (`get_<p>_num_invalid`). A D-Inv check could
-drop or count invalid values the same way, which would turn the trust assumption of §4.5 into a
-checked one. It costs cycles on every read and changes port semantics (a dropped value), so it
-should be opt-in. Deferred.
+Plan `14/plan-dinv-receive.md`, revised after Codex's plan review (R1-R5). Decided by the user: a
+received value that breaks its data invariant is **counted and logged only**, and still delivered
+(port semantics unchanged); the check is switched on per build by a **make variable**,
+`DINV_CHECKS=on`, without regenerating; the ledger wording is Codex's (below).
+
+- **Where.** Each in data / event data port of a Verus-verified Rust component whose type has a
+  data invariant (`GumboRustDInvContracts.ReceiveCheck`): the bridge getter `unverified_get_<p>`
+  (`external_body`, its contract unchanged) binds the FFI result to a local and passes it to
+  `extern_api::note_dinv_<p>` before returning it. Only `get_*` returns are checked: `peek_*` (and
+  R2U2's peeks, evaluated before the get) are not, since a later get may see another element.
+- **What.** In the plain-Rust `extern_c_api.rs` (no `verus!`, so no `cfg` in Verus code), built with
+  `--cfg hamr_dinv_checks`, `note_dinv_<p>` evaluates `data_inv_exec`'s `D_Inv_Failure_<T>` (event
+  data on `Some`), counts a failure in an `AtomicU64` (relaxed; host tests may call from several
+  threads), and logs the first 3 per port
+  (`<thread>: in port <p> received a value that breaks the data invariant <clause> (field ..)`),
+  then once that further ones are counted only; without the cfg it is an empty function. The
+  helpers are `pub(crate)`. The count is `get_<p>_num_dinv_failures()` on the API (0 when off),
+  next to `get_<p>_num_invalid`; a port named like another port's count accessor
+  (`<q>_num_invalid`, `<q>_num_dinv_failures`) is a linter error.
+- **The switch.** A rustc cfg rather than a cargo feature (R1): the generated `system.mk` (overwritten
+  on regeneration) exports `RUSTFLAGS += --cfg hamr_dinv_checks` when `DINV_CHECKS=on`, only for a
+  model with data invariants. The crate Makefiles set no RUSTFLAGS and there is no cargo config, so
+  existing projects' crate Makefiles and `Cargo.toml`s need no migration. Cargo fingerprints
+  RUSTFLAGS: switching rebuilds the crates (core and alloc included). A RUSTFLAGS of the user's
+  own goes in the environment, where the cfg is appended to it; given as a make argument, make
+  would hand it to the crate builds unchanged, so `DINV_CHECKS=on` then stops with an error.
+- **The ledger** (`TRUSTED_ASSUMPTIONS.md`, `TRUSTED_ASSUMPTIONS.json`), per field and reader (R2): a
+  trusted field read by such a getter lists them (`receiveDiagnostics`), fields only C reads and
+  state variables stay plainly trusted, and the section says: "**Trusted; optional receive
+  diagnostics available.** When built with `DINV_CHECKS=on`, calls to the listed Rust input getters
+  count data-invariant failures and emit rate-limited diagnostics. Invalid values are still
+  delivered. This does not discharge the proof assumption. This ledger records generated support,
+  not whether diagnostics were enabled or executed." (Claude had proposed "checked at run time";
+  Codex disagreed, and the user's condition was Codex's agreement.)
+- **Overlap.** With runtime monitoring generated, the observers already check a dispatch's inputs
+  against their data invariants (`CepPreSkippedInvalidPre`); the receive diagnostics are in the
+  component itself, so production images without monitors have them.
+- **Not covered.** C readers (no data-invariant checks in C yet); integration assumes in the same
+  getters (also trusted; the same mechanism could check them later).
+- **Checked.** QEMU (`14/qemu/`): temp-control with a C sender of an invalid value (switched
+  off/on/off/on without cleaning; one bad event then none; nothing; the GUMBO-monitor and
+  test-scheduler configurations, a second port's count staying 0), and an Isolette data port holding
+  an invalid value (counted per read, delivered); DataInvariantTests: the generated text, the count
+  through the getter and the API with and without the cfg on the host, the make propagation, the
+  linter, the ledger. Codex's implementation review (atomic counters, the RUSTFLAGS make argument,
+  the accessor collision, the host test through the getter) was folded in.
 
 ## 5. Part B: integration constraints as API invariants
 

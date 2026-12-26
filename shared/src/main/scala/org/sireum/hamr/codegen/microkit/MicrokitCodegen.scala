@@ -218,7 +218,8 @@ object MicrokitCodegen {
           auxObjectNames = auxObjectNames,
           buildEntries = mcsBuildEntries,
           elfEntries = elfEntries.elements,
-          miscTargets = MakefileUtil.getMakefileTargets(ISZ("system.mk"), localStore))
+          miscTargets = MakefileUtil.getMakefileTargets(ISZ("system.mk"), localStore),
+          dInvChecks = org.sireum.hamr.codegen.microkit.plugins.gumbo.GumboRustDInvContracts.modelHasDInv(localStore))
       } else {
 
         val typeObjectNames = Set.empty[String] ++ CConnectionProviderPlugin.getTypeObjectNames(localStore)
@@ -236,7 +237,8 @@ object MicrokitCodegen {
           auxIncludeFlags = auxIncludeFlags,
           buildEntries = buildEntries,
           elfEntries = elfEntries.elements,
-          miscTargets = MakefileUtil.getMakefileTargets(ISZ("system.mk"), localStore))
+          miscTargets = MakefileUtil.getMakefileTargets(ISZ("system.mk"), localStore),
+          dInvChecks = org.sireum.hamr.codegen.microkit.plugins.gumbo.GumboRustDInvContracts.modelHasDInv(localStore))
       }
 
     val systemmkPath = s"${options.sel4OutputDir.get}/${MicrokitCodegen.systemMakeFilename}"

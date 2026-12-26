@@ -265,6 +265,12 @@ object MicrokitLinterPlugin {
       }
     }
     for (t <- threads if MicrokitUtil.isRusty(t); p <- t.getPorts()) {
+      // the API's count accessors, get_<q>_num_invalid and get_<q>_num_dinv_failures (design section 4.6),
+      // would be the getter of a port named <q>_num_invalid / <q>_num_dinv_failures (Codex's review)
+      for (q <- t.getPorts(); suffix <- ISZ[String]("_num_invalid", "_num_dinv_failures") if p.identifier == s"${q.identifier}$suffix") {
+        reporter.error(p.posOpt, MicrokitCodegen.toolName,
+          s"A port of the Rust component ${t.identifier} can't be named '${p.identifier}': the generated API's get_${p.identifier}() is the count accessor of its port ${q.identifier}. Rename the port.")
+      }
       keyword(p.identifier, p.posOpt, s"a port of the Rust component ${t.identifier}")
       MicrokitLinterPlugin.reservedRustPortNames.get(p.identifier) match {
         case Some(why) =>

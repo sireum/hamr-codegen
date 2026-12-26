@@ -503,6 +503,14 @@ object VerusVCSerializer {
     }
   }
 
+  // a field's Rust input getters with receive diagnostics (design section 4.6), if any
+  @pure def receiveDiagnosticsNote(readers: ISZ[String]): ST = {
+    if (readers.isEmpty) {
+      return st""
+    }
+    return st" (receive diagnostics with `DINV_CHECKS=on`: ${(for (r <- readers) yield st"`$r`", ", ")})"
+  }
+
   // Renders TRUSTED_ASSUMPTIONS.md: the human-readable companion to trusted_assumptions.rs.
   @pure def genTrustedAssumptionsMd(compositionId: String, trusted: ISZ[TrustedComponent], dInvTrusted: ISZ[DInvTrust]): ST = {
     val dInvRows: ISZ[ST] =
@@ -511,17 +519,32 @@ object VerusVCSerializer {
             |
             |${dInvWriterSentence(dt)}
             |
-            |${(for (df <- dt.fields) yield st"- `${df.field.fieldName}`: D-Inv of `${df.info.aadlTypeName}`", "\n")}"""
+            |${(for (i <- 0 until dt.fields.size) yield st"- `${dt.fields(i).field.fieldName}`: D-Inv of `${dt.fields(i).info.aadlTypeName}`${receiveDiagnosticsNote(dt.receiveDiagnostics(i))}", "\n")}"""
+    // Codex's wording (plan review of design section 4.6): the assumption stays trusted
+    // the section's introduction, and (Codex's wording, plan review of design section 4.6) what the receive
+    // diagnostics are where any field has them: the assumption stays trusted
+    val introBase: ST =
+        st"""The system VCs ${if (trusted.nonEmpty) "also " else ""}use the data invariants of channels and state variables as premises.
+            |A Verus-verified Rust component's crate discharges those of the values it writes; the
+            |writers below are not verified, so these are trusted. The environment's inputs stay
+            |unchanged across the schedule (every write frame keeps them), so the proof is about a
+            |constant environment whose values satisfy their data invariants."""
+    val intro: ST =
+      if (ops.ISZOps(dInvTrusted).exists(dt => ops.ISZOps(dt.receiveDiagnostics).exists(r => r.nonEmpty)))
+        st"""$introBase
+            |
+            |**Trusted; optional receive diagnostics available** where a field lists its Rust input getters.
+            |When built with `DINV_CHECKS=on`, calls to the listed Rust input getters count data-invariant
+            |failures and emit rate-limited diagnostics. Invalid values are still delivered. This does not
+            |discharge the proof assumption. This ledger records generated support, not whether diagnostics
+            |were enabled or executed."""
+      else introBase
     val dInvSection: Option[ST] =
       if (dInvRows.isEmpty) None()
       else Some(
         st"""## Data invariants
             |
-            |The system VCs ${if (trusted.nonEmpty) "also " else ""}use the data invariants of channels and state variables as premises.
-            |A Verus-verified Rust component's crate discharges those of the values it writes; the
-            |writers below are not verified, so these are trusted. The environment's inputs stay
-            |unchanged across the schedule (every write frame keeps them), so the proof is about a
-            |constant environment whose values satisfy their data invariants.
+            |$intro
             |
             |${(dInvRows, "\n\n")}""")
     val rows: ISZ[ST] =
@@ -562,7 +585,7 @@ object VerusVCSerializer {
             |  "writer": "${if (dt.writerOpt.nonEmpty) st"${(dt.writerOpt.get, ".")}" else st"environment"}",
             |  "alias": "${dt.alias}",
             |  "reason": "${dt.reason}",
-            |  "fields": [${(for (df <- dt.fields) yield st"{\"field\": \"${df.field.fieldName}\", \"type\": \"${df.info.aadlTypeName}\"}", ", ")}]
+            |  "fields": [${(for (i <- 0 until dt.fields.size) yield st"{\"field\": \"${dt.fields(i).field.fieldName}\", \"type\": \"${dt.fields(i).info.aadlTypeName}\", \"receiveDiagnostics\": [${(for (r <- dt.receiveDiagnostics(i)) yield st"\"$r\"", ", ")}]}", ", ")}]
             |}"""
     // the end of trustedComponents, then the data invariants' list, if any
     val listsEnd: ST =
@@ -629,7 +652,11 @@ object VerusVCSerializer {
   @datatype class DInvTrust(val writerOpt: Option[IdPath],
                             val alias: String,
                             val reason: String,
-                            val fields: ISZ[DInvField])
+                            val fields: ISZ[DInvField],
+                            // aligned with fields: the Rust input getters (<component>.<port>) that count and
+                            // log a value breaking the field's data invariant when built with DINV_CHECKS=on
+                            // (design section 4.6); empty for a field only C reads, and for a state variable
+                            val receiveDiagnostics: ISZ[ISZ[String]])
 
   @datatype class SystemDInv(// every D-Inv field, in SystemState order
                              val fields: ISZ[DInvField],
@@ -748,6 +775,25 @@ object VerusVCSerializer {
       }
       fieldsOf = fieldsOf + writerOpt ~> (fieldsOf.getOrElse(writerOpt, ISZ()) :+ df)
     }
+    // the in ports of Verus-verified Rust components that read a field: their getters count and log a
+    // value that breaks its data invariant when built with DINV_CHECKS=on (design section 4.6)
+    @pure def diagnosedAt(df: DInvField): ISZ[String] = {
+      var ret: ISZ[String] = ISZ()
+      if (df.field.kind == StateFieldKind.StateVar) {
+        return ret
+      }
+      for (e <- byComponentEntry.entries if e._2 == df) {
+        symbolTable.componentMap.get(e._1._1) match {
+          case Some(t: AadlThread) if org.sireum.hamr.codegen.microkit.util.MicrokitUtil.isRusty(t) &&
+            StoreUtil.getComponentGenProfile(t.path, store).verusVerified =>
+            for (p <- t.getPorts() if p.identifier == e._1._2 && p.direction == ir.Direction.In) {
+              ret = ret :+ s"${org.sireum.hamr.codegen.microkit.util.MicrokitUtil.getComponentIdPath(t)}.${p.identifier}"
+            }
+          case _ =>
+        }
+      }
+      return ret
+    }
     var trusted: ISZ[DInvTrust] = ISZ()
     var environmentOpt: Option[DInvTrust] = None()
     for (w <- writers) {
@@ -766,7 +812,8 @@ object VerusVCSerializer {
                 writerOpt = w,
                 alias = aliasByPath.getOrElse(path, path(path.lastIndex)),
                 reason = reason,
-                fields = fieldsOf.get(w).get)
+                fields = fieldsOf.get(w).get,
+                receiveDiagnostics = for (df <- fieldsOf.get(w).get) yield diagnosedAt(df))
             case _ =>
           }
         case _ =>
@@ -774,7 +821,8 @@ object VerusVCSerializer {
             writerOpt = None(),
             alias = "environment",
             reason = "is an environment input (an in port no component writes)",
-            fields = fieldsOf.get(w).get))
+            fields = fieldsOf.get(w).get,
+            receiveDiagnostics = for (df <- fieldsOf.get(w).get) yield diagnosedAt(df)))
       }
     }
 

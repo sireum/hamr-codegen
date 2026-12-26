@@ -103,6 +103,30 @@ object MakefileTemplate {
     return content
   }
 
+  // The Rust staticlibs' profile directory, and, for a model with data invariants, DINV_CHECKS=on
+  // (GumboVerusInvariants-design.md section 4.6): the Rust components' getters count and log the received
+  // values that break them, and still deliver them
+  @pure def rustProfileSection(dInvChecks: B): ST = {
+    val profile = st"RUST_PROFILE_DIR := $$(if $$(RUST_MAKE_TARGET),$$(if $$(filter %-release,$$(RUST_MAKE_TARGET)),release,debug),release)"
+    if (!dInvChecks) {
+      return profile
+    }
+    return (
+      st"""$profile
+          |
+          |# DINV_CHECKS=on: the Rust components' getters count and log the received values that break
+          |# their data invariant, and still deliver them (GumboVerusInvariants-design.md section 4.6).  It
+          |# is a rustc cfg, passed to every crate's cargo through the environment, so cargo rebuilds the
+          |# crates whenever it changes.  A RUSTFLAGS of your own goes in the environment: one given as a
+          |# make argument would reach the crate builds as it is, without the cfg.
+          |ifeq ($$(DINV_CHECKS),on)
+          |ifeq ($$(origin RUSTFLAGS),command line)
+          |$$(error DINV_CHECKS=on: set RUSTFLAGS in the environment (RUSTFLAGS='..' make DINV_CHECKS=on), not as a make argument, which make would hand to the crate builds unchanged)
+          |endif
+          |export RUSTFLAGS += --cfg hamr_dinv_checks
+          |endif""")
+  }
+
   // auxObjectNames/auxIncludeFlags stem from --sel4-aux-code-dirs: object files built from the
   // aux .c files and -I flags for the directories containing the aux headers. When both are
   // empty (i.e. the option was not used) the generated makefile is unchanged
@@ -112,7 +136,9 @@ object MakefileTemplate {
                                           auxIncludeFlags: ISZ[String],
                                           buildEntries: ISZ[ST],
                                           elfEntries: ISZ[String],
-                                          miscTargets: ISZ[MakefileTarget]): ST = {
+                                          miscTargets: ISZ[MakefileTarget],
+                                          dInvChecks: B): ST = {
+    val rustProfile = rustProfileSection(dInvChecks)
 
     val uniqueBuildEntries: ISZ[String] = (Set.empty[String] ++ (for(be <- buildEntries) yield be.render)).elements
 
@@ -143,7 +169,7 @@ object MakefileTemplate {
           |# those produce target/<triple>/release; the plain build / build-verus targets do not
           |# and produce target/<triple>/debug.  The link rules below have to look in whichever
           |# one RUST_MAKE_TARGET actually populated.
-          |RUST_PROFILE_DIR := $$(if $$(RUST_MAKE_TARGET),$$(if $$(filter %-release,$$(RUST_MAKE_TARGET)),release,debug),release)
+          |$rustProfile
           |
           |CFLAGS := -mcpu=$$(CPU) \
           |${TAB}-mstrict-align \
@@ -224,7 +250,9 @@ object MakefileTemplate {
                               auxObjectNames: ISZ[String],
                               buildEntries: ISZ[ST],
                               elfEntries: ISZ[String],
-                              miscTargets: ISZ[MakefileTarget]): ST = {
+                              miscTargets: ISZ[MakefileTarget],
+                              dInvChecks: B): ST = {
+    val rustProfile = rustProfileSection(dInvChecks)
     val miscTargetsOpt: Option[ST] =
       if (miscTargets.nonEmpty) Some(st"""${(for(t <- miscTargets) yield t.prettyST, "\n\n")}""")
       else None()
@@ -288,7 +316,7 @@ object MakefileTemplate {
           |# those produce target/<triple>/release; the plain build / build-verus targets do not
           |# and produce target/<triple>/debug.  The link rules below have to look in whichever
           |# one RUST_MAKE_TARGET actually populated.
-          |RUST_PROFILE_DIR := $$(if $$(RUST_MAKE_TARGET),$$(if $$(filter %-release,$$(RUST_MAKE_TARGET)),release,debug),release)
+          |$rustProfile
           |
           |SYSTEM_FILE := arinc_scheduling.system
           |IMAGE_FILE := loader.img

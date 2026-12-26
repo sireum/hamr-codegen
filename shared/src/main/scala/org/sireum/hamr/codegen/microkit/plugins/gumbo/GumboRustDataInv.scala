@@ -586,6 +586,31 @@ object GumboRustDataInv {
               |invariants can call them; the library crates re-export them for Verus. Your realizations
               |of the GUMBO `spec` functions are the preserved files
               |`src/libraries/<Lib>/<f>.developer_verus.rs`, with `helpers.rs` for helpers of your own.""")
+      val testsReadme: ST =
+        st"""## When a GUMBOX test reports one
+            |
+            |A test whose post-condition fails names the first value that breaks its data invariant, the
+            |clause, the field inside the value and the array indices (`data_inv_exec`'s
+            |`D_Inv_Failure_<T>`), e.g. `Postcondition failed: state variable currentSetPoint breaks the data
+            |invariant TempControl_SysVerif::SetPoint::SetPoint_Data_Invariant`. A generated input or state
+            |that breaks its data invariant is rejected with such a reason (without the indices), which
+            |proptest counts when it gives up after too many rejections."""
+      // design section 4.6, only where some type has a data invariant (a model whose data_inv holds only GUMBO
+      // library functions has nothing to check)
+      val testsAndReceive: ST =
+        if (ops.ISZOps(infos.values).exists((i: TypeInv) => i.hasDInv))
+          st"""$testsReadme
+              |
+              |## When a running component receives one
+              |
+              |The proofs assume what a Rust component receives satisfies its data invariant; a sender Verus
+              |does not verify (a C component, the environment) is trusted to keep it (see the system proofs'
+              |`TRUSTED_ASSUMPTIONS.md`). Build with `make DINV_CHECKS=on` to have each Rust component's
+              |getters check what they return: a value that breaks its data invariant is counted, the first 3
+              |per port are logged with the clause and field (`<thread>: in port <p> received a value that
+              |breaks ..`), and it is delivered all the same. Component code can read the count,
+              |`get_<p>_num_dinv_failures()`. Switching `DINV_CHECKS` rebuilds the crates."""
+        else testsReadme
       val content =
         st"""${CommentTemplate.doNotEditComment_xml}
             |
@@ -615,14 +640,7 @@ object GumboRustDataInv {
             |  crate only. `--expand-errors` expands one failure per function, and for an array it reaches
             |  the quantified element without naming its index.
             |
-            |## When a GUMBOX test reports one
-            |
-            |A test whose post-condition fails names the first value that breaks its data invariant, the
-            |clause, the field inside the value and the array indices (`data_inv_exec`'s
-            |`D_Inv_Failure_<T>`), e.g. `Postcondition failed: state variable currentSetPoint breaks the data
-            |invariant TempControl_SysVerif::SetPoint::SetPoint_Data_Invariant`. A generated input or state
-            |that breaks its data invariant is rejected with such a reason (without the indices), which
-            |proptest counts when it gives up after too many rejections.
+            |$testsAndReceive
             |"""
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/README.md", content, T)
     }
