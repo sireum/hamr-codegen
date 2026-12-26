@@ -3851,6 +3851,10 @@ object Generator {
         if (component.isHybrid())
           st"""// Guards the holders above.  The callbacks of this node do not overlap, so this matters only
               |// if user code calls get_<port> from a thread of its own."""
+        else if (laxTakenVars.nonEmpty)
+          st"""// Guards the holders above: a subscription handler stores one while get_<port> may
+              |// read it on another executor thread (the callback group is Reentrant), and
+              |// timeTriggeredCaller takes the event holders at the start of a dispatch."""
         else
           st"""// Guards the holders above: a subscription handler stores one while get_<port> may
               |// read it on another executor thread (the callback group is Reentrant)."""
@@ -3895,12 +3899,11 @@ object Generator {
               |    ${genCppTimeTriggeredCallerHeader()}
           """
       } else {
+        // the taken events; holder_mutex_, which guards the hand-over, is declared with the holders
         val holderLock: ST =
           if (laxTakenVars.isEmpty) st""
           else
-            st"""// Guards the event holders: a subscription sets one, timeTriggeredCaller takes them all
-                |std::mutex ${holder_mutex_name};
-                |${(laxTakenVars, "\n")}
+            st"""${(laxTakenVars, "\n")}
                 |"""
         fileBody =
           st"""${fileBody}
