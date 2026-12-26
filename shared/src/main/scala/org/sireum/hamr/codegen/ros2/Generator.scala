@@ -8356,6 +8356,79 @@ object Generator {
           |${(notes, "\n")}$middleware""")
   }
 
+  // The readme's Property Tests section (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md): the
+  // C GUMBOX property tests of `propertyNodes` (the strict C++ nodes Ros2GumboxC gave a C GUMBOX), their
+  // files, configurations, profiles, reports, replay tests, the crash supervisor and the build options.
+  def genReadmePropertyTests(ros2PkgName: String, propertyNodes: ISZ[String]): ST = {
+    val nodes: ISZ[ST] = for (n <- propertyNodes) yield st"`$n`"
+    val test: String = s"src/${ros2PkgName}/test"
+    return (
+      st"""## Property Tests
+          |
+          |Property tests check the GUMBO contracts of these nodes:
+          |${(nodes, ", ")}.
+          |`make test` builds and runs them with the other tests.  For each entry point (`initialize`, each
+          |`compute_<port>` of a sporadic node, `compute_timeTriggered` of a periodic one), a node's property
+          |test generates input vectors with RapidCheck, runs the entry point on a fresh node in test mode,
+          |and checks the node's contracts with the C GUMBOX, a translation of them into C with Slang's
+          |semantics.  A failing vector is shrunk to a minimal one and reported with a replay test.
+          |
+          || File | Regenerated | What it holds |
+          ||---|---|---|
+          || `src/${ros2PkgName}/include/${ros2PkgName}/gumbox/`, `src/${ros2PkgName}/src/gumbox/` | yes | the C GUMBOX and its runtime, built as the library `${ros2PkgName}_gumbox` |
+          || `src/${ros2PkgName}/include/${ros2PkgName}/test/<node>_gumbox_harness.hpp` | yes | the harness: one entry point on a fresh node, its pre-state and post-state checked |
+          || `src/${ros2PkgName}/include/${ros2PkgName}/test/<node>_gumbox_properties.hpp`, `hamr_gumbox_generators.hpp` | yes | the generators, `DefaultProfile`, the properties and their reports |
+          || `${test}/<node>_gumbox_test.cpp` | yes | the property test, built as `<node>_gumbox_test`: one GoogleTest per entry point |
+          || `${test}/<node>_gumbox_configs.hpp` | no: yours | the configurations each property runs, and `test_reset()` |
+          || `${test}/<node>_gumbox_profiles.hpp` | no: yours | your profiles, the generators the configurations use |
+          || `${test}/<node>_test.cpp` | no: yours | the node's unit test; codegen writes an example once when there is none |
+          |
+          |- **Configurations.**  Every configuration that `configurations()` returns runs every
+          |  property.  `numTests` is the number of passing trials wanted.  A vector that does not meet
+          |  the entry point's assumptions (assume clauses, integration constraints, invariants) is
+          |  discarded, within a budget of `numTestVectorGenRetries` discards per wanted trial; when
+          |  RapidCheck gives up, `failOnUnsatPreconditions` says whether that fails the test or only
+          |  warns (giving up without any passing trial always fails).  The `seed` is fixed, so a run is
+          |  reproducible: change it to search elsewhere.  `form` `"PS"` (the default) generates the
+          |  GUMBO state variables with the inputs and installs them before the call; `"P"` keeps the
+          |  state the node's `initialize()` left.  An invalid configuration fails the test with its
+          |  message.
+          |- **Profiles.**  The default generators cover each value's type, narrowed where an integration
+          |  constraint or an assume bounds a port or state variable.  A profile derives from
+          |  `<node>_gumbox::DefaultProfile` and replaces the generators it narrows (`api_<port>` for an
+          |  input, `In_<state variable>` for a state variable's pre-state) with RapidCheck generators;
+          |  `hamr::gumbox::gen::inclusive(lo, hi)` includes both ends.  A property that reaches no vector
+          |  of a compute case passes with a warning: a profile that reaches the case tests its
+          |  guarantees.
+          |- **Isolation.**  Every trial constructs a fresh node.  What your code keeps outside the node
+          |  (globals, files, threads) is yours to reset, in `test_reset()`, which runs before each
+          |  construction.  In the `"PS"` form a data output that the entry point does not write keeps
+          |  the value `initialize()` gave it (the vector holds no output state), so a contract over it
+          |  can fail spuriously, though it never passes falsely.
+          |- **Failures and replay.**  A property prints its report when it fails, gives up or misses a
+          |  compute case, and always when the configuration sets `verbose`: trials, discards, case
+          |  coverage, and for a failure the clause, the minimal pre-state, the seed and a replay test,
+          |  `TEST(Replay, ...)`.  Paste the replay test at the end of `<node>_test.cpp` to keep the case:
+          |  it runs the recorded vector through the same harness and fails until the bug is fixed.
+          |  The record names the model, the contracts (with the library functions and invariants they
+          |  use), the codec and the configuration, and a replay against changed contracts is refused.
+          |  A changed implementation only warns, and it is detected only in the node's user source and
+          |  header, not in `<node>_EXTRA_SOURCES` or libraries.
+          |- **Crashes.**  A property test runs its tests in a child process of itself.  When the child
+          |  dies by a signal, exits during an entry point or stops before its tests finish, the parent
+          |  reports the test, the property, the trial (or the shrink candidate), the phase
+          |  (construction, call, post-check, teardown) and the vector, unminimized, prints a replay test
+          |  of the crash, which fails while the crash reproduces, writes the JUnit result CTest reads,
+          |  and fails.  Set `HAMR_GUMBOX_NO_SUPERVISOR` (to anything) to run the tests in one process,
+          |  under a debugger for instance.
+          |- **Building.**  The property tests fetch RapidCheck (a pinned commit, hash-checked) when CMake
+          |  configures the package with tests.  To build them offline, pass
+          |  `-DFETCHCONTENT_SOURCE_DIR_RAPIDCHECK=<an unpacked copy of that commit>`; to leave them out,
+          |  `-DHAMR_PROPERTY_TESTS=OFF`.  `make build` builds without tests and fetches nothing.
+          |- **Which nodes.**  Only strict C++ nodes get property tests for now, and not one with a
+          |  contract the C GUMBOX cannot translate yet (codegen warns about it).""")
+  }
+
   // The readme's prerequisites for the generated ROS 2 nodes: Python nodes target Jazzy (and lax
   // ones Cyclone DDS, see laxPythonRmw); the C++ nodes' readme, and one with no ROS 2 nodes to
   // generate, keeps naming Humble.
@@ -8380,19 +8453,28 @@ object Generator {
   def genReadme(modelName: String, nodesLanguage: CodegenNodesCodeLanguage.Type, strictMode: B,
                 ros2Threads: ISZ[AadlThread],
                 microRosThreads: ISZ[AadlThread],
-                systemComponents: ISZ[AadlSystem]): (ISZ[String], ST, B, ISZ[Marker]) = {
+                systemComponents: ISZ[AadlSystem],
+                propertyNodes: ISZ[String]): (ISZ[String], ST, B, ISZ[Marker]) = {
     val ros2PkgName: String = genNodePackageName(modelName, nodesLanguage)
     val interfacesPkgName: String = genInterfacesPackageName(modelName)
     val microrosPkgName: String = genMicroRosPackageName(modelName)
     val launchStem: String = defaultLaunchStem(systemComponents)
     val dollar: String = "$"
-    val appCode: ST = genReadmeApplicationCode(modelName, nodesLanguage, strictMode, ros2Threads, microRosThreads)
+    val appCode0: ST = genReadmeApplicationCode(modelName, nodesLanguage, strictMode, ros2Threads, microRosThreads)
+    // the Property Tests section follows Application Code (and Middleware, which C++ workspaces never have)
+    val appCode: ST =
+      if (propertyNodes.isEmpty) appCode0
+      else st"""$appCode0
+                |
+                |${genReadmePropertyTests(ros2PkgName, propertyNodes)}"""
     val laxPython: B = isLaxPython(nodesLanguage, strictMode, ros2Threads)
     // optional lines are joined into whole-line blocks, each placed at the start of a template
     // line: ST indents an argument's later lines to the column the argument starts at
     val appCodeToc: ST =
       if (laxPython) st"""- [Application Code](#application-code)
                          |- [Middleware](#middleware)"""
+      else if (propertyNodes.nonEmpty) st"""- [Application Code](#application-code)
+                                           |- [Property Tests](#property-tests)"""
       else st"- [Application Code](#application-code)"
     @strictpure def sourceBlock(sourceLine: String): ST =
       if (laxPython) st"""$sourceLine

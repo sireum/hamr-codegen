@@ -7,7 +7,7 @@ import org.sireum.hamr.codegen.common.CommonUtil
 import org.sireum.hamr.codegen.common.CommonUtil.Store
 import org.sireum.hamr.codegen.common.containers.{Marker, Resource}
 import org.sireum.hamr.codegen.common.plugin.Plugin
-import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlSystem, AadlThread, SymbolTable}
+import org.sireum.hamr.codegen.common.symbols.{AadlComponent, AadlSystem, AadlThread, GclAnnexClauseInfo, SymbolTable}
 import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArrayType, BaseType, EnumType, RecordType}
 import org.sireum.hamr.codegen.common.util.HamrCli.{CodegenNodesCodeLanguage, CodegenOption}
 import org.sireum.hamr.codegen.common.util.ResourceUtil
@@ -100,6 +100,8 @@ object Ros2Codegen {
     Generator.reportMicroRosDispatchSemantics(microRosThreads, options.strictAadlMode, options.ros2NodesLanguage, reporter)
 
     var files: ISZ[(ISZ[String], ST, B, ISZ[Marker])] = IS()
+    // the nodes Ros2GumboxC gave a C GUMBOX and property tests (the readme describes them)
+    var propertyNodes: ISZ[String] = IS()
 
     // --ros2-nodes-language selects the language of the generated ROS 2 nodes only.  micro-ROS
     // nodes are C whatever it says, and platform-provided components are stock executables, so
@@ -115,6 +117,10 @@ object Ros2Codegen {
                 maxStringSize = options.maxStringSize,
                 reporter = reporter)
             else Ros2GumboxC.empty
+          propertyNodes = for (n <- gumbox.nodes) yield n.nodeName
+          if (!options.strictAadlMode) {
+            reportLaxContracts(ros2Threads, symbolTable, reporter)
+          }
           files = Generator.genCppNodePkg(modelName = modelName, threadComponents = ros2Threads,
             connectionMap = connectionMap, datatypeMap = datatypeMap, strictAADLMode = options.strictAadlMode,
             invertTopicBinding = options.invertTopicBinding, gumbox = gumbox, reporter = reporter)
@@ -138,7 +144,7 @@ object Ros2Codegen {
     files = files ++ Generator.genInterfacesPkg(modelName, datatypeMap)
 
     files = files :+ Generator.genReadme(modelName, options.ros2NodesLanguage, options.strictAadlMode, ros2Threads,
-                                         microRosThreads, systemComponents)
+                                         microRosThreads, systemComponents, propertyNodes)
     files = files :+ Generator.genMakefile(modelName, options.ros2NodesLanguage, options.strictAadlMode, ros2Threads,
                                            microRosThreads, systemComponents)
 
@@ -164,6 +170,28 @@ object Ros2Codegen {
     }
 
     return (Ros2Results(resources), store)
+  }
+
+  /** An info message for each lax C++ node with a GUMBO subclause: lax nodes get no C GUMBOX property tests yet
+    * (milestone 3 of doc/CppPythonTestingAndMonitoring-design.md, decision M3-c; they come with lax system testing). */
+  def reportLaxContracts(threads: ISZ[AadlThread], symbolTable: SymbolTable, reporter: Reporter): Unit = {
+    for (t <- threads) {
+      var hasGumbo: B = F
+      symbolTable.annexClauseInfos.get(t.path) match {
+        case Some(infos) =>
+          for (info <- infos) {
+            info match {
+              case _: GclAnnexClauseInfo => hasGumbo = T
+              case _ =>
+            }
+          }
+        case _ =>
+      }
+      if (hasGumbo) {
+        reporter.info(t.component.identifier.pos, toolName,
+          st"${Generator.genNodeName(t)} is a lax node: its GUMBO contracts get no property tests (only strict C++ nodes do for now)".render)
+      }
+    }
   }
 
   // Also adds threads to threadComponents

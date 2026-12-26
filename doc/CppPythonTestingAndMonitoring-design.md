@@ -2,7 +2,8 @@
 
 **Status:** design settled after ten Codex reviews; milestone 0 (feasibility) done 2026-12-10,
 milestone 1 (the contract core) done 2026-12-20, milestone 2 (C++ test mode, the runtime fixes, the
-dispatch operations and the test API) built 2026-12-23 (section 2, "As built for C++"). Two user
+dispatch operations and the test API) built 2026-12-23 (section 2, "As built for C++"), milestone 3
+(C++ unit testing) built 2026-12-26 (section 3, "As built for C++"). Two user
 decisions shape it: contracts match Slang's fixed-width wrapping, and systems that mix Python with
 C/C++ are tested in one process. Section 8 adds runtime monitoring and section 10 sketches static
 verification of C components through ACSL (a future milestone). Earlier drafts and the reviews are
@@ -928,6 +929,96 @@ Shrinking a crash by re-running candidates in fresh children is later work.
 - **Across languages.** A vector found in C++ replays in Python against the same component logic
   and contracts, and on the JVM when the model also has an arsit build. That shows the same oracle
   verdict for the same inputs, not that two independent implementations behave alike.
+
+**As built for C++ (milestone 3, 2026-12-26).** Strict C++ nodes with contracts; lax nodes get none
+yet (an info message; with lax system testing, milestone 4), micro-ROS and Microkit C get the plain-C
+runner in milestones 5 and 7, Python Hypothesis in milestone 6. Pilots: `Ros2/temp-control-cpp`, the
+tutorial's `Ros2/isolette-simple-gumbo`, and a type model, `Ros2/gumbox-types`.
+
+- **Files as built** (they differ from the table above in names and in one place in shape):
+  - the C GUMBOX in the node package (M3-e): `include/<pkg>/gumbox/` and `src/gumbox/`, built as the
+    static library `<pkg>_gumbox` inside `if(BUILD_TESTING)` and `option(HAMR_PROPERTY_TESTS ... ON)`;
+    with it the package-wide runtime headers: the ROS adapters (`hamr_gumbox_ros_adapters.hpp`), the
+    harness types (`hamr_gumbox_harness.hpp`), the RapidCheck layer (`hamr_rc_compat.hpp`) and the
+    supervisor (`hamr_gumbox_supervisor.hpp`, `hamr_gumbox_supervisor_gtest.hpp`);
+  - **no separate containers header**: the PS containers are milestone 1's, in the thread's C GUMBOX
+    header; a P-form trial runs on a freshly initialized node, so its vector is recorded as the PS
+    container holding the pre-state the trial observed, with the form in the replay metadata (replaying
+    it as PS reproduces the trial);
+  - per node, regenerated: `include/<pkg>/test/<node>_gumbox_harness.hpp` (`Harness::testInitialize`,
+    `testComputePS`, `testComputeP`, `testComputeJson`, `testReplay`), `<node>_gumbox_properties.hpp`
+    (`DefaultProfile`, `Configuration`, `runProperty`, `runInitialize`, the report and the replay test),
+    and `test/<node>_gumbox_test.cpp`, built as `<node>_gumbox_test`; package-wide,
+    `include/<pkg>/test/hamr_gumbox_generators.hpp`;
+  - per node, generated once: `test/<node>_gumbox_configs.hpp` (`configurations()`, `test_reset()`),
+    `test/<node>_gumbox_profiles.hpp`, and an example `test/<node>_test.cpp` when the node has none;
+  - one GoogleTest per entry point (`initialize`, `compute_<trigger>`, `compute_timeTriggered`), each
+    running every configuration, rather than one per configuration and entry point; each
+    configuration's passing trials are recorded in the gtest result (`hamr_trials_<i>`).
+- **Results.** GumboXResult's four kinds (`Pre_Condition_Unsat`, `Post_Condition_Pass`,
+  `Post_Condition_Fail`, `Evaluation_Error`) and `Component_Failure`, `Adapter_Error`,
+  `Harness_Error`, each with its phase (construction, initialize, pre, call, post) and the clause (owner,
+  kind, id), the recorded failure or the adapted value's path; a failure's identity is its kind, phase,
+  trigger and clause (handlers reuse clause ids). The PS form checks CEP-Pre before constructing the
+  node, so a discarded vector costs no construction. Data outputs keep their last values per trial,
+  seeded by the initialization's release; in the PS form a data output the call does not write keeps
+  the initialization's value (the vector holds no output state), which can fail a contract spuriously
+  but never pass one falsely.
+- **State variables (D4, M3-d option 1)** are protected members of the regenerated base class with
+  their message types, `get_<sv>`/`put_<sv>` in the test API; a member of the node's class with a state
+  variable's name would hide it (it compiles silently), so the regenerated constructor file refuses it
+  with a `static_assert`, and codegen refuses state-variable names that collide with generated ones.
+  State-only types get their messages.
+- **Generators** as designed, with **sound interval narrowing** from integration constraints and
+  assumes (a decimal literal's leading zeros stripped: C++ reads `010` as octal), float generators that
+  never produce NaN, and per compute case the trials in which its assume held: a property that reaches
+  no vector of a case passes with a warning naming it. Giving up with no passing trial, and an empty
+  configuration list, fail whatever `failOnUnsatPreconditions` says. Discards and case counts are
+  counted only while searching, not while shrinking.
+- **Replay metadata (D12)**: the record is header lines (model, thread, the contract identity over the
+  pretty-printed subclause with the datatype invariants it reaches and the library functions, the
+  semantics version, the codec and schema, the configuration, the form, schedule "not applicable
+  (unit)", the implementation identity) followed by milestone 1's envelope. A record whose model,
+  thread, contracts, semantics or schema differ is refused before any component runs; the
+  configuration is recorded, not checked; another implementation only warns, and that identity
+  covers only the node's user source and header (CMake hashes them), not extra sources or libraries.
+- **Supervisor** as designed, POSIX only (elsewhere the tests run unsupervised): the property test
+  re-executes itself as its child, with the pipe's descriptor and the supervisor's pid in the
+  environment (a process writes only while its parent is the supervisor, so gtest's death-test children
+  stay silent); records frame each invocation's begin (property, configuration, profile, seed, case,
+  shrink flag, fingerprint, form, trigger, the vector's replay record), its phase changes (construction,
+  call, post, teardown) and its end, and the tests' start and end. A crash is the child dying by a
+  signal, exiting during an invocation, exiting before its tests finished, or writing a record the
+  supervisor cannot read; the report names the test, the property, the case (a shrink candidate or
+  not), the phase and the unminimized vector, and prints a replay test; the supervisor writes the
+  JUnit result gtest was asked for and exits with 1. **The crash's replay test fails while the crash
+  reproduces** and passes once it is fixed (a death test that expects the trial to exit normally and
+  pass: owner decision, 2026-12-26), rather than asserting the reproduction. `HAMR_GUMBOX_NO_SUPERVISOR`
+  runs the tests in one process. Shrinking a crash in fresh children remains later work.
+- **RapidCheck (M3-b)**: the pinned commit's archive, SHA-256 checked, through `FetchContent`; an
+  installed RapidCheck is not used (the layer calls `rc::detail` interfaces of the pin);
+  `FETCHCONTENT_SOURCE_DIR_RAPIDCHECK` builds offline, `-DHAMR_PROPERTY_TESTS=OFF` leaves the property
+  tests out. Jazzy and Humble.
+- **Checked by** the expected trees; fixture suites in `resources/ros2-tools/cpp-tests` for the three
+  pilots, run by Ros2Tests in compile mode, which also requires every property to have run its
+  configuration's passing trials (`check_property_trials.py`): correct fixtures, one broken variant per
+  fault kind (a guarantee broken at a boundary, a missed state update, a wrong output, NoSend broken, a
+  general guarantee broken by one handler), a two-fault fixture whose shrinking keeps the first
+  identity, the printed replay tests pasted verbatim and replayed in a fresh process, P against PS,
+  adapters against independent mappings, generator bounds and singletons, narrowing on and off,
+  both gave-up policies, the supervisor on a crash in construction, in a trial, in a P-form trial, in a
+  shrink candidate and in teardown, an exit during an invocation, a crash after the tests finished, and
+  malformed, truncated and oversized records; a regeneration case (a thread gains contracts, then a
+  guarantee, after the user wrote files); harness mutants (pre not checked, post read before the call,
+  data last values dropped, recorded failures ignored, outputs not captured, trigger unchecked, shrinking
+  accepting any failure, a supervisor record dropped), each failing a named test; and, outside the
+  repository, the suites (C GUMBOX, RapidCheck and the node package instrumented) under
+  AddressSanitizer with UndefinedBehaviorSanitizer on Jazzy and Humble and under ThreadSanitizer on
+  Jazzy, with no report, each sanitizer with a deliberate fault it reports. Not covered by any pilot: an `Evaluation_Error` (no pilot clause
+  can fail to evaluate) and a failure recorded during a call other than an exception; the supervisor's
+  handling of a child that cannot be started is checked only as a child that ends before writing.
+  Cross-language replay against the arsit JVM build is milestone 3's last piece (3i).
+- **Existing workspaces**: `Ros2CppTestMode-migration.md`, section "Property tests (milestone 3)".
 
 ### 4. System testing
 
@@ -1912,6 +2003,14 @@ the checks that read it.
 3. **C++ unit testing.** Adapters, harness, generators, profiles and configurations, RapidCheck,
    supervisor, replay. Pilot: the temp-control model's C++ threads and the tutorial's Simple
    Isolette.
+
+   **Status (2026-12-26).** Built for strict C++ nodes (section 3, "As built for C++"), in pieces:
+   the pilot models and their JVM baseline; the RapidCheck spike; the C GUMBOX in the workspace;
+   state variables; the fixtures; the adapters; the harness; generators, profiles, configurations,
+   properties and replay; the crash supervisor; the close (readme, migration notes, the checks above).
+   Claude reviewed the pieces in two rounds (Codex was out of credits) and Codex the plan; all findings
+   are fixed or assigned. Cross-language replay against the arsit JVM build (3i) and the Codex review
+   of the milestone remain. Committed locally, unpushed.
 4. **C++ system testing.** Acceptance includes: an initialization phase where an earlier node's
    initialization output reaches a later node and survives its default seeding; a cyclic pair of
    lax sporadic nodes under slot-scheduled callbacks and a lax periodic node with data and event

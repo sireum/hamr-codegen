@@ -1,10 +1,12 @@
 # Regenerating a ROS 2 workspace generated before C++ test mode
 
-This note is for ROS 2 workspaces with C++ nodes that HAMR generated before milestone 2 of
+This note is for ROS 2 workspaces with C++ nodes that HAMR generated before milestones 2 and 3 of
 `CppPythonTestingAndMonitoring-design.md` (December 2026), when they are regenerated with a HAMR that
-has it. It lists what regeneration changes for you, what it leaves alone and needs a manual change,
-and the behaviour that changes at run time. A freshly generated workspace needs none of this; its
-readme describes the current layout. The text is meant to be carried into the release notes.
+has them. It lists what regeneration changes for you, what it leaves alone and needs a manual change,
+and the behaviour that changes at run time: first for C++ test mode (milestone 2), then for the
+property tests of strict C++ nodes with GUMBO contracts (milestone 3, last section). A freshly
+generated workspace needs none of this; its readme describes the current layout. The text is meant to
+be carried into the release notes.
 
 ## What regeneration updates
 
@@ -78,3 +80,63 @@ These are production changes: a regenerated node behaves differently even with n
 
 The design and its decisions are in `CppPythonTestingAndMonitoring-design.md` (section 2, "As built for
 C++"; decisions D33 to D37).
+
+## Property tests (milestone 3)
+
+This part concerns strict C++ nodes whose threads have a GUMBO subclause. A workspace without such
+nodes, lax workspaces (whose nodes get no property tests yet, an info message says so), and Python and
+micro-ROS packages regenerate with no change from it.
+
+### What regeneration updates
+
+- **GUMBO state variables are generated.** A thread's GUMBO state variables become protected members of
+  its node's base class (`include/<pkg>/base_headers/<node>_base_src.hpp`), with the names the contracts
+  use and the message type a port of the same type carries: a model record or enum is its message, a
+  base type its wrapper message (a `Base_Types::Unsigned_32` state variable `seen` is
+  `<pkg>_interfaces::msg::Unsigned32 seen`, read as `seen.data`). Each starts default-constructed until
+  `initialize()` sets it. The test API gets `get_<state variable>()` and `put_<state variable>(...)`.
+  A state-only type (used by a state variable and by no port) now gets its message in the interfaces
+  package.
+- **The C GUMBOX and the property tests** are new regenerated files: `include/<pkg>/gumbox/` and
+  `src/gumbox/` (the contracts in C, built as the library `<pkg>_gumbox`), the harness, properties and
+  generators under `include/<pkg>/test/`, and `test/<node>_gumbox_test.cpp`, built as
+  `<node>_gumbox_test` and registered with CTest. The generated part of `CMakeLists.txt` builds them
+  when testing is on.
+- **New generated-once files**, written only when absent and then yours: `test/<node>_gumbox_configs.hpp`
+  (the configurations and `test_reset()`), `test/<node>_gumbox_profiles.hpp` (the profiles), and, for a
+  node with property tests that has no unit test yet, an example `test/<node>_test.cpp`. An existing
+  `test/<node>_test.cpp` is kept; when the property tests are built, the generated `CMakeLists.txt` also
+  links it with `<pkg>_gumbox`, so the replay tests the property tests print can be pasted into it.
+
+### What needs a manual change
+
+- **A member you declared for a state variable must go.** Before, the user code had to keep a GUMBO
+  state variable in a member of its own. A member of the node's class with the name of a state variable
+  would hide the generated one (the harness and the contracts see the base member), so the regenerated
+  `src/base_code/<node>_ctor.cpp` refuses it at compile time: "`<node>` declares `<name>`, which hides the
+  GUMBO state variable `<name>` of `<node>_base`: remove the declaration". Delete the declaration from the
+  preserved block of `include/<pkg>/user_headers/<node>_src.hpp`; the code using it then uses the base
+  member, whose type may differ from yours (a wrapper message for a base type: use `.data`).
+- **State variable names.** A state variable may no longer be named like a C++ keyword, a generated
+  member or method (`get_...`, `put_...`, `handle_...` and the other generated prefixes, the node's name
+  followed by `_`), start with `_`, contain `__` or end with `_`. Codegen reports such a name as an
+  error; rename it in the model.
+- **The readme is generated once**, so a regenerated workspace's readme lacks the new Property Tests
+  section. Generate the model into an empty folder to read it, or copy it from there.
+
+### Building
+
+- **RapidCheck is fetched.** With testing on (colcon's default, and `make test`), CMake fetches the
+  pinned RapidCheck commit the property tests use when it configures the package, so a build of a
+  package with property tests needs the network once. To build offline, pass
+  `-DFETCHCONTENT_SOURCE_DIR_RAPIDCHECK=<an unpacked copy of that commit>`, or leave the property tests
+  out with `-DHAMR_PROPERTY_TESTS=OFF`. A fresh workspace's `make build` builds with
+  `-DBUILD_TESTING=OFF` and fetches nothing (an older `Makefile`: see "What needs a manual change"
+  above). The property tests need CMake 3.15 or later.
+- `set(<node>_TEST_LIBRARIES ...)` in the preserved block is linked into the property test too.
+
+### Behaviour that changes at run time
+
+Nothing changes in production beyond the state variables now living in the base class: the C GUMBOX,
+RapidCheck and the property tests are built only with testing on.
+

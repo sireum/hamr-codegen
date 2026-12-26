@@ -946,14 +946,17 @@ object Ros2GumboxProperties {
                |"""
   }
 
-  /** `test/<node>_gumbox_test.cpp`, regenerated */
+  /** `test/<node>_gumbox_test.cpp`, regenerated: the initialization test and one property test per trigger, each
+    * configuration's passing trials recorded in the gtest result (hamr_trials_<i>) for compile mode to check */
   @pure def propertyTest(pkgName: String, n: String, path: ISZ[String], trigNames: ISZ[String]): ST = {
     val tests: ISZ[ST] = for (t <- trigNames) yield
       st"""TEST(${n}_gumbox, compute_$t) {
           |  const std::vector<${n}_gumbox::Configuration> configurations = ${n}_gumbox_configs::configurations();
           |  EXPECT_FALSE(configurations.empty()) << "test/${configsName(n)} gives no configuration: nothing is tested";
+          |  int i = 0;
           |  for (const ${n}_gumbox::Configuration &c : configurations) {
           |    const ${n}_gumbox::PropertyReport r = ${n}_gumbox::runProperty(c, ${n}_gumbox::Trigger::$t, options());
+          |    recordTrials(i++, c, r);
           |    const bool uncovered = r.ok() && !r.uncoveredCases().empty();
           |    if (c.verbose || !r.ok() || r.rc.kind == hamr::rc_compat::Kind::GaveUp || uncovered) {
           |      std::cout << r.describe() << std::endl;
@@ -974,10 +977,12 @@ object Ros2GumboxProperties {
                |// One test per entry point (the initialization, each dispatch trigger or the periodic entry point), each running
                |// every configuration of test/${configsName(n)} (your profiles: test/${profilesName(n)}).  Each trial runs on a
                |// fresh node; what your code keeps outside the node is reset by test_reset() there.  The binary runs under the
-               |// crash supervisor (${Ros2GumboxC.supervisorHeader}): a crash is reported with its vector as a replay test.
+               |// crash supervisor (${Ros2GumboxC.supervisorHeader}): a crash is reported with its vector as a replay test.  Each
+               |// configuration's passing trials are in the test's result (hamr_trials_<i>).
                |#include <gtest/gtest.h>
                |
                |#include <iostream>
+               |#include <string>
                |
                |#include "${Ros2GumboxC.supervisorGtestHeader}"
                |#include "${configsName(n)}"
@@ -986,6 +991,14 @@ object Ros2GumboxProperties {
                |  ${n}_gumbox::Options o;
                |  o.testReset = ${n}_gumbox_configs::test_reset;
                |  return o;
+               |}
+               |
+               |// the passing trials of configuration i in the test's result (gtest XML: hamr_trials_<i>), so that a property that
+               |// passes having run fewer trials than wanted (RapidCheck gave up and failOnUnsatPreconditions is off) shows there
+               |static void recordTrials(int i, const ${n}_gumbox::Configuration &c, const ${n}_gumbox::PropertyReport &r) {
+               |  ::testing::Test::RecordProperty("hamr_trials_" + std::to_string(i), c.name + ": " + std::to_string(r.rc.numSuccess) +
+               |                                  " of " + std::to_string(c.numTests) + " passing trials, " +
+               |                                  hamr::rc_compat::kindName(r.rc.kind));
                |}
                |
                |TEST(${n}_gumbox, initialize) {
