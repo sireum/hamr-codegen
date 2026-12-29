@@ -390,12 +390,14 @@ object GclResolverUtil {
               args = args)
 
         // an element that is an array or a record can be indexed or selected further:
-        // x(i)(j), x(i).f(j), x(i).f
+        // x(i)(j), x(i).f(j), x(i).f; a scalar element keeps its type for a conversion,
+        // x(i).toS16 --> conversions.S8.toS16(x(i))
         currType = None()
         if (!constructingArray) {
           a.baseType match {
             case e: ArrayType => currType = Some(e)
             case e: RecordType => currType = Some(e)
+            case e: BaseType => currType = Some(e)
             case _ =>
           }
         }
@@ -445,6 +447,10 @@ object GclResolverUtil {
   override def pre_langastExpSelect(o: Exp.Select): irMTransformer.PreResult[Exp] = {
     assert(o.receiverOpt.nonEmpty)
 
+    // the selection is on its receiver's type only: an earlier operand's type must not reach it, e.g.
+    // in (x(0) >= s8"0") && (u8"0".toZ >= 0) the S8 left by x(0) would make the literal's toZ a conversion
+    // from S8 (a literal's selection keeps no type and stays as it is)
+    currType = None()
     val receiver = irMTransformer.transformOption(o.receiverOpt, transform_langastExp _)
 
     currType match {

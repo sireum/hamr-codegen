@@ -1180,6 +1180,15 @@ Part A design:
   `Base_Types::Float_64`
   (`GumboRustPlugin` ~366). This is an independent one-line fix. After it, check whether
   float-typed invariants (`GumboTest/data-invariants`) need anything beyond the lint error.
+- **O14 (P3, 2026-12-29). Explicit `this` in GUMBO before type checking.** `ArrayIndexRewriter`
+  (`GclResolverUtil`) runs before the Slang type checker and has no `Exp.This` case: a raw `this.a(0)` gets no
+  index helper and no field type. The rewriter our step 9 had handled it; the rebase took upstream's rewriter,
+  which resolves bare invariant fields through the `AadlData` context instead. No producer in this checkout
+  supplies an explicit `Exp.This` there: the SysML front end rejects `this` in an invariant, with or without an
+  index ("Could not resolve 'this'"), and the type checker's own `this` receivers come after the rewriting.
+  AIR from outside this checkout (e.g. OSATE's GUMBO translator) could still contain one. If needed: a
+  `pre_langastExpThis` that clears `currType` and pushes `d.typ` for `context = Some(d: AadlData)`, with a
+  raw-AIR regression (Codex, `codex-widen-review.md`). The O5 rendering normalization is a later stage.
 
 ## 7. Plan (tentative)
 

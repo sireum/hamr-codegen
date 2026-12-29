@@ -88,9 +88,17 @@ object CRustTypePlugin {
   }
 
   @pure override def getTypeNameProvider(aadlType: AadlType): CRustTypeNameProvider = {
-    PRIVATE_typeNameProvider.get(getRepresentativeType(aadlType).name) match {
+    val t = getRepresentativeType(aadlType)
+    PRIVATE_typeNameProvider.get(t.name) match {
       case Some(tProvider) => return tProvider
-      case _ => halt(s"Infeasible: $aadlType")
+      case _ =>
+        t match {
+          // a base type has no generated definition, so it has its name whether or not the model's ports and
+          // fields use it, e.g. Integer_32 as the target of a GUMBO conversion x.toS32 in a model without one
+          case b: BaseType if !TypeUtil.isBaseTypesStringS(b.name) =>
+            return DefaultCRustTypeNameProvider(qualifiedRustNameS = ISZ(MicrokitTypeUtil.translateBaseTypeToRust(b.name)))
+          case _ => halt(s"Infeasible: $aadlType")
+        }
     }
   }
 }
