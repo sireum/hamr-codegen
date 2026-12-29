@@ -59,6 +59,11 @@ object GumboRustWitness {
                           // the types whose witness constants the literal uses, whose lemmas
                           // the type's lemma calls
                           val nestedWitnesses: ISZ[String],
+                          // the types with a witness constant of their own that the literal writes
+                          // out instead, somewhere, because a clause of this type constrains them
+                          // (Parent's child.n <= 7 gives child: Child { n: 5, .. }): the type's
+                          // lemma can't hide their D-Invs, which those values need
+                          val inlinedWitnesses: ISZ[String],
                           // plan step 5, the test generator of the type: one entry per chosen
                           // combination of the recognized clauses' alternatives, mapping a field
                           // path (dot-separated) to its constraint, with integer bounds tightened
@@ -183,6 +188,9 @@ object GumboRustWitness {
     var witnesses: HashSMap[String, Witness] = HashSMap.empty
     // the integer values that meet the relations of the type being derived (pathKey ~> value)
     var intOverrides: HashSMap[String, Z] = HashSMap.empty
+    // the types with a witness of their own that build wrote out for the type being derived
+    // (Witness.inlinedWitnesses)
+    var inlined: ISZ[String] = ISZ()
     var infeasible: Set[String] = Set.empty
 
     @pure def rep(t: AadlType): AadlType = {
@@ -736,6 +744,9 @@ object GumboRustWitness {
         if (!constrained) {
           return WRef(r.name)
         }
+        if (!ops.ISZOps(inlined).contains(r.name)) {
+          inlined = inlined :+ r.name
+        }
       }
       r match {
         case rt: RecordType =>
@@ -955,6 +966,7 @@ object GumboRustWitness {
         case Some(env) =>
           val (vals, relsHold) = meetRelations(env)
           intOverrides = vals
+          inlined = ISZ()
           val v = build(r, ISZ(), env)
           intOverrides = HashSMap.empty
           val solved = unrecognized.isEmpty && relsHold
@@ -972,6 +984,7 @@ object GumboRustWitness {
             unrecognized = reasons,
             posOpt = if (unrecognized.nonEmpty && unrecognized(0).posOpt.nonEmpty) unrecognized(0).posOpt else pos,
             nestedWitnesses = refs(v),
+            inlinedWitnesses = inlined,
             genPlans = plans,
             genRels = planRels,
             genRestricted = restricted,
@@ -990,6 +1003,7 @@ object GumboRustWitness {
           } else {
             // the search gave up, or what was recognized of a disjunction has no solution: a
             // candidate from the type's defaults
+            inlined = ISZ()
             val v = build(r, ISZ(), Env(leaves = HashSMap.empty, rels = ISZ()))
             val n = np(r)
             witnesses = witnesses + r.name ~> Witness(
@@ -1004,6 +1018,7 @@ object GumboRustWitness {
                 else ISZ(s"the search for ${r.name}'s witness gave up after $maxSteps steps"),
               posOpt = pos,
               nestedWitnesses = refs(v),
+              inlinedWitnesses = inlined,
               genPlans = plans,
               genRels = planRels,
               genRestricted = restricted,

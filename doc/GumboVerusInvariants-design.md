@@ -1297,7 +1297,8 @@ Part A design:
      array (an alias) gets `pub fn A_default() -> (r: A) ensures r == A_WITNESS` instead. `data`
      gets a Makefile (`verus`, `check`) when it has witnesses.
    - `data_inv`: `lemma_<T>_witness_inv() ensures D_Inv_<T>_spec(data::<Pkg>::<T>_WITNESS)`,
-     calling the lemmas of the witnesses its value uses and, for a candidate, the editable
+     calling the lemmas of the witnesses its value uses (after hiding their D-Invs, steps 9d and
+     the 2026-12-29 fix below) and, for a candidate, the editable
      `lemma_<T>_witness_hint` (`src/<module>/<T>.witness_hint.rs`, written once) where the
      developer adds proof help. `TypeInv.witness` records the constant; `CRustTypePlugin`'s
      finalize reports an error if a witness has no lemma.
@@ -1797,7 +1798,22 @@ Part A design:
        other than `size` is a positioned error for Microkit (SlangExpUtil had asserted); the JVM
        platform takes it. An array's witness lemma hides its element's D-Inv before calling the
        element's lemma: Z3 otherwise unfolds the element's quantifiers (rlimit exceeded on
-       `sysml-indexed`'s Rows).
+       `sysml-indexed`'s Rows). Fixed 2026-12-29: a record's lemma does the same for its fields'
+       types. A doubly quantified clause on Grid over Rows' Readings (`AllCells`, now in
+       `sysml-indexed`) left `lemma_Grid_witness_inv` with Rows' D-Inv unfolded down to Reading's
+       dozen quantified clauses: rlimit exceeded or a Z3 crash ("Got too many empty lines!"),
+       which failed every crate that depends on `data_inv`. Every nested witness's D-Inv is now
+       hidden once, before the calls, except for a type the witness also writes out
+       (`Witness.inlinedWitnesses`: a clause constrains a path into it, e.g. `sysml-witness`'s
+       Parent `third.n >= 7` gives `third: Child { n: 7, k: 2 }`), whose D-Inv no lemma gives:
+       hiding Child's there fails Parent's lemma (postcondition not satisfied). A candidate's
+       editable `<T>.witness.rs` can write out such a value too, which codegen can't see (Codex's
+       review): the hide stays (Grid's witness is a candidate), and the value's D-Inv is the
+       developer's to give through `lemma_<T>_witness_hint`'s `ensures`, where it is visible; the
+       lemma's comment lists the hidden types and the hint file says so (`sysml-witness`'s Wrapper:
+       the Verus test writes out `Child { n: 7, k: 2 }`, which fails until the hint ensures its
+       D-Inv). Still open: `data_inv_exec`'s record checkers don't hide their fields' D-Invs (they
+       verified on the probe; Codex: a robustness follow-up).
      - *Checkers.* An index is `<array>[(<i128>) as usize]`, Verus proving it in bounds from the
        guards and ranges (O6); a literal one outside the array is a positioned error (rustc would
        reject it). `size` is the array's dimension. A field of any rendered record can be selected.

@@ -37,10 +37,11 @@ import org.sireum.message.{Position, Reporter}
 // data invariants or GUMBO libraries (G5, narrowed by O10).
 //
 // Plan step 2: for every type with a D-Inv, `lemma_<T>_witness_inv` proves that `data`'s witness
-// default `<T>_WITNESS` (GumboRustWitness) satisfies it.  The lemma first calls the lemmas of the
-// witnesses the value uses (an array's hiding its element's D-Inv first) and, for a candidate
-// witness, the developer's editable `lemma_<T>_witness_hint` (in
-// `src/<module>/<T>.witness_hint.rs`, never overwritten).
+// default `<T>_WITNESS` (GumboRustWitness) satisfies it.  The lemma first hides the D-Invs of the
+// witnesses the value uses (an array's element, a record's fields; not a type the value also
+// writes out), then calls their lemmas and, for a candidate witness, the developer's editable
+// `lemma_<T>_witness_hint` (in `src/<module>/<T>.witness_hint.rs`, never overwritten), whose
+// `ensures` gives the D-Inv of a value of a hidden type that the developer writes out themselves.
 object GumboRustDataInv {
 
   val crateName: String = "data_inv"
@@ -296,20 +297,30 @@ object GumboRustDataInv {
             case _ => None()
           }
           claim(info.module, witnessLemmaName(simple), s"the witness lemma of ${t.name}", pos)
+          // The lemma needs the lemmas of the witnesses its value uses, not their D-Invs: T's own
+          // clauses hold of the witnesses' values, and the nested D-Invs come whole from the lemmas'
+          // ensures.  So each nested D-Inv is hidden, once, before the calls: unfolded, its
+          // quantifiers can send Z3 into a matching loop (an array's element, plan step 9d, as
+          // data_inv_exec's array checkers do) or exhaust it (a record's field: Grid -> Rows ->
+          // Reading's dozen quantified clauses crashed Z3, 2026-12-29).  Not when the value also
+          // writes out a value of that type (Witness.inlinedWitnesses), whose D-Inv no lemma gives.
+          // A candidate's value is the developer's to change: one they write out themselves needs
+          // its D-Inv from the hint's ensures, which the lemma's comment and the hint file say
+          var hides: ISZ[ST] = ISZ()
+          var hidden: ISZ[String] = ISZ()
           var calls: ISZ[ST] = ISZ()
           for (n <- w.nestedWitnesses) {
             infos.get(n) match {
               case Some(ni) =>
-                if (info.isArray && ni.hasDInv) {
-                  // an array's lemma needs its element's lemma, not the element's D-Inv, whose
-                  // quantifiers can send Z3 into a matching loop (plan step 9d, as data_inv_exec's
-                  // array checkers do)
-                  calls = calls :+ st"hide(${qualified(ni, dInvName(simpleName(ni)))});"
+                if (ni.hasDInv && !ops.ISZOps(w.inlinedWitnesses).contains(n) && !ops.ISZOps(hidden).contains(n)) {
+                  hidden = hidden :+ n
+                  hides = hides :+ st"hide(${qualified(ni, dInvName(simpleName(ni)))});"
                 }
                 calls = calls :+ st"${qualified(ni, witnessLemmaName(simpleName(ni)))}();"
               case _ => halt(s"Infeasible: no data_inv entry for $n, whose witness ${t.name}'s uses")
             }
           }
+          calls = hides ++ calls
           if (!w.solved) {
             claim(info.module, witnessHintName(simple), s"the witness hint of ${t.name}", pos)
             calls = calls :+ st"${witnessHintName(simple)}();"
@@ -326,8 +337,12 @@ object GumboRustDataInv {
                     |
                     |// Proof help for lemma_${simple}_witness_inv, which proves that data's candidate
                     |// witness ${w.qualifiedConstName} (in its editable ${simple}.witness.rs) satisfies
-                    |// ${dInvName(simple)}.  That lemma calls this one first: add `ensures` clauses
-                    |// and their proof here if Verus needs help.  Written once, never overwritten.
+                    |// ${dInvName(simple)}.  That lemma calls this one after the lemmas of the witness
+                    |// constants the candidate uses: add `ensures` clauses and their proof here if Verus
+                    |// needs help.  The lemma hides the D-Invs of those constants' types (its comment
+                    |// lists them), which their lemmas give for the constants only: if you write out a
+                    |// value of such a type in ${simple}.witness.rs instead, ensure its D-Inv here (it is
+                    |// visible here, so an empty body often proves it).  Written once, never overwritten.
                     |
                     |verus! {
                     |
@@ -340,8 +355,15 @@ object GumboRustDataInv {
               overwrite = F, isDatatype = T)
           }
           val body: ST = if (calls.isEmpty) st"" else st"${(calls, "\n")}"
+          val header: ST =
+            if (w.solved || hidden.isEmpty) st"// the witness default of ${info.aadlTypeName} satisfies its D-Inv"
+            else
+              st"""// the witness default of ${info.aadlTypeName} satisfies its D-Inv.  It hides the D-Invs of
+                  |// ${(hidden, ", ")}, which their lemmas give for their witness constants only: a value of
+                  |// those types that the editable ${simple}.witness.rs writes out itself needs its D-Inv from
+                  |// ${witnessHintName(simple)}'s ensures"""
           addItems(info.module, ISZ(
-            st"""// the witness default of ${info.aadlTypeName} satisfies its D-Inv
+            st"""$header
                 |pub proof fn ${witnessLemmaName(simple)}()
                 |  ensures ${dInvName(simple)}(data::${w.qualifiedConstName}),
                 |{
