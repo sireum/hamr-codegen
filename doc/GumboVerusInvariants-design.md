@@ -1899,7 +1899,8 @@ Part A design:
        quantifier as data_inv states it. Positioned errors: a quantifier in an inlined library
        body (V1), a quantified variable shadowing an enclosing one (V10: its bound would be
        captured) or named `value`, and a quantifier whose variable is in no index or library call
-       outside nested quantifiers (V12: no trigger), and a range whose bounds aren't of type `Z`
+       outside nested quantifiers (V12: the generator's rule, not Verus's; since 2026-12-31 such a
+       quantifier may get a root trigger instead, see "Nested quantifiers" below), and a range whose bounds aren't of type `Z`
        (V14; data_inv's variable is an `int`, which a machine-typed use would mistype). A helper's
        name extends the clause checker's, made unique among the module's functions (V9; e.g. a
        clause `X__q0` beside a quantified `X`). An array's checker hides its elements' D-Inv
@@ -1908,7 +1909,8 @@ Part A design:
        a machine-typed field can't bound one (`S32` - `Z`, `.toZ` rejected for Microkit). Of the
        array operations only `size`. The SysML parser drops the first
        index and the field of an unparenthesized `a#(i).b#(j)` (`SysMLAstBuilder` ~2223, hamr/sysml):
-       write `(a#(i)).b#(j)`. A quantifier needs an index or call on its own variable (V12).
+       write `(a#(i)).b#(j)`. A quantifier needs an index or call on its own variable (V12), or
+       a root trigger (below).
      - *Tests.* Models `sysml-indexed` (constant and quantified indices, `size`, `exists`, a guard
        keeping the index in bounds, an empty range, sibling binders, a nested quantifier, an index
        into an array in an array's element, a record declared before its array, guards from `|`
@@ -1928,5 +1930,66 @@ Part A design:
      of Temp).
 
 After the plan: nested data invariants in component contexts (2026-12-30), §4.7.
+
+**Nested quantifiers (2026-12-31, plan step 25).** A data invariant's quantifier whose variable
+is indexed only inside a quantifier nested in it, `(0 .. 1) -> forAll {in i; (0 .. 2) -> forAll
+{in j; rows#(i).cells#(j).v <= 50 [i32]}}`, used to be a positioned error (V12: Verus can't infer
+its trigger, and the redundant outer conjunct `rows#(i).x >= ..` was the workaround). It now gets
+a generated root trigger, the same in `data_inv` and in `data_inv_exec`'s helper contracts:
+`forall|i:int| #![trigger value.rows[i]] 0 <= i <= 1 ==> forall|j:int| ..`.
+- *Selection* (`SlangExpUtil.nestedTriggerOpt`). Only for a quantifier in a data invariant (Verus)
+  that has no trigger at its own level (`ownLevelTrigger`, today's `TriggerScan`), so every shape
+  accepted before renders as before. The candidate is the first *path* indexed last by the
+  variable itself: `this` or a field, then field selections and indices by integer literals, the
+  variable, or an enclosing quantifier's variable (in a helper's contract, the cast `(x as int)`
+  of one, which the caller names), after unwrapping the indexing type's fingerprint call. No
+  calls, no arithmetic (`temps#(i + j)` gives none), no variable of a quantifier nested in the
+  body.
+- *Where the candidate may be (term availability, D6').* The search walks boolean positions only
+  where every branch that refutes the outer `forall` (or witnesses the outer `exists`) at an index
+  evaluates them, so the candidate becomes ground there: a nested quantifier of the same kind
+  (its bounds, then its body; its variable is skolemized along with the outer one); under
+  `forall` the right operand of `implies` and `|`; under `exists` both operands of `&`; an `if`
+  whose branches give the same candidate. Anything else that is not logical is a leaf, searched
+  through comparisons, arithmetic, unary minus, field selections and indices, but not into a
+  quantifier, a logical operator, `!`, an `if` or a call. Not accepted, so still the positioned
+  error, now "has no trigger the generator supports": mixed `forall`/`exists` (also below a
+  same-kind prefix: negating the outer one leaves the candidate under the inner binder),
+  `forall` over `A & N`, `exists` over `A | N` or `A implies N`, a one-sided `if`, an inner
+  quantifier under `!` or in an antecedent, no path.
+- *Rendering.* A binder with a root trigger gets no inline trigger (R2): its trigger and body are
+  rendered with inference at its level off, so the bounds of a nested quantifier (rendered in
+  that state) don't wrap the nested quantifier in `#[trigger]`. Inside such a body, a nested
+  quantifier's inline trigger goes only on an operand that is a path indexed by that
+  quantifier's own variable (D5, `isInlineTriggerTerm`). Otherwise Verus would give
+  `#[trigger] value.rows[i].cells[0].v` to the outer binder and infer none for `j`. The check
+  resolves the index, so an array field that only shares the variable's name doesn't count. A bare
+  variable, a comparison or a `size` would not be a valid trigger: in `(size(rows#(i).cells) > j)
+  implies ..`, the trigger goes on the consequent's cell. The index may be arithmetic over the
+  variable (`cells#(j + 1)`). Verus takes arithmetic in a manual trigger, but its automatic choice
+  skips such a term, so this one needs the manual trigger. A quantifier whose variable occurs only
+  in a library call's arithmetic argument (`f(j + 1)`) gets no manual trigger, and Verus finds none
+  either. That limit predates step 25 (V12 counts library-call arguments) and applies at the top
+  level too. The operand alone decides, not the
+  inference flags of the enclosing rendering, so a checker helper that states such a nested
+  quantifier on its own picks the same operand. That helper is told it is inside a root-triggered
+  body, and its contract then matches data_inv's text.
+- *Proofs.* `data_inv`, the checkers' helpers (three levels included), components and getter
+  clients verify with only the root triggers. Existential clauses still need a ground term for
+  their witness (P-A, a separate problem): in a witness lemma the developer names a cell in the
+  hint's `ensures`, and a client constructing a value asserts one. Step 26's wrappers keep a
+  loop-prone inner type opaque at the outer type's ports, so a false client assertion about the
+  outer type's own nested clauses fails as an ordinary assertion.
+- *Tests.* `sysml-nested-quant` (every accepted shape, D5's cases: both operand orders, guards that
+  are not triggers in both orders, an inner variable named like the array field it indexes,
+  arithmetic in its index with each of `+ - * / %`; empty outer and inner ranges; three levels; a
+  loop-prone inner type), `sysml-indexed-bad` (the shapes that get none). GUMBO's ranges are inclusive; the exclusive bounds of the checkers' loop
+  invariants carry the root triggers too. DataInvariantTests: every Grid clause's text, the helpers'
+  contracts, that no inline trigger is on a bare variable or a comparison, Verus on every crate
+  and on client edits (getter facts, a false assertion within a bound, a statically proved put and
+  its failing control, a checker-guarded put), the host checkers.
+- *Later, explicit GUMBO triggers* (D7): a written trigger would replace the generated one for its
+  binder (and suppress that binder's inline triggers), with one representation and validation for
+  both crates; it would not make a clause checkable that the walk rejects.
 
 Each step gets a review round before the next (Claude implements, Codex reviews).

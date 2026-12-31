@@ -42,52 +42,11 @@ import org.sireum.message.{Position, Reporter}
 // realization, a preserved file under src/libraries/<Lib>/ (R12).  What can't be rendered as a
 // checker that is equal to the spec and safe is a positioned codegen error: signed division and
 // remainder (Verus specs divide Euclidean, Rust and Slang truncate), a subexpression that may
-// exceed i128, quantifiers (also inside an inlined body), equality of records or arrays,
+// exceed i128, quantifiers inside an inlined body or without a trigger the generator supports
+// (plan steps 9d and 25), equality of records or arrays,
 // integer-valued conditionals (whose spec rendering is ill-typed), recursive library functions,
 // calls of anything else, and anything else this translation doesn't know.
 object GumboRustDataInvExec {
-
-  // whether the variable `v` occurs in what it scans
-  @record class MentionScan(val v: String) extends org.sireum.hamr.ir.MTransformer {
-    var found: B = F
-
-    override def pre_langastExpIdent(o: SAST.Exp.Ident): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      if (o.id.value == v) {
-        found = T
-      }
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
-    }
-  }
-
-  // Whether a quantifier's variable `v` gives Verus a trigger at the quantifier's own level: it
-  // occurs in an array index or a library call's argument outside the quantifiers nested in the
-  // body it scans (plan step 9d, implementation-plan review V12: trigger inference is per
-  // quantifier, so an index inside a nested quantifier doesn't count)
-  @record class TriggerScan(val v: String) extends org.sireum.hamr.ir.MTransformer {
-    var found: B = F
-
-    override def pre_langastExpQuantRange(o: SAST.Exp.QuantRange): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp.Quant] = {
-      return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
-    }
-
-    override def pre_langastExpInvoke(o: SAST.Exp.Invoke): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
-      val isIndexOrCall: B = o.attr.resOpt match {
-        case Some(m: SAST.ResolvedInfo.Method) =>
-          (m.owner == ISZ[String]("org", "sireum") && m.id == "IS") || (m.owner.size == 2 && m.owner(1) == "GUMBO__Library")
-        case _ => F
-      }
-      if (isIndexOrCall) {
-        for (a <- o.args) {
-          val ms = MentionScan(v)
-          ms.transform_langastExp(a)
-          if (ms.found) {
-            found = T
-          }
-        }
-      }
-      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
-    }
-  }
 
   val crateName: String = "data_inv_exec"
 
@@ -254,6 +213,10 @@ object GumboRustDataInvExec {
       var guards: ISZ[(SAST.Exp, B)] = ISZ()
       // the ranges of the quantified variables in scope, as spec text
       var rangeFacts: ISZ[ST] = ISZ()
+      // whether the expression being rendered is in the body of a quantifier with a root trigger
+      // (plan step 25): its nested quantifiers' helper contracts then state them as data_inv
+      // states them there (SlangExpUtil's D5 narrowing of inline triggers)
+      var inRootTriggered: B = F
       var helperCount: Z = 0
       // while inlining a library function's body (plan step 8c, R11): its parameters' values,
       // and the functions being inlined, innermost last
@@ -659,9 +622,13 @@ object GumboRustDataInvExec {
         val e2: SAST.Exp =
           if (qvars.isEmpty) e
           else GumboRustLibraryExec.AsInt(for (q <- qvars) yield q._1).transform_langastExp(e).getOrElse(e)
-        return SlangExpUtil.rewriteExpH(
+        // the enclosing quantified variables are named so that a root trigger's path may index by
+        // their casts (plan step 25)
+        return SlangExpUtil.rewriteExpHL(
           rexp = e2, owner = comp.classifier, optComponent = Some(comp), context = SlangExpUtil.Context.datatype_invariant,
           substitutions = substitutions, inRequires = F, inEnsures = F, target = SlangExpUtil.TargetLanguage.verus,
+          alwaysOneLine = F, isTesting = F, coerceToTypeOpt = None(), enclosingQuantVars = for (q <- qvars) yield q._1,
+          inRootTriggeredBody = inRootTriggered,
           tp = tp, aadlTypes = types,
           store = SlangExpUtil.withLibraryPaths(SlangExpUtil.sysProofLibraryPaths, store),
           reporter = Reporter.create)
@@ -680,7 +647,10 @@ object GumboRustDataInvExec {
       // over the range, verified equal to the quantifier as data_inv states it.  It takes `value`
       // and the enclosing quantified variables, and requires (and keeps as loop invariants) the
       // guards and ranges that dominate the quantifier, which the body's safety may need.  Its
-      // name extends the clause checker's, made unique in the module.
+      // name extends the clause checker's, made unique in the module.  Its variable needs a
+      // trigger at the quantifier's own level, or a root trigger that SlangExpUtil.nestedTriggerOpt
+      // finds through nested quantifiers of the same kind (plan step 25); then the helpers of the
+      // quantifiers nested in it state them as inside a root-triggered body (inRootTriggered).
       @pure def quantRange(q: SAST.Exp.QuantRange): RV = {
         val pos = q.posOpt
         if (inlining.nonEmpty) {
@@ -710,10 +680,12 @@ object GumboRustDataInvExec {
           // its range would be rendered inside its own binder's scope (implementation-plan review V10)
           return fail(pos, s"a quantified variable $v that has the name of an enclosing one")
         }
-        val scan = TriggerScan(v)
-        scan.transform_langastExp(bodyExp)
-        if (!scan.found) {
-          return fail(pos, s"a quantifier whose variable $v is not an index nor a library call's argument outside the quantifiers nested in it (Verus needs a trigger)")
+        // Verus needs a trigger for v: an index or a library call's argument at the quantifier's
+        // own level (plan step 9d), or else a root trigger, the path SlangExpUtil.nestedTriggerOpt
+        // finds through nested quantifiers of the same kind, which spec(q) renders (plan step 25)
+        val rootTriggered: B = !SlangExpUtil.ownLevelTrigger(v, bodyExp)
+        if (rootTriggered && SlangExpUtil.nestedTriggerOpt(q, for (x <- qvars) yield x._1, store).isEmpty) {
+          return fail(pos, s"a quantifier whose variable $v has no trigger the generator supports (an index or a library call's argument with $v at the quantifier's own level, or an array path indexed by $v reached through nested quantifiers of the same kind)")
         }
         val enclosing = qvars
         val (savedQvars, savedGuards, savedRanges) = (qvars, guards, rangeFacts)
@@ -764,7 +736,12 @@ object GumboRustDataInvExec {
         qvars = (for (x <- enclosing) yield (x._1, x._2(text = st"${x._1}"))) :+ ((v, qv))
         guards = ISZ()
         rangeFacts = entryFacts :+ st"$loS <= $v && $v $cmp $hiS"
+        val savedInRoot = inRootTriggered
+        if (rootTriggered) {
+          inRootTriggered = T
+        }
         val body = render(bodyExp)
+        inRootTriggered = savedInRoot
         qvars = savedQvars
         guards = savedGuards
         rangeFacts = savedRanges

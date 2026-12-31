@@ -44,6 +44,344 @@ object SlangExpUtil {
 
   @strictpure def toKey(e: SAST.Exp): SymTableKey = SymTableKey(e, e.fullPosOpt)
 
+  // ---- Triggers of quantifiers in data invariants (plan steps 9d and 25) ----
+
+  // whether the variable `v` occurs in what it scans, by name: an array field called v counts too
+  // (TriggerScan keeps that since plan step 9d; D5's check is by resolution, see indexedBy)
+  @record class MentionScan(val v: String) extends org.sireum.hamr.ir.MTransformer {
+    var found: B = F
+
+    override def pre_langastExpIdent(o: SAST.Exp.Ident): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
+      if (o.id.value == v) {
+        found = T
+      }
+      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
+    }
+  }
+
+  // Whether a quantifier's variable `v` gives Verus a trigger at the quantifier's own level: it
+  // occurs in an array index or a library call's argument outside the quantifiers nested in the
+  // body it scans (plan step 9d, implementation-plan review V12: trigger inference is per
+  // quantifier, so an index inside a nested quantifier doesn't count here; such a quantifier may
+  // get a root trigger instead, see nestedTriggerOpt)
+  @record class TriggerScan(val v: String) extends org.sireum.hamr.ir.MTransformer {
+    var found: B = F
+
+    override def pre_langastExpQuantRange(o: SAST.Exp.QuantRange): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp.Quant] = {
+      return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
+    }
+
+    override def pre_langastExpInvoke(o: SAST.Exp.Invoke): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
+      val isIndexOrCall: B = o.attr.resOpt match {
+        case Some(m: SAST.ResolvedInfo.Method) =>
+          (m.owner == ISZ[String]("org", "sireum") && m.id == "IS") || (m.owner.size == 2 && m.owner(1) == "GUMBO__Library")
+        case _ => F
+      }
+      if (isIndexOrCall) {
+        for (a <- o.args) {
+          val ms = MentionScan(v)
+          ms.transform_langastExp(a)
+          if (ms.found) {
+            found = T
+          }
+        }
+      }
+      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
+    }
+  }
+
+  @pure def ownLevelTrigger(v: String, body: SAST.Exp): B = {
+    val scan = TriggerScan(v)
+    scan.transform_langastExp(body)
+    return scan.found
+  }
+
+  // whether `o` indexes an array (rather than constructing one)
+  @pure def isArrayIndex(o: SAST.Exp.Invoke): B = {
+    o.attr.resOpt match {
+      case Some(m: SAST.ResolvedInfo.Method) =>
+        return m.owner == ISZ[String]("org", "sireum") && m.id == "IS" && o.ident.id.value != "IS"
+      case _ => return F
+    }
+  }
+
+  // an index's argument without the indexing type's fingerprint call the resolver puts around it
+  @pure def unwrapIndex(e: SAST.Exp, store: Store): SAST.Exp = {
+    e match {
+      case inv: SAST.Exp.Invoke if inv.args.size == 1 && GclResolver.getIndexingTypeFingerprints(store).get(inv.ident.id.value).nonEmpty =>
+        return inv.args(0)
+      case _ => return e
+    }
+  }
+
+  // Whether an index's (unwrapped) argument `e` may appear in a root trigger's path (plan step
+  // 25, D1): an integer literal, the quantifier's variable `v`, or an enclosing quantifier's
+  // variable: a local named in `enclosing`, or the cast `(x as int)` of such an x that
+  // GumboRustLibraryExec.AsInt leaves in data_inv_exec's helper contracts.  Not a variable of a
+  // quantifier nested in the body (`inner`), whose instances are not ground where the trigger is.
+  // With `arith` (a nested quantifier's inline trigger, D5), also arithmetic over such arguments:
+  // Verus takes arithmetic in a manual trigger, though its automatic choice skips a term with it
+  @pure def pathIndexArg(e: SAST.Exp, v: String, enclosing: ISZ[String], inner: ISZ[String], arith: B): B = {
+    e match {
+      case b: SAST.Exp.Binary if arith && isArithOp(b.op) =>
+        return pathIndexArg(e = b.left, v = v, enclosing = enclosing, inner = inner, arith = arith) &&
+          pathIndexArg(e = b.right, v = v, enclosing = enclosing, inner = inner, arith = arith)
+      case u: SAST.Exp.Unary if arith && u.op == SAST.Exp.UnaryOp.Minus =>
+        return pathIndexArg(e = u.exp, v = v, enclosing = enclosing, inner = inner, arith = arith)
+      case _: SAST.Exp.LitZ => return T
+      case id: SAST.Exp.Ident =>
+        val n = id.id.value
+        id.resOpt match {
+          case Some(_: SAST.ResolvedInfo.LocalVar) =>
+            return !ops.ISZOps(inner).contains(n) && (n == v || ops.ISZOps(enclosing).contains(n))
+          case None() =>
+            for (x <- enclosing) {
+              if (n == s"($x as int)") {
+                return T
+              }
+            }
+            return F
+          case _ => return F
+        }
+      case _ => return F
+    }
+  }
+
+  // Whether `e` is a path (plan step 25, D1/R3): `this` or a field of the invariant's value,
+  // then field selections and array indices whose arguments pathIndexArg accepts (with `arith`, as
+  // for an inline trigger).  No calls (a library function's result) and no other operators
+  @pure def isTriggerPath(e: SAST.Exp, v: String, enclosing: ISZ[String], inner: ISZ[String], arith: B, store: Store): B = {
+    e match {
+      case _: SAST.Exp.This => return T
+      case id: SAST.Exp.Ident =>
+        id.resOpt match {
+          case Some(_: SAST.ResolvedInfo.Var) => return T
+          case _ => return F
+        }
+      case sel: SAST.Exp.Select =>
+        sel.resOpt match {
+          case Some(_: SAST.ResolvedInfo.Var) =>
+          case _ => return F
+        }
+        sel.receiverOpt match {
+          case Some(r) => return isTriggerPath(e = r, v = v, enclosing = enclosing, inner = inner, arith = arith, store = store)
+          case _ => return T
+        }
+      case inv: SAST.Exp.Invoke if isArrayIndex(inv) =>
+        if (inv.args.size != 1 || !pathIndexArg(e = unwrapIndex(inv.args(0), store), v = v, enclosing = enclosing, inner = inner, arith = arith)) {
+          return F
+        }
+        if (inv.ident.id.value == "apply") {
+          inv.receiverOpt match {
+            case Some(r) => return isTriggerPath(e = r, v = v, enclosing = enclosing, inner = inner, arith = arith, store = store)
+            case _ => return F
+          }
+        }
+        inv.ident.resOpt match {
+          case Some(_: SAST.ResolvedInfo.Var) =>
+          case _ => return F
+        }
+        inv.receiverOpt match {
+          case Some(r) => return isTriggerPath(e = r, v = v, enclosing = enclosing, inner = inner, arith = arith, store = store)
+          case _ => return T
+        }
+      case _ => return F
+    }
+  }
+
+  // whether `inv` is a root trigger candidate for `v`: a path whose last index is by v itself
+  @pure def isTriggerCandidate(inv: SAST.Exp.Invoke, v: String, enclosing: ISZ[String], inner: ISZ[String], store: Store): B = {
+    if (!isArrayIndex(inv) || inv.args.size != 1 || ops.ISZOps(inner).contains(v)) {
+      return F
+    }
+    unwrapIndex(inv.args(0), store) match {
+      case id: SAST.Exp.Ident if id.id.value == v =>
+        id.resOpt match {
+          case Some(_: SAST.ResolvedInfo.LocalVar) =>
+          case _ => return F
+        }
+      case _ => return F
+    }
+    return isTriggerPath(e = inv, v = v, enclosing = enclosing, inner = inner, arith = F, store = store)
+  }
+
+  // whether the index argument `e` uses the quantified variable `x`, resolved as a local (not a
+  // field or an array that only shares x's name), itself or in arithmetic
+  @pure def usesBinder(e: SAST.Exp, x: String): B = {
+    e match {
+      case id: SAST.Exp.Ident =>
+        id.resOpt match {
+          case Some(_: SAST.ResolvedInfo.LocalVar) => return id.id.value == x
+          case _ => return F
+        }
+      case b: SAST.Exp.Binary => return usesBinder(b.left, x) || usesBinder(b.right, x)
+      case u: SAST.Exp.Unary => return usesBinder(u.exp, x)
+      case _ => return F
+    }
+  }
+
+  // whether one of the path `e`'s indices uses the quantified variable `x` (usesBinder)
+  @pure def indexedBy(e: SAST.Exp, x: String, store: Store): B = {
+    e match {
+      case sel: SAST.Exp.Select =>
+        sel.receiverOpt match {
+          case Some(r) => return indexedBy(r, x, store)
+          case _ => return F
+        }
+      case inv: SAST.Exp.Invoke if isArrayIndex(inv) =>
+        if (inv.args.size == 1 && usesBinder(unwrapIndex(inv.args(0), store), x)) {
+          return T
+        }
+        inv.receiverOpt match {
+          case Some(r) => return indexedBy(r, x, store)
+          case _ => return F
+        }
+      case _ => return F
+    }
+  }
+
+  // Whether the inline trigger of a quantifier over `x` may go on the operand `e` inside the body
+  // of a quantifier with a root trigger (plan step 25, D5; implementation reviews): a path
+  // (isTriggerPath, its indices literals, x, the variables in scope, `enclosing`, and arithmetic
+  // over them) with an index that uses x.  The annotated term is then a valid trigger that names
+  // x: not a bare variable, a comparison or a `size`, and not a term with only the outer
+  // variables, which Verus would give to the outer binder, leaving none for x's quantifier.  An
+  // index like `j + 1` needs the manual trigger: Verus's automatic choice skips arithmetic
+  @pure def isInlineTriggerTerm(e: SAST.Exp, x: String, enclosing: ISZ[String], store: Store): B = {
+    return isTriggerPath(e = e, v = x, enclosing = enclosing, inner = ISZ(), arith = T, store = store) && indexedBy(e, x, store)
+  }
+
+  // the arithmetic operators an inline trigger's index may contain
+  @pure def isArithOp(op: String): B = {
+    return op == SAST.Exp.BinaryOp.Add || op == SAST.Exp.BinaryOp.Sub || op == SAST.Exp.BinaryOp.Mul ||
+      op == SAST.Exp.BinaryOp.Div || op == SAST.Exp.BinaryOp.Rem
+  }
+
+  // the operators a leaf's term search goes through: comparisons and arithmetic
+  @pure def isTermOp(op: String): B = {
+    return op == SAST.Exp.BinaryOp.Eq || op == SAST.Exp.BinaryOp.Ne || op == SAST.Exp.BinaryOp.Lt ||
+      op == SAST.Exp.BinaryOp.Le || op == SAST.Exp.BinaryOp.Gt || op == SAST.Exp.BinaryOp.Ge ||
+      op == SAST.Exp.BinaryOp.Add || op == SAST.Exp.BinaryOp.Sub || op == SAST.Exp.BinaryOp.Mul ||
+      op == SAST.Exp.BinaryOp.Div || op == SAST.Exp.BinaryOp.Rem
+  }
+
+  // A leaf's term search (plan step 25, D6'): the first candidate in evaluation order, through
+  // comparisons, arithmetic, unary minus, field selections (`size` too) and array indices
+  // (receivers, then arguments), but not into a quantifier, a logical operator, `!`, an `if` or a
+  // call
+  @pure def searchTriggerTerm(e: SAST.Exp, v: String, enclosing: ISZ[String], inner: ISZ[String], store: Store): Option[SAST.Exp] = {
+    e match {
+      case inv: SAST.Exp.Invoke if isArrayIndex(inv) =>
+        if (isTriggerCandidate(inv, v, enclosing, inner, store)) {
+          return Some(inv)
+        }
+        inv.receiverOpt match {
+          case Some(r) =>
+            val c = searchTriggerTerm(r, v, enclosing, inner, store)
+            if (c.nonEmpty) {
+              return c
+            }
+          case _ =>
+        }
+        for (a <- inv.args) {
+          val c = searchTriggerTerm(unwrapIndex(a, store), v, enclosing, inner, store)
+          if (c.nonEmpty) {
+            return c
+          }
+        }
+        return None()
+      case sel: SAST.Exp.Select =>
+        sel.receiverOpt match {
+          case Some(r) => return searchTriggerTerm(r, v, enclosing, inner, store)
+          case _ => return None()
+        }
+      case b: SAST.Exp.Binary if isTermOp(b.op) =>
+        val c = searchTriggerTerm(b.left, v, enclosing, inner, store)
+        if (c.nonEmpty) {
+          return c
+        }
+        return searchTriggerTerm(b.right, v, enclosing, inner, store)
+      case u: SAST.Exp.Unary if u.op == SAST.Exp.UnaryOp.Minus =>
+        return searchTriggerTerm(u.exp, v, enclosing, inner, store)
+      case _ => return None()
+    }
+  }
+
+  // The walk over boolean positions (plan step 25, D6'), for a quantifier of kind `isForall`
+  // over `v`: only positions where every refuting (forall) or witnessing (exists) branch of the
+  // quantifier at an index evaluates the position, so its candidate becomes ground there.  A
+  // quantifier of the same kind (its variable is skolemized along with v): its bounds, then its
+  // body; forall: the right operand of `implies` and `|`; exists: both operands of `&`; an `if`
+  // whose branches give the same candidate; anything else that is not logical is a leaf
+  @pure def walkTrigger(e: SAST.Exp, isForall: B, v: String, enclosing: ISZ[String], inner: ISZ[String], store: Store): Option[SAST.Exp] = {
+    e match {
+      case q: SAST.Exp.QuantRange =>
+        if (q.isForall != isForall || q.fun.params.size != 1 || q.fun.params(0).idOpt.isEmpty) {
+          return None()
+        }
+        val b = q.fun.params(0).idOpt.get.value
+        if (b == v) {
+          return None()
+        }
+        // its bounds are outside its binder
+        val lo = searchTriggerTerm(q.lo, v, enclosing, inner, store)
+        if (lo.nonEmpty) {
+          return lo
+        }
+        val hi = searchTriggerTerm(q.hi, v, enclosing, inner, store)
+        if (hi.nonEmpty) {
+          return hi
+        }
+        q.fun.exp match {
+          case se: SAST.Stmt.Expr => return walkTrigger(se.exp, isForall, v, enclosing, inner :+ b, store)
+          case _ => return None()
+        }
+      case _: SAST.Exp.Quant => return None()
+      case b: SAST.Exp.Binary =>
+        val op = b.op
+        val isAnd: B = op == SAST.Exp.BinaryOp.And || op == SAST.Exp.BinaryOp.CondAnd
+        val isOr: B = op == SAST.Exp.BinaryOp.Or || op == SAST.Exp.BinaryOp.CondOr
+        val isImply: B = op == SAST.Exp.BinaryOp.Imply || op == SAST.Exp.BinaryOp.CondImply
+        if (isForall && (isImply || isOr)) {
+          return walkTrigger(b.right, isForall, v, enclosing, inner, store)
+        }
+        if (!isForall && isAnd) {
+          val l = walkTrigger(b.left, isForall, v, enclosing, inner, store)
+          if (l.nonEmpty) {
+            return l
+          }
+          return walkTrigger(b.right, isForall, v, enclosing, inner, store)
+        }
+        if (isAnd || isOr || isImply) {
+          return None()
+        }
+        return searchTriggerTerm(b, v, enclosing, inner, store)
+      case u: SAST.Exp.Unary if u.op == SAST.Exp.UnaryOp.Not => return None()
+      case i: SAST.Exp.If =>
+        val t = walkTrigger(i.thenExp, isForall, v, enclosing, inner, store)
+        val f = walkTrigger(i.elseExp, isForall, v, enclosing, inner, store)
+        if (t.nonEmpty && f.nonEmpty && t.get.prettyST.render == f.get.prettyST.render) {
+          return t
+        }
+        return None()
+      case _ => return searchTriggerTerm(e, v, enclosing, inner, store)
+    }
+  }
+
+  // The root trigger of a data invariant's quantifier `q` whose variable gives no trigger at its
+  // own level (plan step 25, D1/D6'): the first path, indexed last by q's variable, that the walk
+  // over q's body reaches; `enclosing` names the variables of the quantifiers around q
+  @pure def nestedTriggerOpt(q: SAST.Exp.QuantRange, enclosing: ISZ[String], store: Store): Option[SAST.Exp] = {
+    if (q.fun.params.size != 1 || q.fun.params(0).idOpt.isEmpty) {
+      return None()
+    }
+    val v = q.fun.params(0).idOpt.get.value
+    q.fun.exp match {
+      case se: SAST.Stmt.Expr => return walkTrigger(se.exp, q.isForall, v, enclosing, ISZ(), store)
+      case _ => return None()
+    }
+  }
+
   // How a Rust or Verus call of another GUMBO library's function is written (plan step 8,
   // GumboVerusInvariants-design.md O10).  A generator that renders inside `data_inv` or a system
   // proof puts its style into the store it passes (withLibraryPaths); everyone else gets
@@ -124,7 +462,10 @@ object SlangExpUtil {
                         aadlTypes: AadlTypes,
                         store: Store,
                         reporter: Reporter): ST = {
-    return rewriteExpHL(rexp, owner, optComponent, context, substitutions, inRequires, inEnsures, target, F, F, None(), tp, aadlTypes, store, reporter)
+    return rewriteExpHL(rexp = rexp, owner = owner, optComponent = optComponent, context = context,
+      substitutions = substitutions, inRequires = inRequires, inEnsures = inEnsures, target = target,
+      alwaysOneLine = F, isTesting = F, coerceToTypeOpt = None(), enclosingQuantVars = ISZ(), inRootTriggeredBody = F,
+      tp = tp, aadlTypes = aadlTypes, store = store, reporter = reporter)
   }
 
   // Like rewriteExp, but coerces the top-level result back to `coerceToType` when Verus would
@@ -146,7 +487,10 @@ object SlangExpUtil {
                              aadlTypes: AadlTypes,
                              store: Store,
                              reporter: Reporter): ST = {
-    return rewriteExpHL(rexp, owner, optComponent, context, Map.empty, inRequires, inEnsures, target, F, F, Some(coerceToType), tp, aadlTypes, store, reporter)
+    return rewriteExpHL(rexp = rexp, owner = owner, optComponent = optComponent, context = context,
+      substitutions = Map.empty, inRequires = inRequires, inEnsures = inEnsures, target = target,
+      alwaysOneLine = F, isTesting = F, coerceToTypeOpt = Some(coerceToType), enclosingQuantVars = ISZ(), inRootTriggeredBody = F,
+      tp = tp, aadlTypes = aadlTypes, store = store, reporter = reporter)
   }
 
   @pure def rewriteExpHL(rexp: Exp,
@@ -168,6 +512,15 @@ object SlangExpUtil {
                          // machine type (return-expression coercion); see castExpToType
                          coerceToTypeOpt: Option[SAST.Typed],
 
+                         // the variables of the quantifiers around `rexp` that are not quantified in
+                         // it, e.g. a data_inv_exec helper's parameters, which its contracts name as
+                         // `(x as int)`: a root trigger's path may index by them (plan step 25)
+                         enclosingQuantVars: ISZ[String],
+                         // whether `rexp` is (part of) the body of a quantifier with a root trigger
+                         // that is rendered separately, e.g. in a data_inv_exec helper's contract:
+                         // its quantifiers then infer inline triggers as they do there (D5)
+                         inRootTriggeredBody: B,
+
                          tp: CRustTypeProvider,
                          aadlTypes: AadlTypes,
                          store: Store,
@@ -177,6 +530,11 @@ object SlangExpUtil {
     var expressionContainsQuantifier: B = F
     var quantifierUsedInIndexingExpr: B = F
     var appliedTrigger: B = F
+    // inside the body of a quantifier with a root trigger (plan step 25, D5): a nested
+    // quantifier's inline trigger then goes only on a path indexed by that quantifier's own
+    // variable (isInlineTriggerTerm), else Verus may give it to the outer binder and find none for
+    // the nested one
+    var underRootTrigger: B = inRootTriggeredBody
     // Tracks concrete binder values while expanding C2PO quantifiers.
     var c2poQuantifierValues: Map[String, Z] = Map.empty
     var c2poQuantifierCount: Z = 0
@@ -188,8 +546,25 @@ object SlangExpUtil {
     @strictpure def postState(id: String): ST =
       if (target == TargetLanguage.verus && inEnsures) st"final($id)" else st"$id"
 
-    @pure def applyTrigger(rewrittenExp: ST, posOpt: Option[Position]): ST = {
-      if (target == TargetLanguage.verus && !appliedTrigger && expressionContainsQuantifier && quantifierUsedInIndexingExpr) {
+    // whether the operand `e` may carry the innermost quantifier's inline trigger in a body with a
+    // root trigger (plan step 25, D5): a path indexed by that quantifier's own variable
+    @pure def isInnermostTriggerTerm(e: Exp): B = {
+      quantifiers.peek match {
+        case Some(x) => return isInlineTriggerTerm(e, x, quantifiers.elements ++ enclosingQuantVars, store)
+        case _ => return F
+      }
+    }
+
+    // In a body with a root trigger (D5) the operand alone decides, not the flags its rendering set:
+    // those also count the outer variables, and an earlier operand's index; a data_inv_exec
+    // helper's contract names its enclosing variables as casts, which set no flags, and must still
+    // get the same triggers as data_inv
+    @pure def applyTrigger(rewrittenExp: ST, operand: Exp, posOpt: Option[Position]): ST = {
+      val annotate: B =
+        if (target != TargetLanguage.verus || appliedTrigger) F
+        else if (underRootTrigger) isInnermostTriggerTerm(operand)
+        else expressionContainsQuantifier && quantifierUsedInIndexingExpr
+      if (annotate) {
         expressionContainsQuantifier = F
         quantifierUsedInIndexingExpr = F
         appliedTrigger = T
@@ -398,9 +773,9 @@ object SlangExpUtil {
 
           return BinaryPrettyST(
             slangParentOp = exp.op, parentPos = exp.posOpt,
-            left = applyTrigger(nestedRewriteExp(exp.left, sep), exp.left.posOpt), leftSlangOp = leftOpOpt, isLeftIf = exp.left.isInstanceOf[Exp.If],
+            left = applyTrigger(nestedRewriteExp(exp.left, sep), exp.left, exp.left.posOpt), leftSlangOp = leftOpOpt, isLeftIf = exp.left.isInstanceOf[Exp.If],
             leftEndsWithQuant = endsWithVerusQuant(exp.left), leftPos = leftPosOpt,
-            right = applyTrigger(nestedRewriteExp(exp.right, sep), exp.right.posOpt), rightSlangOp = rightOpOpt, isRightIf = exp.right.isInstanceOf[Exp.If], rightPos = rightPosOpt)
+            right = applyTrigger(nestedRewriteExp(exp.right, sep), exp.right, exp.right.posOpt), rightSlangOp = rightOpOpt, isRightIf = exp.right.isInstanceOf[Exp.If], rightPos = rightPosOpt)
 
         case exp: Exp.Invoke =>
           if (target == TargetLanguage.C && exp.ident.id.value == "get" &&
@@ -753,17 +1128,43 @@ object SlangExpUtil {
           val lo = nestedRewriteExp(exp.lo, None())
           val hi = nestedRewriteExp(exp.hi, None())
 
+          // A data invariant's quantifier whose variable gives no trigger at its own level gets a
+          // root trigger, the path nestedTriggerOpt finds through the quantifiers nested in it
+          // (plan step 25, D2/D3).  Every other quantifier renders as before.
+          val rootTriggerOpt: Option[SAST.Exp] =
+            if (target == TargetLanguage.verus && context == Context.datatype_invariant && !ownLevelTrigger(param, bodyExp))
+              nestedTriggerOpt(exp, quantifiers.elements ++ enclosingQuantVars, store)
+            else None()
+
           // Trigger inference is per quantifier: each quantifier's body gets its own
           // trigger, and the enclosing expression's inference state is restored after it.
           val (savedContainsQuantifier, savedUsedInIndexingExpr, savedAppliedTrigger) =
             (expressionContainsQuantifier, quantifierUsedInIndexingExpr, appliedTrigger)
-          expressionContainsQuantifier = F
-          quantifierUsedInIndexingExpr = F
-          appliedTrigger = F
+          val savedUnderRootTrigger = underRootTrigger
 
           quantifiers = quantifiers.push(param)
+          // With a root trigger, the binder gets no inline trigger (R2): its trigger and its body
+          // are rendered with inference at this level off (applyTrigger and both flag setters
+          // check appliedTrigger), also for the bounds of a quantifier nested in the body, which
+          // are rendered in this state; a nested quantifier's body infers its own as before.
+          var rootTriggerST: Option[ST] = None()
+          rootTriggerOpt match {
+            case Some(t) =>
+              expressionContainsQuantifier = F
+              quantifierUsedInIndexingExpr = F
+              appliedTrigger = T
+              rootTriggerST = Some(nestedRewriteExp(t, None()))
+            case _ =>
+          }
+          expressionContainsQuantifier = F
+          quantifierUsedInIndexingExpr = F
+          appliedTrigger = rootTriggerOpt.nonEmpty
+          if (rootTriggerOpt.nonEmpty) {
+            underRootTrigger = T
+          }
           val body = nestedRewriteExp(bodyExp, None())
           quantifiers = quantifiers.pop.get._2
+          underRootTrigger = savedUnderRootTrigger
 
           expressionContainsQuantifier = savedContainsQuantifier
           quantifierUsedInIndexingExpr = savedUsedInIndexingExpr
@@ -788,7 +1189,11 @@ object SlangExpUtil {
               case _ => F
             }
 
-            return st"$quantType|$param:int| $range $op ${if (parenBody) st"($body)" else body}"
+            val rootTrigger: ST = rootTriggerST match {
+              case Some(t) => st" #![trigger $t]"
+              case _ => st""
+            }
+            return st"$quantType|$param:int|$rootTrigger $range $op ${if (parenBody) st"($body)" else body}"
           } else if (target == TargetLanguage.rust) {
             return st"""($lo..${if (exp.hiExact) "=" else ""}$hi).${if(exp.isForall) "all" else "any"}(|${param}| $body)"""
           } else {
