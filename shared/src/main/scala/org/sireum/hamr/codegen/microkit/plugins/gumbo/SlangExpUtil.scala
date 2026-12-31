@@ -382,6 +382,226 @@ object SlangExpUtil {
     }
   }
 
+  // ---- A call as a quantifier's trigger (plan step 28, option Z) ----
+  //
+  // A quantified variable (a Z, `int` in Verus) reaches a GUMBO function only through a conversion
+  // (`j.toS32`, `(j + 1).toS32`), which renders as a cast; Verus's automatic trigger choice skips a
+  // term with a cast or arithmetic, so such a quantifier had no trigger.  It gets the first such call
+  // as its root trigger when it has no manual trigger yet (Z1, rewriteExpHL), no term of its own level
+  // that Verus would choose (Z2, exposesBinder) and a call whose arguments may be in a trigger (Z3)
+
+  // the resolved locals that `e` mentions (Z1: the quantifiers an inline trigger's term names)
+  @record class LocalVarScan() extends org.sireum.hamr.ir.MTransformer {
+    var names: ISZ[String] = ISZ()
+
+    override def pre_langastExpIdent(o: SAST.Exp.Ident): org.sireum.hamr.ir.MTransformer.PreResult[SAST.Exp] = {
+      o.resOpt match {
+        case Some(_: SAST.ResolvedInfo.LocalVar) => names = names :+ o.id.value
+        case _ =>
+      }
+      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
+    }
+  }
+
+  @pure def localVarsOf(e: SAST.Exp): ISZ[String] = {
+    val scan = LocalVarScan()
+    scan.transform_langastExp(e)
+    return scan.names
+  }
+
+  // whether `e` uses the quantified variable `x`, resolved as a local: itself, in arithmetic, or in a
+  // conversion (Z3).  Unlike usesBinder (an index's argument), it looks through conversions
+  @pure def usesBinderZ(e: SAST.Exp, x: String): B = {
+    e match {
+      case id: SAST.Exp.Ident =>
+        id.resOpt match {
+          case Some(_: SAST.ResolvedInfo.LocalVar) => return id.id.value == x
+          case _ => return F
+        }
+      case b: SAST.Exp.Binary => return usesBinderZ(b.left, x) || usesBinderZ(b.right, x)
+      case u: SAST.Exp.Unary => return usesBinderZ(u.exp, x)
+      case inv: SAST.Exp.Invoke if isUnitConversionOperation(inv) => return inv.args.size == 1 && usesBinderZ(inv.args(0), x)
+      case _ => return F
+    }
+  }
+
+  // Whether the quantified variable `v` occurs at its quantifier's own level in a term Verus's
+  // automatic choice would take (Z2): inside an argument of a call or an index (`inArg`) with no
+  // arithmetic operator or conversion between the innermost such argument's root and it.  A
+  // conversion is not a call here: it renders as a cast, which Verus's choice skips, as it skips
+  // arithmetic.  Own level: the bodies of the quantifiers nested in `e` are skipped, their bounds are
+  // not.  A node the scan doesn't know counts as such an occurrence if it mentions v at all
+  @pure def exposesBinder(e: SAST.Exp, v: String, inArg: B): B = {
+    e match {
+      case id: SAST.Exp.Ident =>
+        id.resOpt match {
+          case Some(_: SAST.ResolvedInfo.LocalVar) => return inArg && id.id.value == v
+          case _ => return F
+        }
+      case b: SAST.Exp.Binary =>
+        val inOperand: B = inArg && !isArithOp(b.op)
+        return exposesBinder(b.left, v, inOperand) || exposesBinder(b.right, v, inOperand)
+      case u: SAST.Exp.Unary => return exposesBinder(u.exp, v, inArg && u.op != SAST.Exp.UnaryOp.Minus)
+      case inv: SAST.Exp.Invoke if isUnitConversionOperation(inv) =>
+        for (a <- inv.args) {
+          if (exposesBinder(a, v, F)) {
+            return T
+          }
+        }
+        return F
+      case inv: SAST.Exp.Invoke =>
+        inv.receiverOpt match {
+          case Some(r) =>
+            if (exposesBinder(r, v, inArg)) {
+              return T
+            }
+          case _ =>
+        }
+        for (a <- inv.args) {
+          if (exposesBinder(a, v, T)) {
+            return T
+          }
+        }
+        return F
+      case sel: SAST.Exp.Select =>
+        sel.receiverOpt match {
+          case Some(r) => return exposesBinder(r, v, inArg)
+          case _ => return F
+        }
+      case i: SAST.Exp.If =>
+        return exposesBinder(i.cond, v, inArg) || exposesBinder(i.thenExp, v, inArg) || exposesBinder(i.elseExp, v, inArg)
+      case q: SAST.Exp.QuantRange => return exposesBinder(q.lo, v, inArg) || exposesBinder(q.hi, v, inArg)
+      case _: SAST.Exp.LitZ => return F
+      case _: SAST.Exp.LitB => return F
+      case si: SAST.Exp.StringInterpolate if si.args.isEmpty => return F
+      case _ =>
+        val ms = MentionScan(v)
+        ms.transform_langastExp(e)
+        return ms.found
+    }
+  }
+
+  // whether a call of `inv` is a GUMBO function's (a library's, or the subclause's of the component
+  // `ownerOpt`): Verus renders it as a spec function call, which may be a trigger
+  @pure def isGumboFunctionCall(inv: SAST.Exp.Invoke, ownerOpt: Option[IdPath]): B = {
+    inv.attr.resOpt match {
+      case Some(m: SAST.ResolvedInfo.Method) =>
+        if (m.owner.size == 2 && m.owner(1) == "GUMBO__Library") {
+          return T
+        }
+        ownerOpt match {
+          case Some(owner) => return m.owner == owner
+          case _ => return F
+        }
+      case _ => return F
+    }
+  }
+
+  // Whether the argument `e` of a call may be in its trigger (Z3): integer literals, `v`, the
+  // variables of the enclosing quantifiers (`enclosing`, also as the `(x as int)` casts in a
+  // data_inv_exec helper's contract), a function's own parameters (`allowParams`, in a library or
+  // subclause function), arithmetic and conversions to a machine type over these, and, in a data
+  // invariant (`inDataInv`), paths from the value (isTriggerPath).  Elsewhere a path renders as
+  // `self.x`, `old(self).x` or a port's substitution, so it is not taken
+  @pure def isCallTriggerArg(e: SAST.Exp, v: String, enclosing: ISZ[String], allowParams: B, inDataInv: B, store: Store): B = {
+    e match {
+      case _: SAST.Exp.LitZ => return T
+      case si: SAST.Exp.StringInterpolate => return si.args.isEmpty
+      case id: SAST.Exp.Ident =>
+        id.resOpt match {
+          case Some(_: SAST.ResolvedInfo.LocalVar) =>
+            return id.id.value == v || ops.ISZOps(enclosing).contains(id.id.value) || allowParams
+          case None() =>
+            for (x <- enclosing) {
+              if (id.id.value == s"($x as int)") {
+                return T
+              }
+            }
+            return F
+          case _ => return inDataInv && isTriggerPath(e = e, v = v, enclosing = enclosing, inner = ISZ(), arith = T, store = store)
+        }
+      case b: SAST.Exp.Binary if isArithOp(b.op) =>
+        return isCallTriggerArg(e = b.left, v = v, enclosing = enclosing, allowParams = allowParams, inDataInv = inDataInv, store = store) &&
+          isCallTriggerArg(e = b.right, v = v, enclosing = enclosing, allowParams = allowParams, inDataInv = inDataInv, store = store)
+      case u: SAST.Exp.Unary if u.op == SAST.Exp.UnaryOp.Minus =>
+        return isCallTriggerArg(e = u.exp, v = v, enclosing = enclosing, allowParams = allowParams, inDataInv = inDataInv, store = store)
+      case inv: SAST.Exp.Invoke if isUnitConversionOperation(inv) =>
+        if (inv.args.size != 1) {
+          return F
+        }
+        inv.typedOpt match {
+          case Some(t: SAST.Typed.Name) if t.ids == ISZ[String]("org", "sireum", "Z") => return F
+          case _ =>
+        }
+        return isCallTriggerArg(e = inv.args(0), v = v, enclosing = enclosing, allowParams = allowParams, inDataInv = inDataInv, store = store)
+      case _ => return inDataInv && isTriggerPath(e = e, v = v, enclosing = enclosing, inner = ISZ(), arith = T, store = store)
+    }
+  }
+
+  // The first call at a quantifier's own level, in source order (receivers before arguments), that
+  // Z3 takes as the trigger of `v`: a GUMBO function call with an argument that uses v (usesBinderZ)
+  // and only arguments isCallTriggerArg accepts.  Own level as in exposesBinder
+  @pure def callTriggerSearch(e: SAST.Exp, v: String, enclosing: ISZ[String], ownerOpt: Option[IdPath], allowParams: B,
+                              inDataInv: B, store: Store): Option[SAST.Exp.Invoke] = {
+    @pure def search(x: SAST.Exp): Option[SAST.Exp.Invoke] = {
+      return callTriggerSearch(e = x, v = v, enclosing = enclosing, ownerOpt = ownerOpt, allowParams = allowParams,
+        inDataInv = inDataInv, store = store)
+    }
+    @pure def first(xs: ISZ[SAST.Exp]): Option[SAST.Exp.Invoke] = {
+      for (x <- xs) {
+        val c = search(x)
+        if (c.nonEmpty) {
+          return c
+        }
+      }
+      return None()
+    }
+    e match {
+      case inv: SAST.Exp.Invoke =>
+        if (isGumboFunctionCall(inv, ownerOpt)) {
+          var usesV: B = F
+          var safe: B = T
+          for (a <- inv.args) {
+            if (usesBinderZ(a, v)) {
+              usesV = T
+            }
+            if (!isCallTriggerArg(e = a, v = v, enclosing = enclosing, allowParams = allowParams, inDataInv = inDataInv, store = store)) {
+              safe = F
+            }
+          }
+          if (usesV && safe) {
+            return Some(inv)
+          }
+        }
+        val receivers: ISZ[SAST.Exp] = inv.receiverOpt match {
+          case Some(r) => ISZ(r)
+          case _ => ISZ()
+        }
+        return first(receivers ++ inv.args)
+      case b: SAST.Exp.Binary => return first(ISZ(b.left, b.right))
+      case u: SAST.Exp.Unary => return search(u.exp)
+      case sel: SAST.Exp.Select =>
+        sel.receiverOpt match {
+          case Some(r) => return search(r)
+          case _ => return None()
+        }
+      case i: SAST.Exp.If => return first(ISZ(i.cond, i.thenExp, i.elseExp))
+      case q: SAST.Exp.QuantRange => return first(ISZ(q.lo, q.hi))
+      case _ => return None()
+    }
+  }
+
+  // The call that becomes the root trigger of a quantifier over `v` with body `body` (Z2 and Z3), if
+  // any; rewriteExpHL checks Z1 (no manual trigger for v yet) before it asks
+  @pure def callTriggerOpt(v: String, body: SAST.Exp, enclosing: ISZ[String], ownerOpt: Option[IdPath], allowParams: B,
+                           inDataInv: B, store: Store): Option[SAST.Exp.Invoke] = {
+    if (exposesBinder(body, v, F)) {
+      return None()
+    }
+    return callTriggerSearch(e = body, v = v, enclosing = enclosing, ownerOpt = ownerOpt, allowParams = allowParams,
+      inDataInv = inDataInv, store = store)
+  }
+
   // How a Rust or Verus call of another GUMBO library's function is written (plan step 8,
   // GumboVerusInvariants-design.md O10).  A generator that renders inside `data_inv` or a system
   // proof puts its style into the store it passes (withLibraryPaths); everyone else gets
@@ -535,6 +755,10 @@ object SlangExpUtil {
     // variable (isInlineTriggerTerm), else Verus may give it to the outer binder and find none for
     // the nested one
     var underRootTrigger: B = inRootTriggeredBody
+    // the quantified variables that each inline trigger placed so far names (plan step 28, Z1): Verus
+    // gives an inline trigger to the innermost quantifier whose variable it mentions, so a quantifier
+    // over v has a manual trigger if one placed while its body was rendered mentions v
+    var annotatedVars: ISZ[String] = ISZ()
     // Tracks concrete binder values while expanding C2PO quantifiers.
     var c2poQuantifierValues: Map[String, Z] = Map.empty
     var c2poQuantifierCount: Z = 0
@@ -558,7 +782,8 @@ object SlangExpUtil {
     // In a body with a root trigger (D5) the operand alone decides, not the flags its rendering set:
     // those also count the outer variables, and an earlier operand's index; a data_inv_exec
     // helper's contract names its enclosing variables as casts, which set no flags, and must still
-    // get the same triggers as data_inv
+    // get the same triggers as data_inv.  An annotation records the quantified variables its operand
+    // names (annotatedVars, plan step 28)
     @pure def applyTrigger(rewrittenExp: ST, operand: Exp, posOpt: Option[Position]): ST = {
       val annotate: B =
         if (target != TargetLanguage.verus || appliedTrigger) F
@@ -568,6 +793,11 @@ object SlangExpUtil {
         expressionContainsQuantifier = F
         quantifierUsedInIndexingExpr = F
         appliedTrigger = T
+        for (x <- localVarsOf(operand)) {
+          if (ops.ISZOps(quantifiers.elements).contains(x)) {
+            annotatedVars = annotatedVars :+ x
+          }
+        }
 
         reporter.info(posOpt = posOpt, kind = MicrokitCodegen.toolName, message = s"Inferred trigger for '${rewrittenExp.render}'")
 
@@ -1130,7 +1360,8 @@ object SlangExpUtil {
 
           // A data invariant's quantifier whose variable gives no trigger at its own level gets a
           // root trigger, the path nestedTriggerOpt finds through the quantifiers nested in it
-          // (plan step 25, D2/D3).  Every other quantifier renders as before.
+          // (plan step 25, D2/D3).  Any other quantifier may get a call as its root trigger after
+          // its body is rendered (plan step 28, below).
           val rootTriggerOpt: Option[SAST.Exp] =
             if (target == TargetLanguage.verus && context == Context.datatype_invariant && !ownLevelTrigger(param, bodyExp))
               nestedTriggerOpt(exp, quantifiers.elements ++ enclosingQuantVars, store)
@@ -1162,7 +1393,39 @@ object SlangExpUtil {
           if (rootTriggerOpt.nonEmpty) {
             underRootTrigger = T
           }
+          val annotatedStart: Z = annotatedVars.size
           val body = nestedRewriteExp(bodyExp, None())
+          // A call as the root trigger (plan step 28, option Z): when no trigger is the binder's yet
+          // (Z1: no root trigger, and no inline one placed in its body, at any depth, names it), the
+          // first call callTriggerOpt finds (Z2, Z3), rendered as the body renders it, inference off
+          if (target == TargetLanguage.verus && rootTriggerOpt.isEmpty) {
+            var named: B = F
+            for (k <- annotatedStart until annotatedVars.size) {
+              if (annotatedVars(k) == param) {
+                named = T
+              }
+            }
+            val ownerOpt: Option[IdPath] = optComponent match {
+              case Some(c) => Some(c.classifier)
+              case _ => None()
+            }
+            val callOpt: Option[SAST.Exp.Invoke] =
+              if (named) None()
+              else callTriggerOpt(v = param, body = bodyExp, enclosing = quantifiers.elements ++ enclosingQuantVars,
+                ownerOpt = ownerOpt, allowParams = context == Context.library_function || context == Context.subclause_function,
+                inDataInv = context == Context.datatype_invariant, store = store)
+            callOpt match {
+              case Some(call) =>
+                expressionContainsQuantifier = F
+                quantifierUsedInIndexingExpr = F
+                appliedTrigger = T
+                val callST = nestedRewriteExp(call, None())
+                reporter.info(posOpt = call.posOpt, kind = MicrokitCodegen.toolName, message = s"Inferred trigger for '${callST.render}'")
+                // parenthesized: Verus reads `#![trigger ::Lib::f(..)]` as the path `trigger::Lib::f`
+                rootTriggerST = Some(st"($callST)")
+              case _ =>
+            }
+          }
           quantifiers = quantifiers.pop.get._2
           underRootTrigger = savedUnderRootTrigger
 

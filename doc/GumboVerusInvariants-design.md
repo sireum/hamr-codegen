@@ -1967,10 +1967,12 @@ a generated root trigger, the same in `data_inv` and in `data_inv_exec`'s helper
   variable, a comparison or a `size` would not be a valid trigger: in `(size(rows#(i).cells) > j)
   implies ..`, the trigger goes on the consequent's cell. The index may be arithmetic over the
   variable (`cells#(j + 1)`). Verus takes arithmetic in a manual trigger, but its automatic choice
-  skips such a term, so this one needs the manual trigger. A quantifier whose variable occurs only
-  in a library call's arithmetic argument (`f(j + 1)`) gets no manual trigger, and Verus finds none
-  either. That limit predates step 25 (V12 counts library-call arguments) and applies at the top
-  level too. The operand alone decides, not the
+  skips such a term, so this one needs the manual trigger. A quantifier whose variable reaches a
+  GUMBO library or subclause function call only through a conversion or arithmetic
+  (`f((j + 1).toS32)`) gets the call as its root trigger (plan step 28, "Calls as triggers" below). A
+  call whose arguments use the variable only inside an index (`Lib::f(rows#(j + 1))` as a data
+  invariant's whole body, or under `!` or an `if`) still gets none: no inline trigger (it is not an
+  operand) and no call trigger, and Verus finds none. The operand alone decides, not the
   inference flags of the enclosing rendering, so a checker helper that states such a nested
   quantifier on its own picks the same operand. That helper is told it is inside a root-triggered
   body, and its contract then matches data_inv's text.
@@ -1991,5 +1993,45 @@ a generated root trigger, the same in `data_inv` and in `data_inv_exec`'s helper
 - *Later, explicit GUMBO triggers* (D7): a written trigger would replace the generated one for its
   binder (and suppress that binder's inline triggers), with one representation and validation for
   both crates; it would not make a clause checkable that the walk rejects.
+
+**Calls as triggers (2026-12-31, plan step 28).** A quantified variable is a Z (`int` in Verus). In a
+Microkit model it reaches a GUMBO function only through a conversion: a machine-typed parameter can't take
+it, and an unbounded `Integer` parameter is rejected for Microkit. The conversion renders as a cast, `f_spec(((j + 1) as i32))`, and Verus's automatic
+trigger choice skips a term with a cast, as it skips one with arithmetic, so such a quantifier had no trigger
+("could not automatically infer triggers"), even for a plain `j.toS32`. One library function body like that
+made the whole `data_inv` crate fail. Data invariants can't have the shape (their checker rejects a conversion
+of a Z); thread contracts, integration constraints and library and subclause function bodies can.
+
+- *Rule* (`SlangExpUtil`, the QuantRange case of `rewriteExpHL` and `callTriggerOpt`). A Verus quantifier
+  over `v` gets `#![trigger (<call>)]` when (Z1) it has no root trigger and no inline trigger placed while its
+  body was rendered, at any depth, names `v` (Verus gives an inline trigger to the innermost quantifier whose
+  variable it names, so one in v's body that names only an outer variable is that variable's); (Z2) at its own
+  level (its body without the bodies of nested quantifiers, their bounds included) every occurrence of `v`
+  inside a call's or an index's argument lies under arithmetic or a conversion, so Verus has no term of its own
+  (an index `a#(j)`, or a plain argument of any call, keeps today's rendering); and (Z3) a GUMBO library or
+  subclause function call at that level has an argument that uses `v` (through conversions too) and only
+  arguments that may be in a trigger: integer literals, `v`, the enclosing quantifiers' variables, a function's
+  own parameters, arithmetic and conversions to a machine type over these, and, in a data invariant only, paths
+  from the value. The first such call in source order is the trigger, rendered as the body renders it.
+- *Rendering.* The trigger is parenthesized: Verus reads `#![trigger ::CallLib::f(..)]` as the path
+  `trigger::CallLib::f`. Z fires only where today's output has no manual trigger for `v` and no term Verus would
+  choose, so everything Verus accepted before renders as before.
+- *Limits.* A quantifier whose variable occurs, at its own level, only inside the bodies of nested quantifiers
+  (`forall i; forall j; f((i + j).toS32)` in a thread contract: `j` gets the call, `i` nothing; step 25's root
+  triggers are for data invariants); an argument outside Z3's list (an `if`, a comparison, a nested call, an
+  enum or Boolean literal), although Verus would take some of these; a path in a thread contract (it renders as
+  `self.x`, `old(self).x` or a port's substitution) or from a function's parameter; a call of a function other
+  than a library's or the thread's own; a call whose arguments use the variable only inside an index. A library function with such a quantifier gets no verified exec version, as before. Found while
+  testing, outside this step: a library's conversions of a Z (`(j + 1).toS32`) resolve only if the library
+  also indexes an array somewhere ("'toS32' is not a member of type 'Z'" otherwise).
+- *Tests.* `sysml-call-trigger`: a library's function bodies (one with the function's parameter in the trigger),
+  a producer's guarantees (every arithmetic operator, unary minus, a plain conversion, two calls, an operand, a
+  guard, a subclause function, a call inside a call's argument, an enclosing variable in the inner quantifier's
+  trigger, siblings), a consumer's assumes (exists, an empty range, a spec function a client relies on) and
+  controls that keep today's rendering (an index by the variable, an inline trigger that names it, Verus's own
+  term outside any operand, same-named siblings of which the first keeps its inline trigger, an inline trigger
+  that names only the outer variable), integration constraints with a port substitution, and a limits thread. DataInvariantTests: every clause's text; Verus on the library and both threads; a client that
+  proves a fact through the call trigger and a false one that fails as an assertion; the limits thread still
+  fails trigger inference.
 
 Each step gets a review round before the next (Claude implements, Codex reviews).
