@@ -22,7 +22,8 @@ import org.sireum.message.Reporter
 // functions in a dedicated `sys_proof` crate. The generated code structure follows
 // VerusProofSketch.md in the hamr-system-reasoning-prototype repo: a flat
 // `SystemState` struct, copied component contracts, system assertion spec fns,
-// write frames, and one empty-body `proof fn` per VC.
+// write frames, and one empty-body `proof fn` per VC (its body reveals the opaque nested D-Invs
+// its premises reach, if any: plan step 26).
 object VerusVCSerializer {
 
   val toolName: String = "VerusVCSerializer"
@@ -636,7 +637,10 @@ object VerusVCSerializer {
 
   // A SystemState field whose type has a data invariant.
   @datatype class DInvField(val field: StateField,
-                            val info: GumboRustDataInv.TypeInv)
+                            val info: GumboRustDataInv.TypeInv,
+                            // reveal(..) of the opaque wrappers this field's D-Inv reaches (plan step 26),
+                            // for a VC that has it as a premise
+                            val reveals: ISZ[ST])
 
   // One thread's data invariants over the SystemState fields it reads and writes.
   @datatype class ComponentDInv(val componentPath: IdPath,
@@ -676,6 +680,22 @@ object VerusVCSerializer {
     return st"${GumboRustDInvContracts.path(df.info, fnName)}($arg)"
   }
 
+  // the reveals a VC with these D-Inv premises needs, each once
+  @pure def revealsOf(dfs: ISZ[DInvField]): ISZ[ST] = {
+    var seen: ISZ[String] = ISZ()
+    var ret: ISZ[ST] = ISZ()
+    for (df <- dfs) {
+      for (r <- df.reveals) {
+        val k = r.render
+        if (!ops.ISZOps(seen).contains(k)) {
+          seen = seen :+ k
+          ret = ret :+ r
+        }
+      }
+    }
+    return ret
+  }
+
   // dInvApply on the field of SystemState `stName`
   @strictpure def dInvCall(df: DInvField, stName: String): ST = dInvApply(df, s"$stName.${df.field.fieldName}")
 
@@ -694,7 +714,7 @@ object VerusVCSerializer {
     for (f <- ssm.fields) {
       GumboRustDInvContracts.dInvOf(f.aadlType, tp, store) match {
         case Some(info) =>
-          val df = DInvField(field = f, info = info)
+          val df = DInvField(field = f, info = info, reveals = GumboRustDInvContracts.revealNested(ISZ(f.aadlType), tp, store))
           fields = fields :+ df
           byField = byField + f.fieldName ~> df
         case _ =>
@@ -1508,21 +1528,30 @@ object VerusVCSerializer {
                           fnName: String,
                           paramsDecl: String,
                           requiresClauses: ISZ[ST],
-                          ensuresClauses: ISZ[ST]): ST = {
+                          ensuresClauses: ISZ[ST],
+                          // reveal(..) of the opaque wrappers the premises' D-Invs reach (plan step 26):
+                          // a VC that needs a nested clause sees it as before the wrappers
+                          reveals: ISZ[ST]): ST = {
     val ens: ISZ[ST] = if (ensuresClauses.isEmpty) ISZ(st"true /* no assertions at out-places */") else ensuresClauses
+    val proofBody: ST =
+      if (reveals.isEmpty) st"{}"
+      else
+        st"""{
+            |  ${(reveals, "\n")}
+            |}"""
     val body: ST =
       if (requiresClauses.isEmpty)
         st"""pub proof fn $fnName($paramsDecl)
             |  ensures
             |    ${(ens, ",\n")},
-            |{}"""
+            |$proofBody"""
       else
         st"""pub proof fn $fnName($paramsDecl)
             |  requires
             |    ${(requiresClauses, ",\n")},
             |  ensures
             |    ${(ens, ",\n")},
-            |{}"""
+            |$proofBody"""
     return st"""$doc
                |$body"""
   }
@@ -1531,7 +1560,8 @@ object VerusVCSerializer {
     st"${(for (p <- placeIds) yield p.name, ", ")}"
 
   // Serializes one property's sequential VCs (Init-State, Pre-Assert, Next-Assert
-  // task/skip, Post-Pre) to empty-body proof fns; Verus checks
+  // task/skip, Post-Pre) to empty-body proof fns (but for the reveals of opaque nested D-Invs,
+  // plan step 26); Verus checks
   // `requires ==> ensures` via SMT. Premises/conclusions are reconstructed from
   // the same model elements the generator used (same iteration order), keyed by
   // `VC.source`; independence VCs (NonBlocking/Preservation/Commutativity) are
@@ -1594,6 +1624,9 @@ object VerusVCSerializer {
     var initFns: ISZ[ST] = ISZ()
     var seqFns: ISZ[ST] = ISZ()
     var postPreFns: ISZ[ST] = ISZ()
+    // whether a VC of the file reveals opaque nested D-Invs, for its header (plan step 26)
+    var initRevealed: B = F
+    var seqRevealed: B = F
 
     for (i <- z"0" until vcs.size) {
       val vc = vcs(i)
@@ -1615,12 +1648,15 @@ object VerusVCSerializer {
           }
           val ens = assertCalls(ISZ(nextRel.startPlace), assertByPlace, "st")
           val initDInvNote: String = if (dInv.fields.nonEmpty) " + data invariants" else ""
+          val initReveals = revealsOf(dInv.fields)
+          initRevealed = initRevealed || initReveals.nonEmpty
           initFns = initFns :+ renderProofFn(
             doc = st"/** VC[$i]: Init-State -- all initialize + integration guarantees$initDInvNote |- ${nextRel.startPlace.name} */",
             fnName = "vc_init_state",
             paramsDecl = "st: SystemState",
             requiresClauses = req,
-            ensuresClauses = ens)
+            ensuresClauses = ens,
+            reveals = initReveals)
 
         case VCKind.PreAssert =>
           val transIdx = vc.source.transitionIdx.get
@@ -1670,7 +1706,8 @@ object VerusVCSerializer {
             fnName = s"vc_pre_assert_${occurrenceOf(t, transIdx)}",
             paramsDecl = "st: SystemState",
             requiresClauses = assertCalls(t.inPlaces, assertByPlace, "st"),
-            ensuresClauses = ens)
+            ensuresClauses = ens,
+            reveals = ISZ())
 
         case VCKind.NextAssertTask =>
           val transIdx = vc.source.transitionIdx.get
@@ -1692,6 +1729,7 @@ object VerusVCSerializer {
           var hasIntegrationGuarantee: B = F
           var hasIntegrationAssume: B = F
           var hasDInv: B = F
+          var taskDInv: ISZ[DInvField] = ISZ()
           if (coversTransition(t)) {
             contractsByPath.get(compPath) match {
               case Some(cc) =>
@@ -1726,6 +1764,8 @@ object VerusVCSerializer {
                   req = req :+ dInvCall(df, "post")
                 }
                 hasDInv = cd.assumes.nonEmpty || cd.guarantees.nonEmpty
+                taskDInv = cd.assumes ++ cd.guarantees
+                seqRevealed = seqRevealed || revealsOf(taskDInv).nonEmpty
               case _ =>
             }
           }
@@ -1766,7 +1806,8 @@ object VerusVCSerializer {
             fnName = s"vc_next_assert_task_${occurrenceOf(t, transIdx)}",
             paramsDecl = "pre: SystemState, post: SystemState",
             requiresClauses = req,
-            ensuresClauses = assertCalls(t.outPlaces, assertByPlace, "post"))
+            ensuresClauses = assertCalls(t.outPlaces, assertByPlace, "post"),
+            reveals = revealsOf(taskDInv))
 
         case VCKind.NextAssertSkip =>
           val transIdx = vc.source.transitionIdx.get
@@ -1776,7 +1817,8 @@ object VerusVCSerializer {
             fnName = s"vc_next_assert_skip_t$transIdx",
             paramsDecl = "st: SystemState",
             requiresClauses = assertCalls(t.inPlaces, assertByPlace, "st"),
-            ensuresClauses = assertCalls(t.outPlaces, assertByPlace, "st"))
+            ensuresClauses = assertCalls(t.outPlaces, assertByPlace, "st"),
+            reveals = ISZ())
 
         case VCKind.PostPre =>
           postPreFns = postPreFns :+ renderProofFn(
@@ -1784,19 +1826,21 @@ object VerusVCSerializer {
             fnName = "vc_post_pre",
             paramsDecl = "st: SystemState",
             requiresClauses = assertCalls(ISZ(nextRel.endPlace), assertByPlace, "st"),
-            ensuresClauses = assertCalls(ISZ(nextRel.startPlace), assertByPlace, "st"))
+            ensuresClauses = assertCalls(ISZ(nextRel.startPlace), assertByPlace, "st"),
+            reveals = ISZ())
 
         case _ => // NonBlocking / Preservation / Commutativity are serialized separately
       }
     }
 
     return SequentialVCFns(
-      vcInitRs = vcFile(s"Property $propertyId -- Init-State VC: the initial state (all initialize + integration guarantees) satisfies the START assertion.", propertyId, initFns),
-      vcSequentialRs = vcFile(s"Property $propertyId -- Pre-Assert and Next-Assert VCs for every schema transition.", propertyId, seqFns),
-      vcPostPreRs = vcFile(s"Property $propertyId -- Post-Pre VC: the END assertion implies the START assertion across hyperperiod boundaries.", propertyId, postPreFns))
+      vcInitRs = vcFile(desc = s"Property $propertyId -- Init-State VC: the initial state (all initialize + integration guarantees) satisfies the START assertion.", propertyId = propertyId, fns = initFns, revealed = initRevealed),
+      vcSequentialRs = vcFile(desc = s"Property $propertyId -- Pre-Assert and Next-Assert VCs for every schema transition.", propertyId = propertyId, fns = seqFns, revealed = seqRevealed),
+      vcPostPreRs = vcFile(desc = s"Property $propertyId -- Post-Pre VC: the END assertion implies the START assertion across hyperperiod boundaries.", propertyId = propertyId, fns = postPreFns, revealed = F))
   }
 
-  // Renders src/vc_integration.rs: one empty-body proof fn per IntegrationVC.
+  // Renders src/vc_integration.rs: one empty-body proof fn per IntegrationVC (but for the reveals
+  // of opaque nested D-Invs, plan step 26).
   // A connection carries a single value, so the proof fn takes one `wire`
   // parameter (the connection's data type) and states
   //   [sender's I-Guar(wire) ==>] receiver's I-Assm(wire)
@@ -1819,6 +1863,8 @@ object VerusVCSerializer {
       return compAliasRev.getOrElse(path, symbolTable.getThreadById(path).identifier)
     }
     var usedNames: Set[String] = Set.empty
+    // whether a VC reveals opaque nested D-Invs, for the file's header (plan step 26)
+    var integrationRevealed: B = F
     def uniqueName(base: String): String = {
       var cand = base
       var n: Z = 1
@@ -1842,6 +1888,7 @@ object VerusVCSerializer {
         case Some(df) => ISZ(dInvApply(df, "wire"))
         case _ => ISZ()
       }
+      integrationRevealed = integrationRevealed || revealsOf(dInvOpt.toIS).nonEmpty
       val requiresClauses: ISZ[ST] = ivc.srcGuaranteeId match {
         case Some(gid) => dInvRequires :+ st"$srcMod::integration_spec_${gid}_guarantee(wire)"
         case _ => dInvRequires
@@ -1861,7 +1908,8 @@ object VerusVCSerializer {
         fnName = uniqueName(s"vc_integration_${srcMod}_${ivc.srcPort.identifier}_to_${dstMod}_${ivc.dstPort.identifier}"),
         paramsDecl = st"wire: $wireType".render,
         requiresClauses = requiresClauses,
-        ensuresClauses = ISZ(st"$dstMod::integration_spec_${ivc.dstAssumeId}_assume(wire)"))
+        ensuresClauses = ISZ(st"$dstMod::integration_spec_${ivc.dstAssumeId}_assume(wire)"),
+        reveals = revealsOf(dInvOpt.toIS))
     }
     val docHeader =
       st"""//! Integration-constraint VCs, one per connected port pair whose
@@ -1887,8 +1935,7 @@ object VerusVCSerializer {
       st"""${CommentTemplate.doNotEditComment_slash}
           |
           |$docHeader
-          |//! Each proof fn has an empty body: Verus discharges `requires ==> ensures`
-          |//! via SMT; add proof hints in the body if a VC does not discharge.
+          |${bodyNote(integrationRevealed)}
           |
           |#![allow(non_snake_case)]
           |#![allow(unused_variables)]
@@ -1907,13 +1954,26 @@ object VerusVCSerializer {
           |""")
   }
 
-  @pure def vcFile(desc: String, propertyId: String, fns: ISZ[ST]): ST = {
+  // The generated VC files' note on the proof fns' bodies: empty, or (plan step 26) only the
+  // reveals of the opaque nested D-Invs their premises reach
+  @pure def bodyNote(revealed: B): ST = {
+    if (revealed) {
+      return (
+        st"""//! Each proof fn's body is empty or only reveals the opaque nested D-Invs (data_inv's
+            |//! D_Inv_Nested_*) its premises reach: Verus discharges `requires ==> ensures` via SMT; add
+            |//! proof hints in the body if a VC does not discharge.""")
+    }
+    return (
+      st"""//! Each proof fn has an empty body: Verus discharges `requires ==> ensures`
+          |//! via SMT; add proof hints in the body if a VC does not discharge.""")
+  }
+
+  @pure def vcFile(desc: String, propertyId: String, fns: ISZ[ST], revealed: B): ST = {
     return (
       st"""${CommentTemplate.doNotEditComment_slash}
           |
           |//! $desc
-          |//! Each proof fn has an empty body: Verus discharges `requires ==> ensures`
-          |//! via SMT; add proof hints in the body if a VC does not discharge.
+          |${bodyNote(revealed)}
           |
           |#![allow(non_snake_case)]
           |#![allow(unused_variables)]
@@ -2186,7 +2246,8 @@ object VerusVCSerializer {
             fnName = uniqueName(s"vc_pre_assertions_preservation_${firingAlias}_$otherLabel", i),
             paramsDecl = "pre: SystemState, post: SystemState",
             requiresClauses = req,
-            ensuresClauses = assertCalls(other.inPlaces, assertByPlace, "post"))
+            ensuresClauses = assertCalls(other.inPlaces, assertByPlace, "post"),
+            reveals = ISZ())
 
         case VCKind.Preservation =>
           val pair = vc.source.mhipPairOpt.get
@@ -2208,7 +2269,8 @@ object VerusVCSerializer {
             fnName = uniqueName(s"vc_post_assertions_preservation_${firingAlias}_$otherLabel", i),
             paramsDecl = "pre: SystemState, post: SystemState",
             requiresClauses = req,
-            ensuresClauses = assertCalls(other.outPlaces, assertByPlace, "post"))
+            ensuresClauses = assertCalls(other.outPlaces, assertByPlace, "post"),
+            reveals = ISZ())
 
         case _ => // sequential VCs are serialized by genSequentialVCs; Commutativity by genCommutativityVCs
       }
@@ -2311,7 +2373,8 @@ object VerusVCSerializer {
                     fnName = uniqueName(s"vc_commutativity_${a1.componentAlias}_${a2.componentAlias}", i),
                     paramsDecl = "st: SystemState, mid_a: SystemState, post_a: SystemState, mid_b: SystemState, post_b: SystemState",
                     requiresClauses = req,
-                    ensuresClauses = ISZ(st"post_a == post_b"))
+                    ensuresClauses = ISZ(st"post_a == post_b"),
+                    reveals = ISZ())
                 case _ =>
                   reporter.error(None(), toolName,
                     s"Missing action abstraction for Commutativity VC[$i]")

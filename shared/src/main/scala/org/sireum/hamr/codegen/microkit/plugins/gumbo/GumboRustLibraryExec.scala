@@ -34,7 +34,9 @@ import org.sireum.message.{Position, Reporter}
 // generated helper that loops over the range; the helper takes every variable in scope, and
 // requires (and keeps as a loop invariant) the function's `requires` plus the guards and
 // enclosing ranges that dominate the quantifier (R9).  Unbounded integers (sizes, indices,
-// quantified variables) are computed in i128.
+// quantified variables) are computed in i128.  The function and its helpers reveal the opaque
+// wrappers its parameters' and result's D-Invs reach (plan step 26), so a nested part's D-Inv is
+// there as before.
 //
 // A GUMBO spec method's function delegates to the developer's `f__developer_gumbox`, which
 // ensures `res == f__developer_verus(..)`, the definition of `f_spec`.
@@ -277,6 +279,7 @@ object GumboRustLibraryExec {
 
     // the signature
     var params: ISZ[(String, String)] = ISZ() // (name, Rust type)
+    var paramTypes: ISZ[AadlType] = ISZ()
     var requires: ISZ[ST] = ISZ()
     for (p <- m.sig.params) {
       aadlTypeOf(p.tipe) match {
@@ -286,6 +289,7 @@ object GumboRustLibraryExec {
             return notRendered(s"its parameter ${p.id.value} is ${k.what}", p.id.attr.posOpt)
           }
           params = params :+ ((p.id.value, tp.getTypeNameProvider(at).qualifiedRustName))
+          paramTypes = paramTypes :+ at
           GumboRustDInvContracts.dInvOf(at, tp, store) match {
             case Some(info) => requires = requires :+ GumboRustDInvContracts.combined(info, p.id.value, s"parameter ${p.id.value}").prettyST
             case _ =>
@@ -309,6 +313,21 @@ object GumboRustLibraryExec {
       resName = s"${resName}_"
     }
     var ensures: ISZ[ST] = ISZ(st"$resName == ${fnName}_spec(${(paramNames, ", ")})")
+    // The parameters' and the result's D-Invs state a loop-prone part through its opaque wrapper
+    // (plan step 26); the function and its helpers reveal those wrappers, so their proofs (a
+    // nested argument's D-Inv, an index or division a nested clause makes safe, the result's
+    // D-Inv) see the D-Invs as before the wrappers
+    val reveals: ISZ[ST] = GumboRustDInvContracts.revealNested(paramTypes :+ retType, tp, store)
+    @pure def withReveals(first: ST): ST = {
+      if (reveals.isEmpty) {
+        return first
+      }
+      return (
+        st"""proof {
+            |  ${(reveals, "\n")}
+            |}
+            |$first""")
+    }
     GumboRustDInvContracts.dInvOf(retType, tp, store) match {
       case Some(info) =>
         for (e <- GumboRustDInvContracts.split(info, resName, "result", T, store)) {
@@ -328,7 +347,7 @@ object GumboRustLibraryExec {
                  |  ensures
                  |    ${(ensures, ",\n")},
                  |{
-                 |  $body
+                 |  ${withReveals(body)}
                  |}"""
     }
 
@@ -718,11 +737,17 @@ object GumboRustLibraryExec {
           val factInvs: Option[ST] =
             if (entryFacts.isEmpty) None()
             else Some(st"${(entryFacts, ",\n")},")
+          val start: ST = withReveals(st"let $loName: i128 = ${lo.text};")
           val sig: ST = st"fn $name(${(for (s <- scope) yield st"${s._1}: ${s._2}", ", ")}) -> ($rName: bool)$req"
           val bodyCheck: ST = if (q.isForall) st"!${body.text}" else body.text
           val found: String = if (q.isForall) "false" else "true"
           val notFound: String = if (q.isForall) "true" else "false"
           val partialInv: ST = if (q.isForall) partial else st"!($partial)"
+          // the loop body sees only its invariants, so it reveals the wrappers again
+          val check: ST = withReveals(
+            st"""if $bodyCheck {
+                |  return $found;
+                |}""")
           val helper: ST =
             if (q.hiExact)
               // an inclusive range ends at its last value, without incrementing past it (which
@@ -732,7 +757,7 @@ object GumboRustLibraryExec {
                   |  ensures
                   |    $rName == ($whole),
                   |{
-                  |  let $loName: i128 = ${lo.text};
+                  |  $start
                   |  let $hiName: i128 = ${hi.text};
                   |  if $loName > $hiName {
                   |    return $notFound;
@@ -748,9 +773,7 @@ object GumboRustLibraryExec {
                   |      $partialInv,
                   |    decreases $hiName - $loopVar,
                   |  {
-                  |    if $bodyCheck {
-                  |      return $found;
-                  |    }
+                  |    $check
                   |    if $loopVar == $hiName {
                   |      return $notFound;
                   |    }
@@ -763,7 +786,7 @@ object GumboRustLibraryExec {
                   |  ensures
                   |    $rName == ($whole),
                   |{
-                  |  let $loName: i128 = ${lo.text};
+                  |  $start
                   |  let $hiName: i128 = ${hi.text};
                   |  let mut $loopVar: i128 = $loName;
                   |  while $loopVar < $hiName
@@ -776,9 +799,7 @@ object GumboRustLibraryExec {
                   |      $partialInv,
                   |    decreases $hiName - $loopVar,
                   |  {
-                  |    if $bodyCheck {
-                  |      return $found;
-                  |    }
+                  |    $check
                   |    $loopVar = $loopVar + 1i128;
                   |  }
                   |  $notFound

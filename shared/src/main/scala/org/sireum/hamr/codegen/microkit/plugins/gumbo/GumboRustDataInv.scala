@@ -42,6 +42,15 @@ import org.sireum.message.{Position, Reporter}
 // writes out), then calls their lemmas and, for a candidate witness, the developer's editable
 // `lemma_<T>_witness_hint` (in `src/<module>/<T>.witness_hint.rs`, never overwritten), whose
 // `ensures` gives the D-Inv of a value of a hidden type that the developer writes out themselves.
+//
+// Plan step 26: where another type's D-Inv contains a *loop-prone* type N (one whose D-Inv has a
+// GUMBO quantifier, in its own clauses, a library function they call, or a type it contains), it
+// refers to N through `D_Inv_Nested_<N>_spec`, an opaque wrapper of `D_Inv_<N>_spec`, so a
+// component that assumes the outer D-Inv doesn't unfold N's quantified clauses (together they can
+// make matching loops: a wrong assertion ran into the rlimit after 9 minutes).  `D_Inv_<N>_spec`
+// stays open, for N's own ports.  `lemma_D_Inv_Nested_<N>_elim`/`_intro`/`_eq` cross the wrapper
+// for one value, `lemma_<N>_witness_nested` gives it for N's witness.  They are generated only for
+// an N some D-Inv contains.
 object GumboRustDataInv {
 
   val crateName: String = "data_inv"
@@ -68,6 +77,10 @@ object GumboRustDataInv {
                           val isArray: B,
                           // whether D_Inv_<T>_spec (and D_Inv_Guard_<T>_spec) exist
                           val hasDInv: B,
+                          // whether T's D-Inv has a GUMBO quantifier (its own clauses, the library
+                          // functions they call, the types it contains): another type's D-Inv then
+                          // refers to it through D_Inv_Nested_<T>_spec (plan step 26)
+                          val loopProne: B,
                           // data's witness default (qualified, e.g. Isolette_Data_Model::Temp_i_WITNESS),
                           // proved by lemma_<T>_witness_inv; set iff hasDInv
                           val witness: Option[String])
@@ -87,6 +100,66 @@ object GumboRustDataInv {
   @strictpure def witnessLemmaName(simpleTypeName: String): String = s"lemma_${simpleTypeName}_witness_inv"
 
   @strictpure def witnessHintName(simpleTypeName: String): String = s"lemma_${simpleTypeName}_witness_hint"
+
+  // the opaque wrapper of a loop-prone type's D-Inv, and its lemmas (plan step 26)
+  @strictpure def nestedDInvName(simpleTypeName: String): String = s"D_Inv_Nested_${simpleTypeName}_spec"
+
+  @strictpure def nestedElimName(simpleTypeName: String): String = s"lemma_D_Inv_Nested_${simpleTypeName}_elim"
+
+  @strictpure def nestedIntroName(simpleTypeName: String): String = s"lemma_D_Inv_Nested_${simpleTypeName}_intro"
+
+  @strictpure def nestedEqName(simpleTypeName: String): String = s"lemma_D_Inv_Nested_${simpleTypeName}_eq"
+
+  @strictpure def witnessNestedName(simpleTypeName: String): String = s"lemma_${simpleTypeName}_witness_nested"
+
+  // How another type's D-Inv (and the split contracts, which must state the same atoms) refers to
+  // the D-Inv of a type it contains: the opaque wrapper when that type is loop-prone
+  @strictpure def containedDInvName(info: TypeInv, simpleTypeName: String): String =
+    if (info.loopProne) nestedDInvName(simpleTypeName) else dInvName(simpleTypeName)
+
+  // Whether an expression has a GUMBO quantifier, also in the bodies of the GUMBO library functions
+  // it calls, transitively (plan step 26).  A call of a library `spec` function counts as one: the
+  // developer realizes it in Verus, where its quantifiers aren't visible to codegen.
+  @record class QuantScan(val libraryMethods: HashSMap[String, org.sireum.hamr.ir.GclMethod]) extends org.sireum.hamr.ir.MTransformer {
+    var found: B = F
+    var visited: ISZ[String] = ISZ()
+
+    override def pre_langastExpQuantType(o: org.sireum.lang.ast.Exp.QuantType): org.sireum.hamr.ir.MTransformer.PreResult[org.sireum.lang.ast.Exp.Quant] = {
+      found = T
+      return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
+    }
+
+    override def pre_langastExpQuantRange(o: org.sireum.lang.ast.Exp.QuantRange): org.sireum.hamr.ir.MTransformer.PreResult[org.sireum.lang.ast.Exp.Quant] = {
+      found = T
+      return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
+    }
+
+    override def pre_langastExpQuantEach(o: org.sireum.lang.ast.Exp.QuantEach): org.sireum.hamr.ir.MTransformer.PreResult[org.sireum.lang.ast.Exp.Quant] = {
+      found = T
+      return org.sireum.hamr.ir.MTransformer.PreResult(F, MNone())
+    }
+
+    override def pre_langastExpInvoke(o: org.sireum.lang.ast.Exp.Invoke): org.sireum.hamr.ir.MTransformer.PreResult[org.sireum.lang.ast.Exp] = {
+      o.attr.resOpt match {
+        case Some(mi: org.sireum.lang.ast.ResolvedInfo.Method) if mi.owner.size == 2 && mi.owner(1) == "GUMBO__Library" =>
+          val k = s"${mi.owner(0)}::${mi.id}"
+          if (!ops.ISZOps(visited).contains(k)) {
+            visited = visited :+ k
+            libraryMethods.get(k) match {
+              case Some(bm: org.sireum.hamr.ir.GclBodyMethod) =>
+                bm.method.bodyOpt match {
+                  case Some(b) => transform_langastBody(b)
+                  case _ =>
+                }
+              case Some(_: org.sireum.hamr.ir.GclSpecMethod) => found = T
+              case _ =>
+            }
+          }
+        case _ =>
+      }
+      return org.sireum.hamr.ir.MTransformer.PreResult(T, MNone())
+    }
+  }
 
   // The Makefile of a spec/proof library crate (data_inv, and data when it has witness
   // defaults): `make verus` verifies `what`; `make check` builds with plain cargo (spec and proof
@@ -221,6 +294,94 @@ object GumboRustDataInv {
       return segs(segs.lastIndex)
     }
 
+    // the GUMBO library functions, keyed <Lib>::<f>, whose bodies QuantScan follows
+    var libraryMethods: HashSMap[String, org.sireum.hamr.ir.GclMethod] = HashSMap.empty
+    for (lib <- GumboRustPlugin.getGclLibraryAnnexes(symbolTable)) {
+      for (m <- lib.annex.methods) {
+        libraryMethods = libraryMethods + s"${lib.name(0)}::${m.id}" ~> m
+      }
+    }
+
+    // whether one of t's own clauses has a GUMBO quantifier (plan step 26)
+    @pure def ownQuantified(t: AadlType): B = {
+      gclInfo(t, symbolTable) match {
+        case Some(gcl) =>
+          val scan = QuantScan(libraryMethods)
+          for (inv <- gcl.annex.invariants) {
+            scan.transform_langastExp(inv.exp)
+          }
+          return scan.found
+        case _ => return F
+      }
+    }
+
+    // the types whose opaque wrapper is generated: those some other D-Inv contains
+    var nestedEmitted: ISZ[String] = ISZ()
+
+    // D_Inv_Nested_<N>_spec and its lemmas, once, in N's module, when a D-Inv first contains the
+    // loop-prone N (plan step 26)
+    @pure def emitNested(ni: TypeInv): Unit = {
+      if (ops.ISZOps(nestedEmitted).contains(ni.aadlTypeName)) {
+        return
+      }
+      nestedEmitted = nestedEmitted :+ ni.aadlTypeName
+      val simple = simpleName(ni)
+      var pos: Option[Position] = None()
+      types.typeMap.get(ni.aadlTypeName) match {
+        case Some(nt) if nt.container.nonEmpty => pos = nt.container.get.identifier.pos
+        case _ =>
+      }
+      val ty = s"data::${ni.rustTypeName}"
+      claim(module = ni.module, fnName = nestedDInvName(simple), what = s"the opaque nested D-Inv of ${ni.aadlTypeName}", posOpt = pos)
+      claim(module = ni.module, fnName = nestedElimName(simple), what = s"the nested D-Inv elimination lemma of ${ni.aadlTypeName}", posOpt = pos)
+      claim(module = ni.module, fnName = nestedIntroName(simple), what = s"the nested D-Inv introduction lemma of ${ni.aadlTypeName}", posOpt = pos)
+      claim(module = ni.module, fnName = nestedEqName(simple), what = s"the nested D-Inv equivalence lemma of ${ni.aadlTypeName}", posOpt = pos)
+      var witnessNested: ISZ[ST] = ISZ()
+      ni.witness match {
+        case Some(wc) =>
+          claim(module = ni.module, fnName = witnessNestedName(simple), what = s"the nested witness lemma of ${ni.aadlTypeName}", posOpt = pos)
+          witnessNested = ISZ(
+            st"""// the witness default of ${ni.aadlTypeName}, as the opaque nested D-Inv (its D-Inv stays out
+                |// of the caller's context)
+                |pub proof fn ${witnessNestedName(simple)}()
+                |  ensures ${nestedDInvName(simple)}(data::$wc),
+                |{
+                |  ${witnessLemmaName(simple)}();
+                |  ${nestedIntroName(simple)}(data::$wc);
+                |}""")
+        case _ =>
+      }
+      addItems(ni.module, ISZ(
+        st"""// D-Inv of ${ni.aadlTypeName} where another type's D-Inv contains it: opaque, so that a
+            |// context with the outer D-Inv doesn't unfold its quantified clauses, whose instances can
+            |// feed each other (a matching loop).  For one value, the elim lemma gives the D-Inv, the
+            |// intro lemma takes it, the eq lemma relates the two
+            |#[verifier::opaque]
+            |pub open spec fn ${nestedDInvName(simple)}(value: $ty) -> bool {
+            |  ${dInvName(simple)}(value)
+            |}
+            |
+            |pub proof fn ${nestedElimName(simple)}(value: $ty)
+            |  requires ${nestedDInvName(simple)}(value),
+            |  ensures ${dInvName(simple)}(value),
+            |{
+            |  reveal(${nestedDInvName(simple)});
+            |}
+            |
+            |pub proof fn ${nestedIntroName(simple)}(value: $ty)
+            |  requires ${dInvName(simple)}(value),
+            |  ensures ${nestedDInvName(simple)}(value),
+            |{
+            |  reveal(${nestedDInvName(simple)});
+            |}
+            |
+            |pub proof fn ${nestedEqName(simple)}(value: $ty)
+            |  ensures ${nestedDInvName(simple)}(value) == ${dInvName(simple)}(value),
+            |{
+            |  reveal(${nestedDInvName(simple)});
+            |}""") ++ witnessNested)
+    }
+
     // the predicates of t, after those of the types it contains
     @pure def process(aadlType: AadlType): TypeInv = {
       val t = tp.getRepresentativeType(aadlType)
@@ -233,33 +394,41 @@ object GumboRustDataInv {
       var info = TypeInv(
         aadlTypeName = t.name, module = module, rustTypeName = np.qualifiedRustName,
         clausePredicates = ISZ(), clauseIds = ISZ(), dInvFields = ISZ(), isArray = t.isInstanceOf[ArrayType],
-        hasDInv = F, witness = None())
+        hasDInv = F, loopProne = F, witness = None())
 
       t match {
         case r: RecordType =>
-          // contributions of the fields whose types have a D-Inv
+          // contributions of the fields whose types have a D-Inv, and the fields of a loop-prone
+          // type, whose wrapper the witness lemma introduces (plan step 26)
           var fieldConjuncts: ISZ[ST] = ISZ()
           var dInvFields: ISZ[(String, String)] = ISZ()
+          var wrapped: ISZ[(TypeInv, String)] = ISZ()
           for (f <- r.fields.entries) {
             val fi = process(f._2)
             if (fi.hasDInv) {
-              fieldConjuncts = fieldConjuncts :+ st"${qualified(fi, dInvName(simpleName(fi)))}(value.${f._1})"
+              fieldConjuncts = fieldConjuncts :+ st"${qualified(fi, containedDInvName(fi, simpleName(fi)))}(value.${f._1})"
               dInvFields = dInvFields :+ ((f._1, fi.aadlTypeName))
+              if (fi.loopProne) {
+                emitNested(fi)
+                wrapped = wrapped :+ ((fi, s".${f._1}"))
+              }
             }
           }
           val clauses = clausePredicates(t, info, r.fields.keys)
           info = info(clausePredicates = for (c <- clauses) yield c._1, clauseIds = for (c <- clauses) yield c._3,
-            dInvFields = dInvFields, hasDInv = clauses.nonEmpty || fieldConjuncts.nonEmpty)
+            dInvFields = dInvFields, hasDInv = clauses.nonEmpty || fieldConjuncts.nonEmpty,
+            loopProne = ownQuantified(t) || wrapped.nonEmpty)
           if (info.hasDInv) {
             val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
             claimAggregates(t, info)
             addItems(module, (for (c <- clauses) yield c._2) :+ dInvItems(info, ownConjuncts ++ fieldConjuncts))
-            info = witnessLemma(t, info)
+            info = witnessLemma(t, info, wrapped)
           }
 
         case a: ArrayType =>
           val bi = process(a.baseType)
           var conjuncts: ISZ[ST] = ISZ()
+          var wrapped: ISZ[(TypeInv, String)] = ISZ()
           if (bi.hasDInv) {
             if (a.dimensions.size != 1) {
               reporter.error(t.container.get.identifier.pos, MicrokitCodegen.toolName,
@@ -267,17 +436,21 @@ object GumboRustDataInv {
             } else {
               // trigger on the element, so callers get its individual clauses (Codex step 1 review)
               conjuncts = conjuncts :+
-                st"forall|i: int| 0 <= i < ${a.dimensions(0)} ==> ${qualified(bi, dInvName(simpleName(bi)))}(#[trigger] value[i])"
+                st"forall|i: int| 0 <= i < ${a.dimensions(0)} ==> ${qualified(bi, containedDInvName(bi, simpleName(bi)))}(#[trigger] value[i])"
+              if (bi.loopProne) {
+                emitNested(bi)
+                wrapped = for (k <- 0 until a.dimensions(0)) yield (bi, s"[$k]")
+              }
             }
           }
           val clauses = clausePredicates(t, info, ISZ())
           info = info(clausePredicates = for (c <- clauses) yield c._1, clauseIds = for (c <- clauses) yield c._3,
-            hasDInv = clauses.nonEmpty || conjuncts.nonEmpty)
+            hasDInv = clauses.nonEmpty || conjuncts.nonEmpty, loopProne = ownQuantified(t) || wrapped.nonEmpty)
           if (info.hasDInv) {
             val ownConjuncts: ISZ[ST] = for (c <- clauses) yield st"${qualified(info, c._1)}(value)"
             claimAggregates(t, info)
             addItems(module, (for (c <- clauses) yield c._2) :+ dInvItems(info, ownConjuncts ++ conjuncts))
-            info = witnessLemma(t, info)
+            info = witnessLemma(t, info, wrapped)
           }
 
         case _ =>
@@ -287,8 +460,10 @@ object GumboRustDataInv {
       return info
     }
 
-    // lemma_<T>_witness_inv, and for a candidate witness the editable hint it calls
-    @pure def witnessLemma(t: AadlType, info: TypeInv): TypeInv = {
+    // lemma_<T>_witness_inv, and for a candidate witness the editable hint it calls; `wrapped` are
+    // the parts of T's value (a field `.f`, an element `[k]`) of a loop-prone type, whose D-Inv T's
+    // D-Inv states through the opaque wrapper: the lemma introduces it for each, last (plan step 26)
+    @pure def witnessLemma(t: AadlType, info: TypeInv, wrapped: ISZ[(TypeInv, String)]): TypeInv = {
       witnesses.get(t.name) match {
         case Some(w) =>
           val simple = simpleName(info)
@@ -309,6 +484,11 @@ object GumboRustDataInv {
           var hides: ISZ[ST] = ISZ()
           var hidden: ISZ[String] = ISZ()
           var calls: ISZ[ST] = ISZ()
+          // the nested witness constants whose type has an opaque wrapper: their wrapper atom is
+          // introduced right after their lemmas, since a value written out around one (Top4's
+          // o: Outer2 { a: Line_WITNESS, .. }) states it through the wrapper (plan step 26)
+          var constIntros: ISZ[ST] = ISZ()
+          var called: ISZ[String] = ISZ()
           for (n <- w.nestedWitnesses) {
             infos.get(n) match {
               case Some(ni) =>
@@ -316,15 +496,73 @@ object GumboRustDataInv {
                   hidden = hidden :+ n
                   hides = hides :+ st"hide(${qualified(ni, dInvName(simpleName(ni)))});"
                 }
+                // (a constant used twice keeps its two lemma calls, as before the wrappers)
                 calls = calls :+ st"${qualified(ni, witnessLemmaName(simpleName(ni)))}();"
+                if (ni.loopProne && ops.ISZOps(nestedEmitted).contains(n) && ni.witness.nonEmpty &&
+                  !ops.ISZOps(called).contains(n)) {
+                  called = called :+ n
+                  constIntros = constIntros :+ st"${qualified(ni, nestedIntroName(simpleName(ni)))}(data::${ni.witness.get});"
+                }
               case _ => halt(s"Infeasible: no data_inv entry for $n, whose witness ${t.name}'s uses")
             }
           }
-          calls = hides ++ calls
+          calls = calls ++ constIntros
+          // A value the literal writes out of a loop-prone type N needs N's D-Inv proved here, and a
+          // value written out around it (Top3's o: Outer { a: Line { .. }, .. }) needs the wrapper
+          // atom of N's: so N's wrapper is revealed, which leaves the lemma as it was before the
+          // wrappers (those D-Invs were open, and aren't hidden either) (plan step 26)
+          var reveals: ISZ[ST] = ISZ()
+          for (n <- w.inlinedWitnesses) {
+            infos.get(n) match {
+              case Some(ni) if ni.loopProne && ops.ISZOps(nestedEmitted).contains(n) =>
+                reveals = reveals :+ st"reveal(${qualified(ni, nestedDInvName(simpleName(ni)))});"
+              case _ =>
+            }
+          }
+          // the hides first: Verus wants its `hide` headers at the start of the body
+          calls = hides ++ reveals ++ calls
           if (!w.solved) {
             claim(info.module, witnessHintName(simple), s"the witness hint of ${t.name}", pos)
             calls = calls :+ st"${witnessHintName(simple)}();"
             val hintFile = s"$simple.witness_hint.rs"
+            // only for a type with parts of a loop-prone type, so other hint files keep their text:
+            // those parts' types and the loop-prone types inside them
+            var wrappedTypes: ISZ[String] = ISZ()
+            @pure def addWrapped(at: AadlType): Unit = {
+              val rt = tp.getRepresentativeType(at)
+              val subParts: ISZ[AadlType] = rt match {
+                case r: RecordType => r.fields.values
+                case a: ArrayType => ISZ(a.baseType)
+                case _ => ISZ()
+              }
+              for (sp <- subParts) {
+                infos.get(tp.getRepresentativeType(sp).name) match {
+                  case Some(si) if si.loopProne && si.hasDInv =>
+                    if (!ops.ISZOps(wrappedTypes).contains(si.aadlTypeName)) {
+                      wrappedTypes = wrappedTypes :+ si.aadlTypeName
+                      addWrapped(sp)
+                    }
+                  case _ =>
+                }
+              }
+            }
+            addWrapped(t)
+            val hintCommon =
+              st"""// Proof help for lemma_${simple}_witness_inv, which proves that data's candidate
+                  |// witness ${w.qualifiedConstName} (in its editable ${simple}.witness.rs) satisfies
+                  |// ${dInvName(simple)}.  That lemma calls this one after the lemmas of the witness
+                  |// constants the candidate uses: add `ensures` clauses and their proof here if Verus
+                  |// needs help.  The lemma hides the D-Invs of those constants' types (its comment
+                  |// lists them), which their lemmas give for the constants only: if you write out a
+                  |// value of such a type in ${simple}.witness.rs instead, ensure its D-Inv here (it is
+                  |// visible here, so an empty body often proves it).  Written once, never overwritten."""
+            val hintComment: ST =
+              if (wrappedTypes.isEmpty) hintCommon
+              else
+                st"""$hintCommon
+                    |// Parts of a loop-prone type (${(wrappedTypes, ", ")}) are stated through their opaque
+                    |// D_Inv_Nested_<N>_spec: for such a part of a value you write out, call its
+                    |// lemma_D_Inv_Nested_<N>_intro here (lemma_<N>_witness_nested for N's witness)."""
             val existing: ISZ[String] = moduleHints.get(info.module) match {
               case Some(hs) => hs
               case _ => ISZ()
@@ -335,14 +573,7 @@ object GumboRustDataInv {
               content =
                 st"""${CommentTemplate.safeToEditComment_slash}
                     |
-                    |// Proof help for lemma_${simple}_witness_inv, which proves that data's candidate
-                    |// witness ${w.qualifiedConstName} (in its editable ${simple}.witness.rs) satisfies
-                    |// ${dInvName(simple)}.  That lemma calls this one after the lemmas of the witness
-                    |// constants the candidate uses: add `ensures` clauses and their proof here if Verus
-                    |// needs help.  The lemma hides the D-Invs of those constants' types (its comment
-                    |// lists them), which their lemmas give for the constants only: if you write out a
-                    |// value of such a type in ${simple}.witness.rs instead, ensure its D-Inv here (it is
-                    |// visible here, so an empty body often proves it).  Written once, never overwritten.
+                    |$hintComment
                     |
                     |verus! {
                     |
@@ -353,6 +584,11 @@ object GumboRustDataInv {
                     |}
                     |""",
               overwrite = F, isDatatype = T)
+          }
+          // after the nested lemmas and the hint, which give those parts' D-Invs (a hidden D-Inv
+          // still meets intro's precondition; a written-out part's D-Inv is visible)
+          for (p <- wrapped) {
+            calls = calls :+ st"${qualified(p._1, nestedIntroName(simpleName(p._1)))}(data::${w.qualifiedConstName}${p._2});"
           }
           val body: ST = if (calls.isEmpty) st"" else st"${(calls, "\n")}"
           val header: ST =
@@ -633,6 +869,36 @@ object GumboRustDataInv {
               |breaks ..`), and it is delivered all the same. Component code can read the count,
               |`get_<p>_num_dinv_failures()`. Switching `DINV_CHECKS` rebuilds the crates."""
         else testsReadme
+      // plan step 26, only where some wrapper exists (other READMEs keep their text)
+      val tail: ST =
+        if (nestedEmitted.isEmpty) testsAndReceive
+        else
+          st"""## Nested data invariants are opaque
+              |
+              |A data invariant that contains a loop-prone type (one whose invariant has a GUMBO quantifier;
+              |here ${(nestedEmitted, ", ")}) states that part through `D_Inv_Nested_<N>_spec`, an opaque wrapper of
+              |`D_Inv_<N>_spec`, so that a component that assumes the outer invariant doesn't see N's
+              |quantified clauses, which together can send Z3 into a matching loop. `D_Inv_<N>_spec` stays
+              |open, for N's own ports.
+              |
+              |- A nested fact: `lemma_D_Inv_Nested_<N>_elim(v)` gives `D_Inv_<N>_spec(v)` for that one value,
+              |  one level per call (an array, then its element). A `reveal` would unfold it for every value.
+              |- A value you build and put: guard the put with the generated checker
+              |  (`if data_inv_exec::<Pkg>::D_Inv_<T>(v) { api.put_<p>(v); }`), which may skip the put; or prove
+              |  its invariant in a small proof fn that ensures only the wrapper
+              |  (`lemma_D_Inv_Nested_<N>_intro(v)`), and call that. `lemma_<N>_witness_nested()` gives the
+              |  wrapper for N's witness. A lemma whose `ensures` is N's open invariant, called in an entry
+              |  point, brings N's clauses back into it.
+              |- `lemma_D_Inv_Nested_<N>_eq(v)` relates the two, both ways.
+              |- Where N's clauses are visible (N's own ports and parameters, after `elim`, and the generated
+              |  library functions and system proofs, which reveal the wrappers to keep the facts they had
+              |  before), a false obligation can take several minutes (the resource limit) or crash Z3
+              |  instead of failing. To find it faster, lower the limit (`make verus SMT_OPTS='--rlimit 20'`)
+              |  or remove a generated `reveal` line for a moment.
+              |- A witness hint file written before the wrappers may need `intro` calls for the parts of a
+              |  loop-prone type that its values write out.
+              |
+              |$testsAndReceive"""
       val content =
         st"""${CommentTemplate.doNotEditComment_xml}
             |
@@ -662,7 +928,7 @@ object GumboRustDataInv {
             |  crate only. `--expand-errors` expands one failure per function, and for an array it reaches
             |  the quantified element without naming its index.
             |
-            |$testsAndReceive
+            |$tail
             |"""
       resources = resources :+ ResourceUtil.createResource(s"$rootDir/README.md", content, T)
     }

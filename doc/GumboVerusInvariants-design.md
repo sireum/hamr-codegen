@@ -561,6 +561,82 @@ received value that breaks its data invariant is **counted and logged only**, an
   linter, the ledger. Codex's implementation review (atomic counters, the RUSTFLAGS make argument,
   the accessor collision, the host test through the getter) was folded in.
 
+### 4.7 Nested data invariants in component contexts (2026-12-30)
+
+**Problem.** A component's contracts state the D-Inv of a port or state type whole, and
+`D_Inv_<T>_spec` conjoins the D-Invs of T's fields and elements, recursively. In `sysml-indexed`,
+Grid -> Rows (2 x Reading) -> Reading brings Reading's dozen quantified clauses into every
+component that reads or writes a Grid. No single clause loops, but together they feed each
+other new terms (Sorted's `temps[i]` -> `temps[i + 1]`; each instance of a forall/exists clause
+makes a fresh witness `temps[j_k]`), so a goal that needs search runs away. A wrong consumer
+assertion ran to the rlimit after 9 minutes; a producer's put of a valid constructed Grid after
+9.5 minutes (with more such clauses Z3 crashed in about 100 s). A loop-free trigger for Sorted
+alone changes nothing; hiding the nested D-Inv in the component turns the wrong assertion into an
+ordinary failure in about 20 s.
+
+**Design.**
+- *Loop-prone.* A type whose D-Inv has a GUMBO quantifier: in its own clauses, in a GUMBO library
+  function they call (transitively; a library `spec` function counts, since its Verus realization
+  is the developer's), or in a type it contains. The `forall` over an array's elements that codegen
+  writes doesn't count by itself.
+- *Wrapper.* For a loop-prone N that another type's D-Inv contains (and only then, so other models'
+  output is unchanged), `data_inv` gets `#[verifier::opaque] pub open spec fn
+  D_Inv_Nested_<N>_spec(value) { D_Inv_<N>_spec(value) }` with `lemma_D_Inv_Nested_<N>_elim`
+  (wrapper -> D-Inv), `_intro` (D-Inv -> wrapper), `_eq` (both, no precondition) and
+  `lemma_<N>_witness_nested` (the wrapper for N's witness). They work on one value: no `broadcast`,
+  which would undo the opacity wherever it is in scope. A record field and an array element of type
+  N are stated through the wrapper; `D_Inv_<N>_spec` itself stays open, for N's own ports.
+- *Contracts.* The split forms (a setter's `requires`, the `ensures` of initialize and compute)
+  state a loop-prone field as the same wrapper atom, so `D_Inv_<T>_spec(v)` from a getter or a
+  checker discharges them without unfolding. Getters keep the combined form.
+- *Codegen's own proofs.* Witness lemmas keep §7 step 9d's hides, reveal the wrappers of the
+  loop-prone types their literal writes out, and call `intro` for each referenced witness constant
+  of a wrapped type (a written-out `Outer2 { a: Line_WITNESS, .. }` needs Line's atom) and, last,
+  for each wrapped part. Checkers call `eq` per wrapped field, and per element before an array's
+  element check, so `r == spec` holds both ways (a failing field or element included). Library
+  functions and their quantifier helpers (at the start and again in the loop body, which sees only
+  its invariants) reveal the wrappers their parameters' and result's D-Invs reach; the Init-State,
+  Next-Assert and integration VCs reveal those their own D-Inv premises reach. Revealing there,
+  instead of `elim` per path, keeps those generated proofs as they were before the wrappers: a nested
+  argument's D-Inv, an index or arithmetic a nested clause makes safe, a VC's nested premise.
+- *Developers.* A nested fact: `elim` per value and level (`lemma_D_Inv_Nested_Rows_elim(g.rows);
+  lemma_D_Inv_Nested_Reading_elim(g.rows[1]);`), not `reveal`. A put of a constructed value: guard
+  it with the generated checker (`if data_inv_exec::<Pkg>::D_Inv_<T>(v) { api.put_p(v) }`, which
+  may skip the put), or prove the value's D-Inv in a small proof fn that ensures only the wrapper.
+  Calling a lemma whose `ensures` is a loop-prone type's open D-Inv (its witness lemma) in an entry
+  point brings the clauses back (the outer type's witness lemma is fine: its D-Inv keeps the atom).
+  A witness hint file written before the wrappers may need `intro` calls for the parts of a
+  loop-prone type its values write out. The generated `data_inv` README says this when a wrapper
+  exists.
+
+**Limit, accepted.** Where a loop-prone type's own clauses are visible, a false obligation can take
+several minutes (the rlimit; reported at the function, not at the obligation) or crash Z3 instead
+of failing: at the type's own ports and parameters (out of scope here, as before), after `elim`,
+and in the generated library functions and VCs that reveal the wrappers. There it is not only an
+obligation that reads through the nested type: the outer type's own clauses can bring the nested
+terms in (Grid's `Corner` mentions `rows[1]`), so in `sysml-indexed` a library function
+`plusOne(gr: Grid, x) := x + 1` that can overflow ran to the rlimit (318 s), as did a false
+integration assume through Reading (228 s) and a false system property's Init-State VC (no result
+within 600 s), while the true versions verified (22 s and 107 s) and failed without the reveals.
+Exposing less doesn't help: with `elim` for row 1 only, a false library obligation still timed out,
+since one Reading's own clauses suffice. This is not a regression: by construction those proofs
+see what they saw before the wrappers. Making such failures fast is about clause sets like
+Reading's themselves (triggers of own clauses that loop, or opacity per clause), a follow-up, as is
+slicing a VC's reveals by the fields its goal connects to. A true obligation verifies as before
+(or, as before, may not: before the wrappers, the valid constructed put ran to the rlimit too).
+Tests don't assert heavy-chain false obligations in library functions or VCs (slow, and dependent
+on the seed and the Z3 version).
+
+**Tests.** `sysml-nested-dinv` (light chains: a loop-prone Line in records, arrays and three levels,
+a field written out beside one by reference, an edited candidate with a hint, Outer2/Top4, a port-only
+quantified type and a quantifier-free nested type as controls, a library with nested arguments,
+results, arithmetic made safe by a nested clause and a nested call in a quantified helper),
+`sysml-nested-vc` (a composition whose integration assume and property need nested clauses), the
+`sysml-indexed` client checks (a wrong consumer assertion fails within a bound, a nested fact
+through `elim`, the checker-guarded put, a static put through small proof fns with a failing
+control); DataInvariantTests asserts the wrappers, lemmas, contracts, checkers and reveals, and
+that models without a loop-prone nested edge are byte-identical.
+
 ## 5. Part B: integration constraints as API invariants
 
 ### 5.1 What Slang has and Verus lacks
@@ -1850,5 +1926,7 @@ Part A design:
    - **Nested types and the relational witness** (9e): covered by `sysml-witness` (Band, Parent,
      Top3), `sysml-contracts` (Band over Temp) and `DataInvariants/sysml` (Reading over an array
      of Temp).
+
+After the plan: nested data invariants in component contexts (2026-12-30), §4.7.
 
 Each step gets a review round before the next (Claude implements, Codex reviews).

@@ -1039,19 +1039,30 @@ object GumboRustDataInvExec {
               val n = at.dimensions(0)
               // The proof needs the elements' D-Inv only as a whole, so its definition is hidden: an
               // element clause whose trigger's instances make new ones (a[i] <= a[i + 1]) would
-              // otherwise send Z3 into a matching loop (plan step 9d)
+              // otherwise send Z3 into a matching loop (plan step 9d).  A loop-prone element is
+              // stated through its opaque wrapper, as the array's D-Inv states it, related to the
+              // element checker's result by the eq lemma before each check, for both the early
+              // return and the invariant (plan step 26)
+              val eiMod = s"${GumboRustDataInv.crateName}::${ei.module}"
+              val check =
+                st"""if !crate::${ei.module}::${checkerName(simpleName(ei))}(value[i]) {
+                    |  return false;
+                    |}"""
+              val step: ST =
+                if (ei.loopProne)
+                  st"""proof { $eiMod::${GumboRustDataInv.nestedEqName(simpleName(ei))}(value[i as int]); }
+                      |$check"""
+                else check
               val loop =
-                st"""hide(${GumboRustDataInv.crateName}::${ei.module}::${GumboRustDataInv.dInvName(simpleName(ei))});
+                st"""hide($eiMod::${GumboRustDataInv.dInvName(simpleName(ei))});
                     |let mut i: usize = 0;
                     |while i < $n
                     |  invariant
                     |    0 <= i <= $n,
-                    |    forall|j: int| 0 <= j < i ==> ${GumboRustDataInv.crateName}::${ei.module}::${GumboRustDataInv.dInvName(simpleName(ei))}(#[trigger] value[j]),
+                    |    forall|j: int| 0 <= j < i ==> $eiMod::${GumboRustDataInv.containedDInvName(ei, simpleName(ei))}(#[trigger] value[j]),
                     |  decreases $n - i,
                     |{
-                    |  if !crate::${ei.module}::${checkerName(simpleName(ei))}(value[i]) {
-                    |    return false;
-                    |  }
+                    |  $step
                     |  i = i + 1;
                     |}"""
               if (conjuncts.isEmpty)
@@ -1062,11 +1073,24 @@ object GumboRustDataInvExec {
                     |${(conjuncts, " && ")}"""
             case _ =>
               var cs = conjuncts
+              // a field of a loop-prone type: T's D-Inv states its opaque wrapper, which the eq lemma
+              // relates to the field checker's result, both ways, before the (short-circuit)
+              // conjunction (plan step 26)
+              var eqs: ISZ[ST] = ISZ()
               for (f <- info.dInvFields) {
                 val fi = infos.get(f._2).get
                 cs = cs :+ st"crate::${fi.module}::${checkerName(simpleName(fi))}(value.${f._1})"
+                if (fi.loopProne) {
+                  eqs = eqs :+ st"${GumboRustDataInv.crateName}::${fi.module}::${GumboRustDataInv.nestedEqName(simpleName(fi))}(value.${f._1});"
+                }
               }
-              if (cs.isEmpty) st"true" else st"${(cs, " &&\n")}"
+              val conj: ST = if (cs.isEmpty) st"true" else st"${(cs, " &&\n")}"
+              if (eqs.isEmpty) conj
+              else
+                st"""proof {
+                    |  ${(eqs, "\n")}
+                    |}
+                    |$conj"""
           }
 
           items = items :+

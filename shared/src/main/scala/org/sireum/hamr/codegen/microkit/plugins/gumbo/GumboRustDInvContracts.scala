@@ -4,7 +4,7 @@ package org.sireum.hamr.codegen.microkit.plugins.gumbo
 import org.sireum._
 import org.sireum.hamr.codegen.common.CommonUtil.Store
 import org.sireum.hamr.codegen.common.symbols._
-import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes}
+import org.sireum.hamr.codegen.common.types.{AadlType, AadlTypes, ArrayType, RecordType}
 import org.sireum.hamr.codegen.microkit.plugins.StoreUtil
 import org.sireum.hamr.codegen.microkit.plugins.gumbo.GumboRustDataInv.TypeInv
 import org.sireum.hamr.codegen.microkit.plugins.rust.apis.{ComponentApiContributions, CRustApiUtil}
@@ -21,8 +21,10 @@ import org.sireum.hamr.ir.{Direction, GclStateVar}
 //   entry-point `requires`);
 // - guarded: `D_Inv_Guard_<T>_spec(x)` for an `Option` (event data ports);
 // - split (O7), where a component proves it: one clause per own clause predicate, one combined
-//   clause per record field whose type has a D-Inv, and on `ensures` also the combined summary,
-//   which keeps callers' triggers working.  An array is one combined (quantified) clause.
+//   clause per record field whose type has a D-Inv (the field type's opaque wrapper
+//   `D_Inv_Nested_<N>_spec` when it is loop-prone, as T's D-Inv states it: plan step 26), and on
+//   `ensures` also the combined summary, which keeps callers' triggers working.  An array is one
+//   combined (quantified) clause.
 //
 // Paths are fully qualified: the app file is user-editable and its `use` lines are outside the
 // regenerated markers.
@@ -339,6 +341,51 @@ object GumboRustDInvContracts {
     }
   }
 
+  // The opaque wrappers that t's D-Inv reaches (plan step 26): the loop-prone types of its fields
+  // and elements, and theirs, in the order first reached.  Each exists, since t's D-Inv (or a
+  // part's) contains it.
+  @pure def nestedWrappers(t: AadlType, tp: CRustTypeProvider, store: Store): ISZ[TypeInv] = {
+    var ret: ISZ[TypeInv] = ISZ()
+    var seen: ISZ[String] = ISZ()
+    @pure def parts(at: AadlType): ISZ[AadlType] = {
+      tp.getRepresentativeType(at) match {
+        case r: RecordType => return r.fields.values
+        case a: ArrayType => return ISZ(a.baseType)
+        case _ => return ISZ()
+      }
+    }
+    @pure def walk(at: AadlType): Unit = {
+      for (p <- parts(at)) {
+        dInvOf(p, tp, store) match {
+          case Some(pi) if pi.loopProne =>
+            if (!ops.ISZOps(seen).contains(pi.aadlTypeName)) {
+              seen = seen :+ pi.aadlTypeName
+              ret = ret :+ pi
+              walk(p)
+            }
+          case _ =>
+        }
+      }
+    }
+    walk(t)
+    return ret
+  }
+
+  // `reveal(..)` of each of those wrappers, for codegen's own proofs that need what's inside
+  // (library functions, system VCs): they then see the D-Invs as before the wrappers (plan step 26)
+  @pure def revealNested(ts: ISZ[AadlType], tp: CRustTypeProvider, store: Store): ISZ[ST] = {
+    var names: ISZ[String] = ISZ()
+    for (t <- ts) {
+      for (w <- nestedWrappers(t, tp, store)) {
+        val n = path(w, GumboRustDataInv.nestedDInvName(simpleName(w)))
+        if (!ops.ISZOps(names).contains(n)) {
+          names = names :+ n
+        }
+      }
+    }
+    return for (n <- names) yield st"reveal($n);"
+  }
+
   // whether the model has any D-Inv type, i.e. whether data_inv is generated: the new contract
   // scaffolding (manifest and notify markers) appears only then (G5)
   @pure def modelHasDInv(store: Store): B = {
@@ -380,11 +427,13 @@ object GumboRustDInvContracts {
         st"""// D-Inv ${info.aadlTypeName}::${info.clauseIds(i)}${where(what)}
             |${path(info, info.clausePredicates(i))}($x)""")
     }
+    // a field of a loop-prone type is stated as its opaque wrapper, the atom T's D-Inv has, so that
+    // D_Inv_<T>_spec (from a checker or a getter) gives these clauses without unfolding (plan step 26)
     for (f <- info.dInvFields) {
       val fi = infos.get(f._2).get
       ret = ret :+ RAST.ExprST(
         st"""// D-Inv ${fi.aadlTypeName} (field ${f._1})${where(what)}
-            |${path(fi, GumboRustDataInv.dInvName(simpleName(fi)))}($x.${f._1})""")
+            |${path(fi, GumboRustDataInv.containedDInvName(fi, simpleName(fi)))}($x.${f._1})""")
     }
     // also for a single clause: a caller's trigger may be the D-Inv itself (O7)
     if (summary) {
