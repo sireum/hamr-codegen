@@ -3826,6 +3826,12 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
       // the same name must agree across them (they share the system's namespace).
       val sysPackageName = sysOwner
       val sysInstancePath = a.component.identifier.name
+      // An element's path for messages, as a composition writes it: relative to the system (`p1.t`), without the
+      // instance's own path (`sys_impl_Instance`); whole if it is not inside this system
+      @strictpure def pathInSystem(elementPath: ISZ[String]): String =
+        if (elementPath.size > sysInstancePath.size && ops.ISZOps(elementPath).take(sysInstancePath.size) == sysInstancePath)
+          st"${(ops.ISZOps(elementPath).drop(sysInstancePath.size), ".")}".render
+        else st"${(elementPath, ".")}".render
       // Cross-composition alias consistency: an alias name reused across two
       // compositions of the same system must resolve to the same element. A
       // composition is free to bind a *different* name to a different element,
@@ -3840,7 +3846,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
         crossCompAliasTargets.get(name) match {
           case Some((originComp, originTarget)) =>
             if (originComp != compId && originTarget != target) {
-              reportError(aliasPosOpt, s"Alias '$name' in composition '$compId' refers to ${(target, ".")}, but composition '$originComp' binds it to ${(originTarget, ".")}; an alias reused across compositions must refer to the same element (bind a different element under a different name)", reporter)
+              reportError(aliasPosOpt, s"Alias '$name' in composition '$compId' refers to ${pathInSystem(target)}, but composition '$originComp' binds it to ${pathInSystem(originTarget)}; an alias reused across compositions must refer to the same element (bind a different element under a different name)", reporter)
             }
           case _ =>
             crossCompAliasTargets = crossCompAliasTargets + name ~> ((compId, target))
@@ -3885,7 +3891,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                     resolvedComponentAliasMap = resolvedComponentAliasMap + ca.name ~> fullComponentPath
                   }
                 case _ =>
-                  reportError(ca.posOpt, s"Component alias '${ca.name}' does not resolve to a valid component at path ${(fullComponentPath, ".")}", reporter)
+                  reportError(ca.posOpt, s"Component alias '${ca.name}' does not resolve to a valid component at path ${pathInSystem(fullComponentPath)}", reporter)
               }
             }
 
@@ -3949,7 +3955,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                     declareSystemAlias(name = pa.name, compId = comp.id, info = infoVar, aliasTypeOpt = aliasTypeOpt, aliasPosOpt = pa.posOpt)
 
                   case _ =>
-                    reportError(pa.posOpt, s"Could not resolve port alias '${pa.name}' to a port at path ${(fullFeaturePath, ".")}", reporter)
+                    reportError(pa.posOpt, s"Could not resolve port alias '${pa.name}' to a port at path ${pathInSystem(fullFeaturePath)}", reporter)
                 }
               } else {
                 reportError(pa.posOpt, s"Port alias '${pa.name}' path must have at least two segments (component.port)", reporter)
@@ -4017,11 +4023,11 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                           aliasPosOpt = sva.posOpt)
 
                       case _ =>
-                        reportError(sva.posOpt, s"Could not find state variable '${stateVarName}' on component at path ${(fullComponentPath, ".")}", reporter)
+                        reportError(sva.posOpt, s"Could not find state variable '${stateVarName}' on component at path ${pathInSystem(fullComponentPath)}", reporter)
                     }
 
                   case _ =>
-                    reportError(sva.posOpt, s"Could not resolve state var alias '${sva.name}' to a component at path ${(fullComponentPath, ".")}", reporter)
+                    reportError(sva.posOpt, s"Could not resolve state var alias '${sva.name}' to a component at path ${pathInSystem(fullComponentPath)}", reporter)
                 }
               } else {
                 reportError(sva.posOpt, s"State var alias '${sva.name}' path must have at least two segments (component.statevar)", reporter)
