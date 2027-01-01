@@ -977,7 +977,7 @@ object VerusVCSerializer {
                                     options: HamrCli.CodegenOption,
                                     store: Store,
                                     reporter: Reporter): ISZ[ComponentContracts] = {
-    val compAliasRev = componentAliasRev(resolvedComponentAliasMap)
+    val compNames = componentNames(resolvedComponentAliasMap, symbolTable)
 
     var result: ISZ[ComponentContracts] = ISZ()
     for (t <- symbolTable.getThreads()) {
@@ -1154,7 +1154,7 @@ object VerusVCSerializer {
           if (fns.nonEmpty) {
             result = result :+ ComponentContracts(
               componentPath = t.path,
-              moduleName = compAliasRev.getOrElse(t.path, t.identifier),
+              moduleName = compNames.getOrElse(t.path, t.identifier),
               methodFns = methodFns,
               fns = fns)
           }
@@ -1337,10 +1337,85 @@ object VerusVCSerializer {
     return compAliasRev
   }
 
+  /** A thread, for allocateComponentNames: its path, identifier, component id path (`sub_sprodp_prod`) and the
+    * entries (out ports, state variables) it writes, each of which gets an action function */
+  @datatype class NamedThread(val path: IdPath,
+                              val identifier: String,
+                              val idPath: String,
+                              val writes: ISZ[String])
+
+  /** The names generated from a thread's name n: n itself (its contract module), its fire predicate, write frames,
+    * actions (`n_action_<entry>`, see buildActions) and trusted records */
+  @pure def derivedNames(n: String, writes: ISZ[String]): ISZ[String] = {
+    return ISZ[String](n, s"${n}_fire", s"${n}_global_write_frame", s"${n}_local_write_frame",
+      s"assumed_${n}_contract_holds", s"assumed_${n}_dinv_holds") ++ (for (w <- writes) yield s"${n}_action_$w")
+  }
+
+  @strictpure def allFree(names: ISZ[String], taken: Set[String]): B =
+    ops.ISZOps(names).forall((n: String) => !taken.contains(n))
+
+  /** Each thread's name in the system proof: its alias (from aliases); else its identifier, unless another thread
+    * without an alias has that identifier or a name generated from it (derivedNames) is already taken, in which
+    * case its component id path, with a numeric suffix until none of the names generated from it is taken. The
+    * names generated from the aliases are taken first, so a thread without an alias shares no generated name with
+    * another thread; the aliases, a composition's own names, are kept even should theirs overlap (plan step 31). */
+  @pure def allocateComponentNames(aliases: Map[IdPath, String], threads: ISZ[NamedThread]): Map[IdPath, String] = {
+    var names: Map[IdPath, String] = aliases
+    var taken: Set[String] = Set.empty[String] ++ aliases.values
+    for (t <- threads) {
+      aliases.get(t.path) match {
+        case Some(n) => taken = taken ++ derivedNames(n, t.writes)
+        case _ =>
+      }
+    }
+    var idCount: Map[String, Z] = Map.empty
+    for (t <- threads if !aliases.contains(t.path)) {
+      idCount = idCount + t.identifier ~> (idCount.getOrElse(t.identifier, z"0") + 1)
+    }
+    for (t <- threads if !aliases.contains(t.path)) {
+      val name: String =
+        if (idCount.get(t.identifier) == Some(z"1") && allFree(derivedNames(t.identifier, t.writes), taken)) {
+          t.identifier
+        } else {
+          var cand = t.idPath
+          var i = 2
+          while (!allFree(derivedNames(cand, t.writes), taken)) {
+            cand = s"${t.idPath}_$i"
+            i = i + 1
+          }
+          cand
+        }
+      taken = taken ++ derivedNames(name, t.writes)
+      names = names + t.path ~> name
+    }
+    return names
+  }
+
+  /** Each thread's name in the system proof, for its contract module, write frames, actions, fire predicate,
+    * trusted records and integration VCs (allocateComponentNames): the root system's component alias of it, else
+    * its identifier or, when that would share a generated name with another thread, its component id path. The
+    * resolver stores the root system's component aliases only, so a subsystem's thread has no alias here, and its
+    * identifier may be the name of one of the root's aliases (plan step 31). */
+  @pure def componentNames(resolvedComponentAliasMap: Map[String, IdPath], symbolTable: SymbolTable): Map[IdPath, String] = {
+    val threads: ISZ[NamedThread] =
+      for (t <- symbolTable.getThreads()) yield NamedThread(
+        path = t.path,
+        identifier = t.identifier,
+        idPath = org.sireum.hamr.codegen.microkit.util.MicrokitUtil.getComponentIdPath(t),
+        writes = writtenEntries(t, symbolTable))
+    return allocateComponentNames(componentAliasRev(resolvedComponentAliasMap), threads)
+  }
+
+  /** the entries a thread writes, as buildActions names its actions: its out ports, then its state variables */
+  @pure def writtenEntries(t: AadlThread, symbolTable: SymbolTable): ISZ[String] = {
+    val ws = WriteFrameBuilder.computeWriteSet(t, symbolTable)
+    return (for (p <- ws.outPorts) yield p.identifier) ++ (for (sv <- ws.stateVars) yield sv.name)
+  }
+
   @pure def buildWriteFrames(ssm: SystemStateMap,
                              resolvedComponentAliasMap: Map[String, IdPath],
                              symbolTable: SymbolTable): ISZ[WriteFrameFn] = {
-    val compAliasRev = componentAliasRev(resolvedComponentAliasMap)
+    val compNames = componentNames(resolvedComponentAliasMap, symbolTable)
 
     var result: ISZ[WriteFrameFn] = ISZ()
     for (t <- symbolTable.getThreads()) {
@@ -1365,7 +1440,7 @@ object VerusVCSerializer {
       }
 
       val framed = ssm.fields.filter(f => !writeFieldNames.contains(f.fieldName))
-      val alias = compAliasRev.getOrElse(t.path, t.identifier)
+      val alias = compNames.getOrElse(t.path, t.identifier)
       val globalFnName = s"${alias}_global_write_frame"
       val localFnName = s"${alias}_local_write_frame"
 
@@ -1858,9 +1933,9 @@ object VerusVCSerializer {
                               symbolTable: SymbolTable,
                               crustTypeProvider: CRustTypeProvider,
                               dInv: SystemDInv): ST = {
-    val compAliasRev = componentAliasRev(resolvedComponentAliasMap)
+    val compNames = componentNames(resolvedComponentAliasMap, symbolTable)
     def moduleOf(path: IdPath): String = {
-      return compAliasRev.getOrElse(path, symbolTable.getThreadById(path).identifier)
+      return compNames.getOrElse(path, symbolTable.getThreadById(path).identifier)
     }
     var usedNames: Set[String] = Set.empty
     // whether a VC reveals opaque nested D-Invs, for the file's header (plan step 26)

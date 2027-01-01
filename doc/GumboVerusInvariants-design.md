@@ -2099,11 +2099,10 @@ from AIR, codegen (Microkit and JVM).
   ("Alias 'level' in composition 'nominal' has the name of another declaration of system ..."); it used to be
   left undeclared, so a property naming it resolved to the function. Symbol collection for a binding gets the
   system's own functions too (`gclMethods`, as for a thread's clauses); the rewriter already found them by scope.
-- *Limits.* The resolver's other composition state is not kept by system: a component alias name keeps its
+- *Limits.* The resolver's other composition state was not kept by system: a component alias name kept its
   first binding across systems (`resolvedComponentAliasMap`), and the event-alias sets
-  (`optionalCompositionAliases`, `outgoingCompositionAliasPorts`) are by name, so two systems with compositions
-  should not share component alias names or give one alias name an event port in one and a data port in the
-  other. The JVM platform renders no composition property; the resolver accepting them is all it needs.
+  (`optionalCompositionAliases`, `outgoingCompositionAliasPorts`) were by name; fixed by plan step 31, below.
+  The JVM platform renders no composition property; the resolver accepting them is all it needs.
 - *Tests.* DataInvariantTests: `sysml-sysvc-conv` (a port's field, a quantified variable as a library call's
   argument, a library function's and a system function's results, a state variable's field, an incoming event
   data port's payload, MustSend's value on an outgoing one, indices with and without a conversion, a quantified
@@ -2112,5 +2111,53 @@ from AIR, codegen (Microkit and JVM).
   and `cargo-verus verify` on the observers, and the JVM. hamr/sysml TestFrontEnd_GumboResolverCrashes:
   `composition-conversion` (without arrays: the same kinds of alias, an alias reused by a second composition, a
   subsystem whose composition gives an alias name another type) and `composition-alias-clash` (the error).
+
+**Composition aliases of two systems (2027-01-01, plan step 31).** Aliases live in their system's namespace,
+but the resolver kept three tables of them across systems. A component alias name kept its first binding
+(`resolvedComponentAliasMap`), and a port or state variable alias path resolves through the component aliases,
+so when a subsystem's composition reused the root's component alias name (`prod`), the root's port aliases
+resolved through the subsystem's thread and failed ("Could not resolve port alias 'p_lvl' to a port at path
+sub.sprodp.sprod.lvl"), or, were the thread types the same, bound silently to the subsystem's ports. The event
+and event data port alias names (`optionalCompositionAliases`) and the outgoing ones with their ports
+(`outgoingCompositionAliasPorts`) were sets over every system, so a root data port alias named like a
+subsystem's event data port alias was unwrapped (`st.p_lvl.unwrap().v`, which does not compile: the field is no
+Option), and `MustSend` on a root alias of an incoming port was accepted when a subsystem gave that name to an
+outgoing one.
+
+- *Rule.* `buildInfoObjectForSystem` resolves a system's port and state variable alias paths through that
+  system's own component aliases (a local table; a name's first binding, as before). The event-alias tables are
+  by system classifier, like `compositionAliasTypes`, and `visitPropertyBinding` passes symbol collection its
+  system's entries. The store (`putResolvedComponentAliasMap`) gets the root system's component aliases only:
+  its readers, the Microkit system proof, observers and linter, cover the root system's compositions only
+  (`VCGenerator.getCompositions`).
+- *Names in the system proof.* A thread's name there (its contract module, write frames, actions, fire predicate,
+  trusted records and integration VCs) is the root's component alias of it; else its identifier, unless another
+  unaliased thread has that identifier or a name generated from it (`n_fire`, `n_action_<entry>`, the write
+  frames', the trusted records') is another thread's, in which case its component id path (`sub_sprodp_prod`),
+  with a numeric suffix until none of its generated names is taken (`VerusVCSerializer.componentNames`, the
+  allocation itself `allocateComponentNames`). The generated names of the aliases are taken first; the aliases
+  themselves are kept even should theirs overlap. The proof used to name an unaliased thread by its identifier
+  unchecked, and, through the leaked aliases, a subsystem's thread by the subsystem's alias of it: without this
+  rule, a subsystem thread named `prod` that the subsystem aliases `sp` would have given a second `prod_fire` next
+  to the root's alias `prod`, and a fallback name could have given a fire predicate named like another thread's
+  action (both found by the Codex reviews).
+- *Behaviour changes.* Each case above now resolves as written; `MustSend` checks the port its own system's alias
+  names. The root's proof names a subsystem's thread by the rule above, no longer by the subsystem's alias of it
+  (`sp_fire` becomes `sprod_fire`, or `sub_sprodp_prod_fire` when its identifier is taken). Over the 89 checked-in
+  GUMBO AIR files (Microkit with runtime monitoring, and JVM), the output is byte-identical to the previous
+  core's, and the same 37 runs fail on both (models that are not Microkit models, or are meant to fail).
+- *Limits.* A subsystem's composition gets no system proof, observer or lint on Microkit (as before). State
+  fields are named as before (an alias, a unique port or state variable name, or a prefixed one made unique).
+- *Tests.* DataInvariantTests: `sysml-sysvc-subsys` (the subsystem reuses the root's component alias name `prod`
+  for its own thread, itself named `prod`, and gives `p_lvl` an event data port): the root's assertions and
+  observers read its data port alias directly, its proof names the subsystem's thread `sub_sprodp_prod` (one
+  `prod_fire`), Verus verifies the system proof (with Level's bound edited, one failing VC) and the observers,
+  and the JVM generates; `allocateComponentNames` on its own: no collision, a thread named like a root alias, a
+  fallback whose fire predicate would be a root alias's action, and two unaliased threads with one identifier, each
+  checked for generated names shared between threads. hamr/sysml TestFrontEnd_GumboResolverCrashes
+  (`composition-per-system`: a reused component alias name, and `a` and `e_out` each a data port alias in one
+  system and an event data port alias in the other, resolved text by system) and TestFrontEnd_GumboLints
+  (`composition-send-other-system-alias`: MustSend on an incoming alias whose name a subsystem gives an outgoing
+  port, rejected).
 
 Each step gets a review round before the next (Claude implements, Codex reviews).

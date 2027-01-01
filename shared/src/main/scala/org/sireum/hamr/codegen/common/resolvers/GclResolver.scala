@@ -1055,18 +1055,24 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
   var arrayIndexInterpolateImports: ISZ[AST.Stmt.Import] = ISZ()
   var indexingTypeFingerprints: Map[String, TypeIdPath] = Map.empty
   var slangTypeToAadlType: Map[AST.Typed, TypeIdPath] = Map.empty
+  // the ROOT system's component aliases, by name: each one's instance path. Put in the store
+  // (putResolvedComponentAliasMap) for the Microkit system proofs, observers and linter, which handle the
+  // root system's compositions only (VCGenerator.getCompositions). Another system's component aliases live in
+  // its own namespace and only resolve its port and state-variable alias paths (buildInfoObjectForSystem;
+  // plan step 31)
   var resolvedComponentAliasMap: Map[String, IdPath] = Map.empty
 
-  // composition port-alias names whose backing port is an event/event-data port
-  // (optional payload). Populated while declaring the alias scope (which resolves
-  // the port), consumed when resolving composition property bindings so that a
-  // bare payload reference `alias.field` is rewritten to `alias.get.field`.
-  var optionalCompositionAliases: Set[String] = Set.empty
+  // by system classifier: the composition port-alias names whose backing port is an event/event-data
+  // port (optional payload). Populated while declaring the alias scope (which resolves the port),
+  // consumed when resolving the system's composition property bindings so that a bare payload
+  // reference `alias.field` is rewritten to `alias.get.field`. By system, since two systems may give one
+  // alias name an event port and a data port (plan step 31)
+  var optionalCompositionAliases: Map[ISZ[String], Set[String]] = Map.empty
 
-  // the subset of optionalCompositionAliases whose backing port is OUTGOING, with that
-  // port: NoSend/MustSend(alias) in a composition property read the channel the port
-  // sends on (see SymbolFinder.pre_langastExpInvoke)
-  var outgoingCompositionAliasPorts: Map[String, AadlPort] = Map.empty
+  // by system classifier: the subset of the system's optional aliases whose backing port is OUTGOING,
+  // with that port: NoSend/MustSend(alias) in a composition property read the channel the port sends
+  // on (see SymbolFinder.pre_langastExpInvoke)
+  var outgoingCompositionAliasPorts: Map[ISZ[String], Map[String, AadlPort]] = Map.empty
 
   // by system classifier: each composition alias's AADL type (a data or event-data port alias: the port's
   // payload type; a state-variable alias: the variable's type). Aliases live in their system's namespace, so
@@ -1087,7 +1093,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
     indexingTypeFingerprints = Map.empty
     slangTypeToAadlType = Map.empty
     resolvedComponentAliasMap = Map.empty
-    optionalCompositionAliases = Set.empty
+    optionalCompositionAliases = Map.empty
     outgoingCompositionAliasPorts = Map.empty
     compositionAliasTypes = Map.empty
 
@@ -2284,7 +2290,9 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
       * (rewriteIndicesAndConversions), so that its conversions and indices type check: its names are the
       * composition's aliases (system-level vars), whose types are the system's entry of compositionAliasTypes,
       * and the functions it may call, gclMethods (the library's and the system's own, as for symbol collection
-      * below). On a rewriting error b is returned unchanged, as visitInvariant does (plan step 30). */
+      * below). On a rewriting error b is returned unchanged, as visitInvariant does (plan step 30). Symbol
+      * collection unwraps the system's own event and event data port aliases, its entries of
+      * optionalCompositionAliases and outgoingCompositionAliasPorts (plan step 31). */
     def visitPropertyBinding(b: GclPropertyBinding, gclMethods: Map[ISZ[String], GclMethod]): GclPropertyBinding = {
       val aliasTypes: Map[String, AadlType] = compositionAliasTypes.get(context) match {
         case Some(m) => m
@@ -2304,10 +2312,11 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
             case Some(AST.Typed.Name(ISZ("org", "sireum", "B"), _, _)) =>
               // A composition port alias for an event/event-data port resolves to a
               // payload-typed var, hiding the Option. Symbol collection makes it
-              // explicit (passing the optional-alias set): HasEvent(alias) ->
+              // explicit (passing this system's optional-alias set): HasEvent(alias) ->
               // alias.nonEmpty, and payload refs alias(.field) -> alias.get(.field).
               val (rexp2, _, _) = GclResolver.collectSymbolsH(rexp, RewriteMode.Normal, component, F, F, indexingTypeFingerprints,
-                ISZ(), gclMethods, symbolTable, optionalCompositionAliases, outgoingCompositionAliasPorts, reporter)
+                ISZ(), gclMethods, symbolTable, optionalCompositionAliases.getOrElse(context, Set.empty[String]),
+                outgoingCompositionAliasPorts.getOrElse(context, Map.empty[String, AadlPort]), reporter)
               val resolvedExp: AST.Exp =
                 if (rexp2.isEmpty) rexp
                 else rexp2.get
@@ -3880,6 +3889,11 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
           case _ =>
         }
       }
+      // this system's component aliases, by name: each one's instance path (a name's first binding; another is
+      // an error, checkCrossCompositionAlias). A port or state-variable alias path may start with one of them.
+      // Another system's component aliases are not this system's names, though they may be spelled the same
+      // (plan step 31)
+      var componentAliasPaths: Map[String, IdPath] = Map.empty
       for (gclSubclause <- gclAnnexes) {
         for (comp <- gclSubclause.compositions) {
             for (ca <- comp.componentAliases) {
@@ -3887,8 +3901,8 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
               symbolTable.componentMap.get(fullComponentPath) match {
                 case Some(_) =>
                   checkCrossCompositionAlias(ca.name, comp.id, fullComponentPath, ca.posOpt)
-                  if (!resolvedComponentAliasMap.contains(ca.name)) {
-                    resolvedComponentAliasMap = resolvedComponentAliasMap + ca.name ~> fullComponentPath
+                  if (!componentAliasPaths.contains(ca.name)) {
+                    componentAliasPaths = componentAliasPaths + ca.name ~> fullComponentPath
                   }
                 case _ =>
                   reportError(ca.posOpt, s"Component alias '${ca.name}' does not resolve to a valid component at path ${pathInSystem(fullComponentPath)}", reporter)
@@ -3902,7 +3916,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                 val portName = pathSegments(pathSegments.size - 1)
                 val middleSegments: ISZ[String] = if (pathSegments.size > 2) ops.ISZOps(pathSegments).slice(1, pathSegments.size - 1) else ISZ()
 
-                val fullFeaturePath: ISZ[String] = resolvedComponentAliasMap.get(componentRef) match {
+                val fullFeaturePath: ISZ[String] = componentAliasPaths.get(componentRef) match {
                   case Some(fullPath) => fullPath ++ middleSegments :+ portName
                   case _ => sysInstancePath ++ ISZ(componentRef) ++ middleSegments :+ portName
                 }
@@ -3910,11 +3924,14 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                 symbolTable.featureMap.get(fullFeaturePath) match {
                   case Some(port: AadlPort) =>
                     // event / event-data ports carry an optional payload; record the
-                    // alias so property bindings unwrap bare payload references (.get)
+                    // alias, in the system's entry, so its property bindings unwrap bare
+                    // payload references (.get)
                     if (port.isInstanceOf[AadlEventPort] || port.isInstanceOf[AadlEventDataPort]) {
-                      optionalCompositionAliases = optionalCompositionAliases + pa.name
+                      optionalCompositionAliases = optionalCompositionAliases +
+                        sysName ~> (optionalCompositionAliases.getOrElse(sysName, Set.empty[String]) + pa.name)
                       if (port.direction == Direction.Out) {
-                        outgoingCompositionAliasPorts = outgoingCompositionAliasPorts + pa.name ~> port
+                        outgoingCompositionAliasPorts = outgoingCompositionAliasPorts +
+                          sysName ~> (outgoingCompositionAliasPorts.getOrElse(sysName, Map.empty[String, AadlPort]) + pa.name ~> port)
                       }
                     }
                     // an event port carries no payload: its alias has no type for the rewriter
@@ -3969,7 +3986,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                 val stateVarName = pathSegments(pathSegments.size - 1)
                 val middleSegments: ISZ[String] = if (pathSegments.size > 2) ops.ISZOps(pathSegments).slice(1, pathSegments.size - 1) else ISZ()
 
-                val fullComponentPath: ISZ[String] = resolvedComponentAliasMap.get(componentRef) match {
+                val fullComponentPath: ISZ[String] = componentAliasPaths.get(componentRef) match {
                   case Some(fullPath) => fullPath ++ middleSegments
                   case _ => sysInstancePath ++ ISZ(componentRef) ++ middleSegments
                 }
@@ -4034,6 +4051,9 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
               }
             }
         }
+      }
+      if (a.path == symbolTable.rootSystem.path) {
+        resolvedComponentAliasMap = componentAliasPaths
       }
 
       val infoObject = Info.Object(
