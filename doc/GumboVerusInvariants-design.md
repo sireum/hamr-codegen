@@ -2022,8 +2022,8 @@ of a Z); thread contracts, integration constraints and library and subclause fun
   enum or Boolean literal), although Verus would take some of these; a path in a thread contract (it renders as
   `self.x`, `old(self).x` or a port's substitution) or from a function's parameter; a call of a function other
   than a library's or the thread's own; a call whose arguments use the variable only inside an index. A library function with such a quantifier gets no verified exec version, as before. Found while
-  testing, outside this step: a library's conversions of a Z (`(j + 1).toS32`) resolve only if the library
-  also indexes an array somewhere ("'toS32' is not a member of type 'Z'" otherwise).
+  testing: a library's conversions of a Z (`(j + 1).toS32`) resolved only if a library signature named an array
+  type ("'toS32' is not a member of type 'Z'" otherwise); fixed by plan step 29, below.
 - *Tests.* `sysml-call-trigger`: a library's function bodies (one with the function's parameter in the trigger),
   a producer's guarantees (every arithmetic operator, unary minus, a plain conversion, two calls, an operand, a
   guard, a subclause function, a call inside a call's argument, an enclosing variable in the inner quantifier's
@@ -2033,5 +2033,45 @@ of a Z); thread contracts, integration constraints and library and subclause fun
   that names only the outer variable), integration constraints with a port substitution, and a limits thread. DataInvariantTests: every clause's text; Verus on the library and both threads; a client that
   proves a fact through the call trigger and a false one that fails as an assertion; the limits thread still
   fails trigger inference.
+
+**Conversions without arrays (2026-12-31, plan step 29).** Slang's Z and machine integers have no widening or
+narrowing members (S8 has no `toS16`, Z no `toS32`; only `toZ` is native), so the resolver writes a GUMBO
+conversion of a typed operand as a call:
+`v.toS16` becomes `conversions.S8.toS16(v)` and `(j + 1).toS32` becomes `conversions.Z.toS32(j + 1)`
+(`ArrayIndexRewriter`, which also wraps bounded indices in their helpers). It used to run only once a model had
+built an array type (`modelContainsBoundArrays`, set as a side effect), so in a model without arrays every
+conversion but a native `toZ` failed with "'toS32' is not a member of type 'Z'" (thread contracts, integration constraints,
+library and subclause function bodies, data invariants). The SysML front end also resolves every library in
+each root it instantiates, including `System_Instance` (the library's `HAMR::System`, with no parts), whose
+types are only the base types and the types library signatures name: there a library body's conversion failed
+unless a signature named an array type, and the error aborted the run.
+
+- *Rule* (`GclResolver.rewriteIndicesAndConversions`, formerly `rewriteArrayIndices`). The rewriter runs on
+  every expression of every model; the flag is gone. Its type lookups are total: a parameter, quantified
+  variable or function result whose type the model does not have leaves no type (no conversion of it is
+  rewritten, and the type checker reports it), and still shadows a port or state variable of the same name. A
+  quantified variable takes its range's type from the lower bound where the rewriting can tell it: an identifier
+  (a port, state variable, parameter, datatype field or enclosing variable) of a base type (`lo .. hi` over S32
+  ports binds an S32), a conversion's target (`v.toS64 .. ` binds an S64), a typed literal's; else a Z, as before
+  (a compound bound such as `size(nm)` or `a + b` need not have the type its rewriting leaves).
+- *Behaviour changes* (no checked-in model has one): in a model without arrays, a typed operand's `x.toZ`
+  becomes `conversions.S32.toZ(x)` (the JVM text changes, same meaning; Microkit reports its positioned
+  "Unbounded integer string interpolates" error rather than halting), and every other conversion now resolves.
+  A quantified variable whose range starts at an identifier of a base type or at a conversion is no longer a Z.
+- *Limits.* Composition property bindings bypass the rewriter (`visitPropertyBinding`), so conversions (and
+  bounded indices) there fail in every model. `System_Instance` resolves the libraries against the types their
+  signatures name, so a library body that names another type may still fail there. The ROS2 GUMBOX translators
+  and SysVC were not traced for conversions in array-free models (the resolver failed before them, so this is no
+  regression). The SysML front end writes any `Array_Size_Kind` as `Fixed`; an unbounded array is one with
+  neither Dimensions nor Array_Size_Kind.
+- *Tests.* DataInvariantTests: `sysml-widen-noarray` (a port's, a field's, a quantified variable's as a library
+  call's argument, a library call result's, a state variable's pre-state and MustSend's conversions, a subclause
+  function, library bodies, a target no port or field uses, an integration assume): Microkit and GUMBOX text,
+  Verus on the library and both threads with a bound the conversion doesn't give failing, and the JVM text;
+  `sysml-widen-noarray-inv` (data invariants): the JVM text and Microkit's positioned errors;
+  `sysml-unbounded`: indices of unbounded arrays, and variables over a port range, a conversions' range and a
+  String's sizes (JVM). `sysml-call-trigger`
+  no longer needs an array-typed library function. hamr/sysml TestFrontEnd_GumboResolverCrashes
+  (`conversion-noarray`): a library body and a thread's assumes in a model without arrays resolve in every root.
 
 Each step gets a review round before the next (Claude implements, Codex reviews).

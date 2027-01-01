@@ -148,6 +148,13 @@ object GclResolverUtil {
 }
 
 
+/** Rewrites a GUMBO expression before the type checker sees it (GclResolver.rewriteIndicesAndConversions), in
+  * every model: an index of a bounded array is wrapped in the array's Z-to-index helper (`x(0)` becomes
+  * `x(I(0))`), and a conversion of a typed operand is written as a call (`x.toS64` becomes
+  * `conversions.S32.toS64(x)`), since Slang's Z and machine integers have no widening or narrowing members (only
+  * `toZ` is native; a typed operand's `toZ` is rewritten too). To tell which
+  * conversion, it tracks the AADL type of the subexpression just visited (`currType`): a port's, a state
+  * variable's, a parameter's, a quantifier binder's, a field's, an array element's or a function result's. */
 @record class ArrayIndexRewriter(val context: Option[AadlComponent],
                                  val params: ISZ[AST.Param],
                                  val stateVars: ISZ[GclStateVar],
@@ -160,9 +167,9 @@ object GclResolverUtil {
   val emptyAttr: AST.Attr = AST.Attr(None())
   val emptyRAttr: AST.ResolvedAttr = AST.ResolvedAttr(None(), None(), None())
 
-  // the quantifier binders in scope (innermost last), each with its type
+  // the quantifier binders in scope (innermost last), each with its type (None: unknown, see binderType)
   var quantifierParams: ISZ[Exp.Fun.Param] = ISZ()
-  var quantifierTypes: ISZ[AadlType] = ISZ()
+  var quantifierTypes: ISZ[Option[AadlType]] = ISZ()
 
   val reporter: Reporter = Reporter.create
 
@@ -408,19 +415,42 @@ object GclResolverUtil {
     }
   }
 
-  /** A binder's type: its range's, from a typed literal lower bound (`0 [i8] .. 3 [i8]` binds an S8),
-    * otherwise Z. (The binder has no resolved type yet: the type checker runs after this rewriting.) */
-  def binderType(lo: Exp): AadlType = {
-    val z: AadlType = aadlTypes.typeMap.get("Base_Types::Integer").get
+  /** A binder's type: its range's, which is its lower bound's where the rewriting can tell it. `lo` is the
+    * rewritten lower bound and `loType` the type its rewriting left. An identifier (a port, state variable,
+    * parameter, datatype field or enclosing quantified variable) of a base type has that type (`lo .. hi` over S32
+    * ports binds an S32); a conversion, its target (`v.toS64 .. hi.toS64` binds an S64); a typed literal, its
+    * prefix's (`0 [i8] .. 3 [i8]` binds an S8); anything else a Z, since the type a compound bound leaves need not
+    * be the bound's (`size(nm)` leaves the String nm's). None when the model has no Base_Types::Integer: then no
+    * conversion of the binder is rewritten, and the type checker reports it. (The binder has no resolved type yet:
+    * the type checker runs after this rewriting.) */
+  def binderType(lo: Exp, loType: Option[AadlType]): Option[AadlType] = {
+    // a machine integer type from its Slang name's suffix or a literal's prefix: S64 or s64 -> Integer_64, U8 or u8
+    // -> Unsigned_8, anything else (Z) -> Integer, which also stands in for a type the model does not have
+    def named(suffix: String): Option[AadlType] = {
+      val n: String =
+        if (ops.StringOps(suffix).startsWith("s") || ops.StringOps(suffix).startsWith("S"))
+          s"Base_Types::Integer_${ops.StringOps(suffix).substring(1, suffix.size)}"
+        else if (ops.StringOps(suffix).startsWith("u") || ops.StringOps(suffix).startsWith("U"))
+          s"Base_Types::Unsigned_${ops.StringOps(suffix).substring(1, suffix.size)}"
+        else "Base_Types::Integer"
+      aadlTypes.typeMap.get(n) match {
+        case Some(t) => return Some(t)
+        case _ => return aadlTypes.typeMap.get("Base_Types::Integer")
+      }
+    }
     lo match {
-      case s: Exp.StringInterpolate =>
-        val p: String = s.prefix
-        val name: String =
-          if (ops.StringOps(p).startsWith("s")) s"Base_Types::Integer_${ops.StringOps(p).substring(1, p.size)}"
-          else if (ops.StringOps(p).startsWith("u")) s"Base_Types::Unsigned_${ops.StringOps(p).substring(1, p.size)}"
-          else "Base_Types::Integer"
-        return aadlTypes.typeMap.get(name).getOrElse(z)
-      case _ => return z
+      case _: Exp.Ident =>
+        loType match {
+          case Some(b: BaseType) => return Some(b)
+          case _ => return named("Z")
+        }
+      case inv: Exp.Invoke if inv.receiverOpt.nonEmpty &&
+        ops.StringOps(inv.receiverOpt.get.prettyST.render).startsWith("conversions.") =>
+        // a rewritten conversion, conversions.S32.toS64(..): its target
+        val to: String = inv.ident.id.value
+        return named(ops.StringOps(to).substring(2, to.size))
+      case s: Exp.StringInterpolate => return named(s.prefix)
+      case _ => return named("Z")
     }
   }
 
@@ -428,10 +458,11 @@ object GclResolverUtil {
     // the bounds are outside the binders' scope: rewrite them first, then the body with the binders
     currType = None()
     val lo = transform_langastExp(o.lo)
+    val loType = currType
     currType = None()
     val hi = transform_langastExp(o.hi)
     currType = None()
-    val t = binderType(o.lo)
+    val t = binderType(lo.getOrElse(o.lo), loType)
     quantifierParams = quantifierParams ++ o.fun.params
     quantifierTypes = quantifierTypes ++ (for (_ <- o.fun.params) yield t)
     val fun = transform_langastExpFun(o.fun)
@@ -515,14 +546,18 @@ object GclResolverUtil {
     }
     */
 
-    // parameters and quantifier binders shadow ports and state variables of the same name
+    // parameters and quantifier binders shadow ports and state variables of the same name, also when their
+    // type is unknown (then they leave no type: no conversion of them is rewritten)
     // is it a param
     ops.ISZOps(params).filter(p => p.id.value == o.id.value) match {
       case ISZ(p) =>
         p.tipe match {
           case n: AST.Type.Named =>
             val typeName: ISZ[String] = for (id <- n.name.ids) yield id.value
-            pushType(aadlTypes.getTypeByPath(typeName))
+            aadlTypes.getTypeByPathOpt(typeName) match {
+              case Some(t) => pushType(t)
+              case _ =>
+            }
             return irMTransformer.PreResult(F, MNone())
           case _ =>
         }
@@ -535,7 +570,10 @@ object GclResolverUtil {
     var bi = quantifierParams.size - 1
     while (bi >= 0) {
       if (quantifierParams(bi).idOpt.get.value == o.id.value) {
-        pushType(quantifierTypes(bi))
+        quantifierTypes(bi) match {
+          case Some(t) => pushType(t)
+          case _ =>
+        }
         return irMTransformer.PreResult(F, MNone())
       }
       bi = bi - 1
@@ -612,7 +650,11 @@ object GclResolverUtil {
     scope.resolveName(typeHierarchy.nameMap, ISZ(o.id.value)) match {
       case Some(e: Info.Method) =>
         val n: ISZ[String] = for (id <- e.ast.sig.returnType.asInstanceOf[AST.Type.Named].name.ids) yield id.value
-        pushType(aadlTypes.getTypeByPath(n))
+        // a result type the model does not have leaves no type
+        aadlTypes.getTypeByPathOpt(n) match {
+          case Some(t) => pushType(t)
+          case _ =>
+        }
         return irMTransformer.PreResult(F, MNone())
       case Some(e) =>
         return irMTransformer.PreResult(F, MNone())

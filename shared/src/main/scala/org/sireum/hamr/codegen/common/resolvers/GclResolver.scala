@@ -1037,7 +1037,6 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
   var globalNameMap: NameMap = HashSMap.empty
   var resolvedBodyMethods: HashSMap[ISZ[String], Info.Method] = HashSMap.empty
   var builtTypeInfo: B = F
-  var modelContainsBoundArrays: B = F
 
   var arrayIndexInterpolateImports: ISZ[AST.Stmt.Import] = ISZ()
   var indexingTypeFingerprints: Map[String, TypeIdPath] = Map.empty
@@ -1063,7 +1062,6 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
     globalNameMap = HashSMap.empty[QName, Info] ++ GclResolver.libraryReporter.nameMap.entries
     resolvedBodyMethods = HashSMap.empty
     builtTypeInfo = F
-    modelContainsBoundArrays = F
     arrayIndexInterpolateImports = ISZ()
     indexingTypeFingerprints = Map.empty
     slangTypeToAadlType = Map.empty
@@ -1128,21 +1126,21 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
     return Some(typeChecked)
   }
 
-  /** exp with every index of a bounded array wrapped in the array's index helper (ArrayIndexRewriter),
-    * when the model has bounded arrays */
-  def rewriteArrayIndices(exp: Exp,
-                          component: Option[AadlComponent],
-                          params: ISZ[AST.Param],
-                          stateVars: ISZ[GclStateVar],
-                          specFuns: Map[ISZ[String], GclMethod],
-                          symbolTable: SymbolTable,
-                          aadlTypes: AadlTypes,
-                          scope: Scope.Local,
-                          typeHierarchy: TypeHierarchy,
-                          reporter: Reporter): Exp = {
-    if (!modelContainsBoundArrays) {
-      return exp
-    }
+  /** exp as the type checker needs it (ArrayIndexRewriter): every index of a bounded array wrapped in the
+    * array's index helper, and every conversion of a typed operand (`x.toS64`) written as
+    * `conversions.<From>.toS64(x)`. Every model needs it, with or without bounded arrays: Slang's Z and machine
+    * integers have no widening or narrowing members (no `toS16` on S8, no `toS32` on Z; only `toZ` is native), so
+    * such a conversion fails unless it is rewritten (plan step 29). */
+  def rewriteIndicesAndConversions(exp: Exp,
+                                   component: Option[AadlComponent],
+                                   params: ISZ[AST.Param],
+                                   stateVars: ISZ[GclStateVar],
+                                   specFuns: Map[ISZ[String], GclMethod],
+                                   symbolTable: SymbolTable,
+                                   aadlTypes: AadlTypes,
+                                   scope: Scope.Local,
+                                   typeHierarchy: TypeHierarchy,
+                                   reporter: Reporter): Exp = {
     val rewriter = ArrayIndexRewriter(component, params, stateVars, specFuns, scope, typeHierarchy, symbolTable, aadlTypes)
     val r = rewriter.transform_langastExp(exp)
     // the rewriter can visit a subexpression twice (e.g. a Select's receiver), so report each of its
@@ -1186,8 +1184,9 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                    scope: Scope.Local,
                    typeHierarchy: TypeHierarchy,
                    reporter: Reporter): Exp = {
-    val _exp: AST.Exp = rewriteArrayIndices(exp, component, params, stateVars, specFuns, symbolTable, aadlTypes, scope,
-      typeHierarchy, reporter)
+    val _exp: AST.Exp = rewriteIndicesAndConversions(exp = exp, component = component, params = params,
+      stateVars = stateVars, specFuns = specFuns, symbolTable = symbolTable, aadlTypes = aadlTypes, scope = scope,
+      typeHierarchy = typeHierarchy, reporter = reporter)
 
     if (reporter.hasError) {
       return exp
@@ -1248,7 +1247,8 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
         val (ok, methodScope) = TypeChecker.methodScope(typeHierarchy, context, scope, rMethod.sig, reporter)
         if (ok) {
 
-          // need to rewrite any array accesses for bound arrays (e.g. array(0) -> array(I(0))
+          // the contract's and the body's indices of bounded arrays (array(0) -> array(I(0))) and conversions
+          // (x.toS64 -> conversions.S32.toS64(x)) are rewritten by typeCheckExp (rewriteIndicesAndConversions)
 
           @pure def tce(e: Exp, mode: TypeChecker.ModeContext.Type): Exp = {
             val ret = typeCheckBoolExp(
@@ -1389,9 +1389,10 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
     }
 
     def visitInvariant(i: GclInvariant): Option[GclInvariant] = {
-      // a datatype's fields may be bounded arrays: their indices need the index helpers too
+      // a datatype's fields may be bounded arrays, whose indices need the index helpers too, and its
+      // conversions need rewriting as everywhere else
       val rewriting = Reporter.create
-      val iexp = rewriteArrayIndices(exp = i.exp, component = Some(component), params = ISZ(), stateVars = ISZ(),
+      val iexp = rewriteIndicesAndConversions(exp = i.exp, component = Some(component), params = ISZ(), stateVars = ISZ(),
         specFuns = libMethods, symbolTable = symbolTable, aadlTypes = aadlTypes, scope = scope, typeHierarchy = typeHierarchy,
         reporter = rewriting)
       reporter.reports(rewriting.messages)
@@ -2648,8 +2649,6 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
           }
 
           val adtScope = scope(packageName, globalImports(packageName), qualifiedTypeName)
-
-          modelContainsBoundArrays = modelContainsBoundArrays || a.dimensions.nonEmpty
 
           val (seqName, indexingType): (String, AST.Typed.Name) =
             if (a.dimensions.isEmpty)
