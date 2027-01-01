@@ -154,10 +154,12 @@ object GclResolverUtil {
   * `conversions.S32.toS64(x)`), since Slang's Z and machine integers have no widening or narrowing members (only
   * `toZ` is native; a typed operand's `toZ` is rewritten too). To tell which
   * conversion, it tracks the AADL type of the subexpression just visited (`currType`): a port's, a state
-  * variable's, a parameter's, a quantifier binder's, a field's, an array element's or a function result's. */
+  * variable's, a parameter's, a quantifier binder's, a composition alias's (aliasTypes: a composition property's
+  * aliases, by name; empty elsewhere, plan step 30), a field's, an array element's or a function result's. */
 @record class ArrayIndexRewriter(val context: Option[AadlComponent],
                                  val params: ISZ[AST.Param],
                                  val stateVars: ISZ[GclStateVar],
+                                 val aliasTypes: Map[String, AadlType],
                                  val specFuncs: Map[ISZ[String], GclMethod],
                                  val scope: Scope,
                                  val typeHierarchy: TypeHierarchy,
@@ -546,8 +548,8 @@ object GclResolverUtil {
     }
     */
 
-    // parameters and quantifier binders shadow ports and state variables of the same name, also when their
-    // type is unknown (then they leave no type: no conversion of them is rewritten)
+    // parameters and quantifier binders shadow ports, state variables and composition aliases of the same name,
+    // also when their type is unknown (then they leave no type: no conversion of them is rewritten)
     // is it a param
     ops.ISZOps(params).filter(p => p.id.value == o.id.value) match {
       case ISZ(p) =>
@@ -577,6 +579,15 @@ object GclResolverUtil {
         return irMTransformer.PreResult(F, MNone())
       }
       bi = bi - 1
+    }
+
+    // is it a composition alias (in a property binding, whose context is the system): its port's payload type
+    // or its state variable's type. After parameters and binders, which shadow it as in the type checker
+    aliasTypes.get(o.id.value) match {
+      case Some(t) =>
+        pushType(t)
+        return irMTransformer.PreResult(F, MNone())
+      case _ =>
     }
 
     context match {

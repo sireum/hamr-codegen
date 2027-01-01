@@ -140,6 +140,19 @@ object GclResolver {
     }
     val addGetToApiCalls: B = mode == RewriteMode.ApiGet
 
+    /** i names a composition port alias for an event or event-data port (one of optionalCompositionAliases). An
+      * alias is a system-level var, so a quantified variable (a local) spelled the same is not one and is left
+      * alone (plan step 30) */
+    def isOptionalAlias(i: Exp.Ident): B = {
+      if (i.typedOpt.isEmpty || !optionalCompositionAliases.contains(i.id.value)) {
+        return F
+      }
+      i.attr.resOpt match {
+        case Some(_: AST.ResolvedInfo.Var) => return T
+        case _ => return F
+      }
+    }
+
     def lookup(name: String, fqn: ISZ[String], resOpt: Option[ResolvedInfo], optPos: Option[Position]): Option[SymbolHolder] = {
       context match {
         case a: AadlData =>
@@ -287,7 +300,7 @@ object GclResolver {
       // registration may qualify it) and before the incoming-event-port api path.
       if (o.ident.id.value == uif__HasEvent && o.args.size == 1) {
         o.args(0) match {
-          case i: Exp.Ident if i.typedOpt.nonEmpty && optionalCompositionAliases.contains(i.id.value) =>
+          case i: Exp.Ident if isOptionalAlias(i) =>
             val nonEmptyRI = AST.ResolvedInfo.Method(
               isInObject = F, mode = AST.MethodMode.Method, typeParams = ISZ(),
               owner = ISZ("org", "sireum", "Option"), id = "nonEmpty",
@@ -311,7 +324,7 @@ object GclResolver {
       val invokeId: String = o.ident.id.value
       if ((invokeId == uif__NoSend || invokeId == uif__MustSend || invokeId == uif__MustSendWithExpectedValue) && o.args.nonEmpty) {
         o.args(0) match {
-          case i: Exp.Ident if i.typedOpt.nonEmpty && optionalCompositionAliases.contains(i.id.value) =>
+          case i: Exp.Ident if isOptionalAlias(i) =>
             val aliasName = i.id.value
             val predName: String = if (invokeId == uif__NoSend) "NoSend" else "MustSend"
             outgoingCompositionAliasPorts.get(aliasName) match {
@@ -896,8 +909,9 @@ object GclResolver {
       // payload-typed var, hiding the Option; a value reference unwraps it:
       // `alias` -> `alias.get` (and `alias.field` becomes `alias.get.field`). The
       // alias inside HasEvent/NoSend/MustSend(alias) is handled in pre (no descent),
-      // so it is not wrapped here.
-      if (o.typedOpt.nonEmpty && optionalCompositionAliases.contains(o.id.value)) {
+      // so it is not wrapped here; nor is a quantified variable spelled like an
+      // alias (isOptionalAlias).
+      if (isOptionalAlias(o)) {
         val emptyAttr = AST.Attr(posOpt = o.fullPosOpt)
         val getRI = AST.ResolvedInfo.Method(
           isInObject = F, mode = AST.MethodMode.Method, typeParams = ISZ(),
@@ -1054,6 +1068,13 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
   // sends on (see SymbolFinder.pre_langastExpInvoke)
   var outgoingCompositionAliasPorts: Map[String, AadlPort] = Map.empty
 
+  // by system classifier: each composition alias's AADL type (a data or event-data port alias: the port's
+  // payload type; a state-variable alias: the variable's type). Aliases live in their system's namespace, so
+  // two systems may give one alias name different types. Filled while declaring the aliases; read by
+  // visitPropertyBinding, whose ArrayIndexRewriter needs a name's type to rewrite its conversions and indices
+  // (plan step 30)
+  var compositionAliasTypes: Map[ISZ[String], Map[String, AadlType]] = Map.empty
+
   def reset: B = {
     apiReferences = Set.empty
     computeHandlerPortMap = Map.empty
@@ -1068,6 +1089,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
     resolvedComponentAliasMap = Map.empty
     optionalCompositionAliases = Set.empty
     outgoingCompositionAliasPorts = Map.empty
+    compositionAliasTypes = Map.empty
 
     return T
   }
@@ -1130,18 +1152,24 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
     * array's index helper, and every conversion of a typed operand (`x.toS64`) written as
     * `conversions.<From>.toS64(x)`. Every model needs it, with or without bounded arrays: Slang's Z and machine
     * integers have no widening or narrowing members (no `toS16` on S8, no `toS32` on Z; only `toZ` is native), so
-    * such a conversion fails unless it is rewritten (plan step 29). */
+    * such a conversion fails unless it is rewritten (plan step 29).
+    *
+    * The rewriter learns a name's AADL type from component's ports, stateVars, params, quantified variables,
+    * specFuns' results and aliasTypes: a composition property's aliases (their system's entry of
+    * compositionAliasTypes, plan step 30); every other caller passes an empty map. */
   def rewriteIndicesAndConversions(exp: Exp,
                                    component: Option[AadlComponent],
                                    params: ISZ[AST.Param],
                                    stateVars: ISZ[GclStateVar],
+                                   aliasTypes: Map[String, AadlType],
                                    specFuns: Map[ISZ[String], GclMethod],
                                    symbolTable: SymbolTable,
                                    aadlTypes: AadlTypes,
                                    scope: Scope.Local,
                                    typeHierarchy: TypeHierarchy,
                                    reporter: Reporter): Exp = {
-    val rewriter = ArrayIndexRewriter(component, params, stateVars, specFuns, scope, typeHierarchy, symbolTable, aadlTypes)
+    val rewriter = ArrayIndexRewriter(context = component, params = params, stateVars = stateVars, aliasTypes = aliasTypes,
+      specFuncs = specFuns, scope = scope, typeHierarchy = typeHierarchy, symbolTable = symbolTable, aadlTypes = aadlTypes)
     val r = rewriter.transform_langastExp(exp)
     // the rewriter can visit a subexpression twice (e.g. a Select's receiver), so report each of its
     // messages once
@@ -1185,8 +1213,8 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                    typeHierarchy: TypeHierarchy,
                    reporter: Reporter): Exp = {
     val _exp: AST.Exp = rewriteIndicesAndConversions(exp = exp, component = component, params = params,
-      stateVars = stateVars, specFuns = specFuns, symbolTable = symbolTable, aadlTypes = aadlTypes, scope = scope,
-      typeHierarchy = typeHierarchy, reporter = reporter)
+      stateVars = stateVars, aliasTypes = Map.empty, specFuns = specFuns, symbolTable = symbolTable, aadlTypes = aadlTypes,
+      scope = scope, typeHierarchy = typeHierarchy, reporter = reporter)
 
     if (reporter.hasError) {
       return exp
@@ -1393,7 +1421,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
       // conversions need rewriting as everywhere else
       val rewriting = Reporter.create
       val iexp = rewriteIndicesAndConversions(exp = i.exp, component = Some(component), params = ISZ(), stateVars = ISZ(),
-        specFuns = libMethods, symbolTable = symbolTable, aadlTypes = aadlTypes, scope = scope, typeHierarchy = typeHierarchy,
+        aliasTypes = Map.empty, specFuns = libMethods, symbolTable = symbolTable, aadlTypes = aadlTypes, scope = scope, typeHierarchy = typeHierarchy,
         reporter = rewriting)
       reporter.reports(rewriting.messages)
       if (rewriting.hasError) {
@@ -2111,7 +2139,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
         compositionIds = compositionIds + comp.id
         validateSchemaLabels(comp)
         val resolvedProperties: ISZ[GclCompositionProperty] =
-          for (p <- comp.properties) yield p(bindings = for (b <- p.bindings) yield visitPropertyBinding(b))
+          for (p <- comp.properties) yield p(bindings = for (b <- p.bindings) yield visitPropertyBinding(b, gclMethods))
         // D9: validate the specialization graph + desugar each property to its
         // effective (flattened) bindings before emitting the resolved composition.
         val flattenedProperties = flattenPropertyInheritance(comp(properties = resolvedProperties))
@@ -2252,8 +2280,25 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
       }
     }
 
-    def visitPropertyBinding(b: GclPropertyBinding): GclPropertyBinding = {
-      visitSlangExp(exp = b.exp, context = context, scope = scope, mode = TypeChecker.ModeContext.Spec, typeHierarchy = typeHierarchy, reporter = reporter) match {
+    /** b with its expression type checked and resolved. It is first rewritten as every GUMBO expression is
+      * (rewriteIndicesAndConversions), so that its conversions and indices type check: its names are the
+      * composition's aliases (system-level vars), whose types are the system's entry of compositionAliasTypes,
+      * and the functions it may call, gclMethods (the library's and the system's own, as for symbol collection
+      * below). On a rewriting error b is returned unchanged, as visitInvariant does (plan step 30). */
+    def visitPropertyBinding(b: GclPropertyBinding, gclMethods: Map[ISZ[String], GclMethod]): GclPropertyBinding = {
+      val aliasTypes: Map[String, AadlType] = compositionAliasTypes.get(context) match {
+        case Some(m) => m
+        case _ => Map.empty
+      }
+      val rewriting = Reporter.create
+      val bexp = rewriteIndicesAndConversions(exp = b.exp, component = Some(component), params = ISZ(), stateVars = ISZ(),
+        aliasTypes = aliasTypes, specFuns = gclMethods, symbolTable = symbolTable, aadlTypes = aadlTypes, scope = scope,
+        typeHierarchy = typeHierarchy, reporter = rewriting)
+      reporter.reports(rewriting.messages)
+      if (rewriting.hasError) {
+        return b
+      }
+      visitSlangExp(exp = bexp, context = context, scope = scope, mode = TypeChecker.ModeContext.Spec, typeHierarchy = typeHierarchy, reporter = reporter) match {
         case Some((rexp, roptType)) =>
           roptType match {
             case Some(AST.Typed.Name(ISZ("org", "sireum", "B"), _, _)) =>
@@ -2262,7 +2307,7 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
               // explicit (passing the optional-alias set): HasEvent(alias) ->
               // alias.nonEmpty, and payload refs alias(.field) -> alias.get(.field).
               val (rexp2, _, _) = GclResolver.collectSymbolsH(rexp, RewriteMode.Normal, component, F, F, indexingTypeFingerprints,
-                ISZ(), libMethods, symbolTable, optionalCompositionAliases, outgoingCompositionAliasPorts, reporter)
+                ISZ(), gclMethods, symbolTable, optionalCompositionAliases, outgoingCompositionAliasPorts, reporter)
               val resolvedExp: AST.Exp =
                 if (rexp2.isEmpty) rexp
                 else rexp2.get
@@ -3801,6 +3846,34 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
             crossCompAliasTargets = crossCompAliasTargets + name ~> ((compId, target))
         }
       }
+      // Declares a port or state-variable alias as a var of the system, once: a var already declared under its
+      // name is the same alias in another composition (checkCrossCompositionAlias checks that they agree). Any
+      // other declaration of that name, such as one of the system's GUMBO functions (declared above), clashes with
+      // the alias and is an error: property expressions would resolve the name to it. aliasTypeOpt, the alias's
+      // AADL type (None for an event port, which has no payload), is recorded in compositionAliasTypes, for
+      // visitPropertyBinding's rewriter, only for an alias that is declared (plan step 30).
+      def declareSystemAlias(name: String, compId: String, info: Info.Var, aliasTypeOpt: Option[AadlType], aliasPosOpt: Option[Position]): Unit = {
+        val qualifiedName = sysName :+ name
+        globalNameMap.get(qualifiedName) match {
+          case Some(_: Info.Var) =>
+          case Some(_) =>
+            reportError(aliasPosOpt, st"Alias '$name' in composition '$compId' has the name of another declaration of system ${(sysName, "::")}, such as one of its GUMBO functions; give the alias a different name".render, reporter)
+            return
+          case _ =>
+            declareName(name, qualifiedName, info, aliasPosOpt, reporter)
+        }
+        aliasTypeOpt match {
+          case Some(t) =>
+            val types: Map[String, AadlType] = compositionAliasTypes.get(sysName) match {
+              case Some(m) => m
+              case _ => Map.empty
+            }
+            if (!types.contains(name)) {
+              compositionAliasTypes = compositionAliasTypes + sysName ~> (types + name ~> t)
+            }
+          case _ =>
+        }
+      }
       for (gclSubclause <- gclAnnexes) {
         for (comp <- gclSubclause.compositions) {
             for (ca <- comp.componentAliases) {
@@ -3838,12 +3911,15 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                         outgoingCompositionAliasPorts = outgoingCompositionAliasPorts + pa.name ~> port
                       }
                     }
-                    val fieldAadlType: AadlType = port match {
-                      case afd: AadlFeatureData => afd.aadlType
+                    // an event port carries no payload: its alias has no type for the rewriter
+                    val aliasTypeOpt: Option[AadlType] = port match {
+                      case afd: AadlFeatureData => Some(afd.aadlType)
+                      case _ => None()
+                    }
+                    val fieldAadlType: AadlType = aliasTypeOpt match {
+                      case Some(t) => t
                       case _ => TypeUtil.EmptyType
                     }
-
-                    val qualifiedFieldName = sysName :+ pa.name
 
                     val fieldResInfoOpt = Some[AST.ResolvedInfo](
                       AST.ResolvedInfo.Var(isInObject = T, isSpec = F, isVal = F, owner = sysName, id = pa.name, defPosOpt = None()))
@@ -3869,11 +3945,8 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                       )
                     )
 
-                    // identical aliases may be shared by several compositions;
-                    // declare once
-                    if (!globalNameMap.contains(qualifiedFieldName)) {
-                      declareName(pa.name, qualifiedFieldName, infoVar, pa.posOpt, reporter)
-                    }
+                    // identical aliases may be shared by several compositions
+                    declareSystemAlias(name = pa.name, compId = comp.id, info = infoVar, aliasTypeOpt = aliasTypeOpt, aliasPosOpt = pa.posOpt)
 
                   case _ =>
                     reportError(pa.posOpt, s"Could not resolve port alias '${pa.name}' to a port at path ${(fullFeaturePath, ".")}", reporter)
@@ -3915,8 +3988,6 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                       case Some(sv) =>
                         val fieldAadlType = getAadlType(sv.classifier, aadlTypes, sva.posOpt, reporter)
 
-                        val qualifiedFieldName = sysName :+ sva.name
-
                         val fieldResInfoOpt = Some[AST.ResolvedInfo](
                           AST.ResolvedInfo.Var(isInObject = T, isSpec = F, isVal = F, owner = sysName, id = sva.name, defPosOpt = None()))
 
@@ -3941,11 +4012,9 @@ import org.sireum.hamr.codegen.common.resolvers.GclResolver._
                           )
                         )
 
-                        // identical aliases may be shared by several
-                        // compositions; declare once
-                        if (!globalNameMap.contains(qualifiedFieldName)) {
-                          declareName(sva.name, qualifiedFieldName, infoVar, sva.posOpt, reporter)
-                        }
+                        // identical aliases may be shared by several compositions
+                        declareSystemAlias(name = sva.name, compId = comp.id, info = infoVar, aliasTypeOpt = Some(fieldAadlType),
+                          aliasPosOpt = sva.posOpt)
 
                       case _ =>
                         reportError(sva.posOpt, s"Could not find state variable '${stateVarName}' on component at path ${(fullComponentPath, ".")}", reporter)

@@ -2058,8 +2058,8 @@ unless a signature named an array type, and the error aborted the run.
   becomes `conversions.S32.toZ(x)` (the JVM text changes, same meaning; Microkit reports its positioned
   "Unbounded integer string interpolates" error rather than halting), and every other conversion now resolves.
   A quantified variable whose range starts at an identifier of a base type or at a conversion is no longer a Z.
-- *Limits.* Composition property bindings bypass the rewriter (`visitPropertyBinding`), so conversions (and
-  bounded indices) there fail in every model. `System_Instance` resolves the libraries against the types their
+- *Limits.* Composition property bindings bypassed the rewriter (`visitPropertyBinding`), so conversions (and
+  bounded indices) there failed in every model; fixed by plan step 30, below. `System_Instance` resolves the libraries against the types their
   signatures name, so a library body that names another type may still fail there. The ROS2 GUMBOX translators
   and SysVC were not traced for conversions in array-free models (the resolver failed before them, so this is no
   regression). The SysML front end writes any `Array_Size_Kind` as `Fixed`; an unbounded array is one with
@@ -2073,5 +2073,44 @@ unless a signature named an array type, and the error aborted the run.
   String's sizes (JVM). `sysml-call-trigger`
   no longer needs an array-typed library function. hamr/sysml TestFrontEnd_GumboResolverCrashes
   (`conversion-noarray`): a library body and a thread's assumes in a model without arrays resolve in every root.
+
+**Conversions and indices in composition properties (2027-01-01, plan step 30).** A composition property's
+binding expressions were type checked directly (`visitPropertyBinding`), without the rewriting every other GUMBO
+expression gets, and the rewriter could not have typed their names anyway: they are the composition's aliases
+(`p_lvl = prod.lvl`, `c_best = cons.best`), which are vars of the system, not ports, state variables, parameters,
+quantified variables or function results. So every conversion but a native `toZ` ("'toS64' is not a member of
+type 'S32'"; a quantified variable's, "'toS32' is not a member of type 'Z'") and every bounded index ("Expecting
+type 'NestedVC.Cells.I', but 'Z' found") failed there, in every model: in a SysML model the front end failed, and
+from AIR, codegen (Microkit and JVM).
+
+- *Rule.* While declaring a system's aliases the resolver records each one's AADL type
+  (`compositionAliasTypes`, by system classifier, since aliases live in their system's namespace): a data or
+  event data port alias's payload type, a state variable alias's type; an event port alias has none.
+  `visitPropertyBinding` rewrites the expression first (`rewriteIndicesAndConversions` with those types, into a
+  reporter of its own as `visitInvariant` does, returning the binding unchanged on a rewriting error), then type
+  checks it. `ArrayIndexRewriter` looks a name up among the aliases after parameters and quantified variables,
+  which shadow it as in the type checker. An event data port alias's payload reference is unwrapped after type
+  checking (`alias.get`), so the unwrapping lands inside the conversion: `c_ext.v.toS64` renders as
+  `((st.c_ext.unwrap().v) as i64)`.
+- *Behaviour changes.* A quantified variable spelled like an event or event data port alias stays the variable:
+  symbol collection (`SymbolFinder.isOptionalAlias`) takes an identifier for such an alias only if it resolved to
+  the system's var, not a local, where it used to match the spelling alone and render `c_ext.unwrap()`. An alias
+  named like another declaration of its system, such as one of its GUMBO functions (declared first), is an error
+  ("Alias 'level' in composition 'nominal' has the name of another declaration of system ..."); it used to be
+  left undeclared, so a property naming it resolved to the function. Symbol collection for a binding gets the
+  system's own functions too (`gclMethods`, as for a thread's clauses); the rewriter already found them by scope.
+- *Limits.* The resolver's other composition state is not kept by system: a component alias name keeps its
+  first binding across systems (`resolvedComponentAliasMap`), and the event-alias sets
+  (`optionalCompositionAliases`, `outgoingCompositionAliasPorts`) are by name, so two systems with compositions
+  should not share component alias names or give one alias name an event port in one and a data port in the
+  other. The JVM platform renders no composition property; the resolver accepting them is all it needs.
+- *Tests.* DataInvariantTests: `sysml-sysvc-conv` (a port's field, a quantified variable as a library call's
+  argument, a library function's and a system function's results, a state variable's field, an incoming event
+  data port's payload, MustSend's value on an outgoing one, indices with and without a conversion, a quantified
+  variable's indices, and a quantified variable spelled like an event data port alias): the system assertions'
+  and the observers' text, Verus on the system proof (with Level's and Row's bounds edited, one failing VC each)
+  and `cargo-verus verify` on the observers, and the JVM. hamr/sysml TestFrontEnd_GumboResolverCrashes:
+  `composition-conversion` (without arrays: the same kinds of alias, an alias reused by a second composition, a
+  subsystem whose composition gives an alias name another type) and `composition-alias-clash` (the error).
 
 Each step gets a review round before the next (Claude implements, Codex reviews).
