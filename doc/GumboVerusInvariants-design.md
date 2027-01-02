@@ -1866,8 +1866,9 @@ Part A design:
        keeps a rewritten receiver (`a#(i).f`, `(a#(i)).b#(j)`). Symbol collection skips the
        indexing types' fingerprint helpers, takes an index into an own array field like a field
        (the added `this` stripped) and visits only the receiver and index of one into a record
-       value's field. An invariant on an array type is a positioned error, not a halt (only an
-       AADL model reaches it: the SysML frontend drops a GUMBO block on an Array part def). A
+       value's field. An invariant on an array type is a positioned error, not a halt (a SysML
+       model reaches it since plan step 32: the front end had dropped a GUMBO block on an Array
+       part def without a message). A
        selection on an array other than `size` (e.g. `nonEmpty`) goes to the type checker; it had
        tripped an `assert`, and an unknown one (`temps.foo`) is the type checker's positioned error.
      - *Spec.* `value.temps[i]`, `.len()`, per-quantifier triggers, as before. An array operation
@@ -1907,10 +1908,11 @@ Part A design:
        (`hide(..)`): element clauses like `a[i] <= a[i + 1]` otherwise send Z3 into a matching loop.
      - *Limits.* Quantifier ranges over `Z` only (literals, `size`; others are a positioned error):
        a machine-typed field can't bound one (`S32` - `Z`, `.toZ` rejected for Microkit). Of the
-       array operations only `size`. The SysML parser drops the first
-       index and the field of an unparenthesized `a#(i).b#(j)` (`SysMLAstBuilder` ~2223, hamr/sysml):
-       write `(a#(i)).b#(j)`. A quantifier needs an index or call on its own variable (V12), or
-       a root trigger (below).
+       array operations only `size`. (The SysML parser dropped the first index and the field of an
+       unparenthesized `a#(i).b#(j)`, so the models wrote `(a#(i)).b#(j)`; it keeps both since the
+       hamr/sysml update of 2026-12-26, and `sysml-indexed` writes `rows#(1).temps#(2)` since plan
+       step 32.) A quantifier needs an index or call on its own variable (V12), or a root trigger
+       (below).
      - *Tests.* Models `sysml-indexed` (constant and quantified indices, `size`, `exists`, a guard
        keeping the index in bounds, an empty range, sibling binders, a nested quantifier, an index
        into an array in an array's element, a record declared before its array, guards from `|`
@@ -2159,5 +2161,39 @@ outgoing one.
   system and an event data port alias in the other, resolved text by system) and TestFrontEnd_GumboLints
   (`composition-send-other-system-alias`: MustSend on an incoming alias whose name a subsystem gives an outgoing
   port, rejected).
+
+**GUMBO on an Array part def (2027-01-01, plan step 32).** The SysML front end dropped a GUMBO block on an AADL
+Array part def without a message (`Instantiate`: an array's component got its array properties and no annexes), so
+a data invariant written there was silently lost, where an AADL model gets GclResolver's positioned error (plan
+step 9d).
+
+- *Rule.* Every component's GUMBO annexes, an array's included, come from one place (`Instantiate.gumboAnnexes`: the
+  part def's and its ancestors' GUMBO blocks, as structs and other components had them), so an array keeps its
+  block as its GUMBO annex. The exception is an enum-wrapping data def (below). The data types `processDatatype` is
+  instantiating are recorded (`datatypesInProgress`, by the outermost instantiation of each), and a block that names
+  one of them (its own type, or a type that holds it) counts it as resolved instead of instantiating it again.
+  Without that, a block naming its own type (a function's parameter or result, a state variable) instantiated the
+  type again until the stack overflowed: a struct's already, and an array's once its block was kept (found by the
+  Codex review).
+- *Behaviour changes.* A GUMBO block on an Array part def is now GclResolver's positioned error at the part def ("A
+  data invariant on the array type ... is not supported; put it on a record that holds the array"), reported by the
+  front end, which then gives no AIR. A data type's block that names its own type is GclResolver's positioned error
+  (for a struct's function "Not expecting a data component to have GUMBO methods"), no longer a stack overflow. Of
+  the 938 SysML files under hamr/ (the INSPECTA models and both test trees included), only the two new test models
+  (`array-invariant`, `self-typed-subclause`) have a block on an array, so no other model changes.
+- *Limits.* An enum-wrapping data def (`processEnumWrapper`: AIR names one with no property of its own by its enum
+  def) still drops its GUMBO blocks without a message; GclResolver would reject them ("GCL subclauses cannot be
+  attached to enum definitions"). Where such a block goes is open. A data type that contains itself still recurses
+  without end, as before: an array whose base type holds the array overflows the stack, and a struct with a field
+  of its own type runs for minutes without ending (each level lengthens the instance path that
+  `getActualProcessorBindings` walks). The front end does not check data types for cycles
+  (`TypeHierarchy.checkCyclic` is a TODO); the record above covers only the names in GUMBO blocks, so that such a
+  type is not given AIR silently (the follow-up review).
+- *Tests.* hamr/sysml TestFrontEnd_GumboLints (`array-invariant`: exactly that error, at the part def) and
+  TestFrontEnd_GumboResolverCrashes (`self-typed-subclause`: an array's state variable and functions naming its own
+  type and a struct that holds it, reached through that struct's field, and a struct's function naming its own
+  type; exactly the two positioned errors). DataInvariantTests' `sysml-array-inv` still moves the annex in memory,
+  as an AADL model could have it (its comment says why). `sysml-indexed`'s Corner drops its parenthesized
+  workaround; both models' AIR regenerated (equal to the previous AIR but for positions).
 
 Each step gets a review round before the next (Claude implements, Codex reviews).
