@@ -2169,7 +2169,7 @@ step 9d).
 
 - *Rule.* Every component's GUMBO annexes, an array's included, come from one place (`Instantiate.gumboAnnexes`: the
   part def's and its ancestors' GUMBO blocks, as structs and other components had them), so an array keeps its
-  block as its GUMBO annex. The exception is an enum-wrapping data def (below). The data types `processDatatype` is
+  block as its GUMBO annex. The exception is an enum-wrapping data def (below; an error since plan step 33). The data types `processDatatype` is
   instantiating are recorded (`datatypesInProgress`, by the outermost instantiation of each), and a block that names
   one of them (its own type, or a type that holds it) counts it as resolved instead of instantiating it again.
   Without that, a block naming its own type (a function's parameter or result, a state variable) instantiated the
@@ -2182,8 +2182,8 @@ step 9d).
   the 938 SysML files under hamr/ (the INSPECTA models and both test trees included), only the two new test models
   (`array-invariant`, `self-typed-subclause`) have a block on an array, so no other model changes.
 - *Limits.* An enum-wrapping data def (`processEnumWrapper`: AIR names one with no property of its own by its enum
-  def) still drops its GUMBO blocks without a message; GclResolver would reject them ("GCL subclauses cannot be
-  attached to enum definitions"). Where such a block goes is open. A data type that contains itself still recurses
+  def) still dropped its GUMBO blocks without a message; GclResolver would reject them ("GCL subclauses cannot be
+  attached to enum definitions"). Since plan step 33 such a block is the front end's error (next entry). A data type that contains itself still recurses
   without end, as before: an array whose base type holds the array overflows the stack, and a struct with a field
   of its own type runs for minutes without ending (each level lengthens the instance path that
   `getActualProcessorBindings` walks). The front end does not check data types for cycles
@@ -2195,5 +2195,36 @@ step 9d).
   type; exactly the two positioned errors). DataInvariantTests' `sysml-array-inv` still moves the annex in memory,
   as an AADL model could have it (its comment says why). `sysml-indexed`'s Corner drops its parenthesized
   workaround; both models' AIR regenerated (equal to the previous AIR but for positions).
+
+**GUMBO on an enum-wrapping data def (2027-01-01, plan step 33).** A data def whose only member is a `value`
+typed by an enum def (`Instantiate.wrappedEnumH`) is that enumeration in AIR: one with no property of its own is the
+enum def itself (its classifier is the enum def's), one with properties of its own (e.g. Native_Name) a data
+component of its own. Either way its component had no annexes, so a GUMBO block on it was dropped without a message,
+where an AADL model gets GclResolver's error for a GCL subclause on an enumeration.
+
+- *Rule.* A used enum wrapper with a GUMBO block, its own or an ancestor's, in any section (invariants, functions,
+  state), is the front end's error at the wrapper's part def: "A GUMBO block on P::Data_E is not supported: it wraps
+  the enum def P::E, and GCL subclauses cannot be attached to enum definitions", with "(inherited from P::Base)" after
+  the wrapper's name when a block comes from an ancestor (`Instantiate.checkEnumWrapperGumbo`, called first in
+  `processEnumWrapper`). It is reported once per wrapper (`enumWrappersChecked`, kept over all system roots, since
+  each root instantiates the wrapper again) and only for a wrapper that is used, like the array error; the check
+  only reads the part defs (`gumboBlocks`, the ancestor walk that `gumboAnnexes` also uses), so nothing a block names
+  is instantiated. The instantiation error stops the front end before it resolves the models: no AIR.
+- *Rejected.* Keeping the block on the component for GclResolver to report: a wrapper with no property of its own is
+  the shared enum def, so the block would land there and the error would blame the enum def (and enum components have
+  no source position); a block stopping the wrapper from collapsing into its enum def would give it an AIR name of its
+  own only for GclResolver to reject; invariants on enums would be a new feature, which AADL does not have either.
+- *Behaviour changes.* None for a model without such a block: no `.sysml` file under hamr/ but the new lint model has
+  one.
+- *Limits.* A GUMBO block in an enum def's own body gets only the stipe warning "Annotation attached to enums are not
+  currently handled" (`GlobalDeclarationResolver`), and one in an enum value's body is dropped without a message
+  (declaration resolution reads only the value's name); `TypeInfo.EnumDefinition` keeps neither, so the wrapper
+  check cannot see them. Both are follow-ups. Instantiation errors print their prefix twice ("Instantiation Error:
+  Instantiation Error: ...", `reportErrorH` and `reportError` both add it), this one included.
+- *Tests.* hamr/sysml TestFrontEnd_GumboLints `enum-wrapper-gumbo`: wrappers with no property of their own, with
+  Native_Name, with an inherited block, with functions only (naming its own type) and with a state variable only (of
+  its own type), all used by two systems, an unused wrapper with a block, and a wrapper with a block that only the
+  rejected blocks name (it would be reported if the check instantiated what they name); exactly five errors, one at
+  each used wrapper's part def, and no models.
 
 Each step gets a review round before the next (Claude implements, Codex reviews).
